@@ -1492,9 +1492,12 @@ static int server_connect(void)
 }
 
 
-#if defined(__APPLE__) && !TARGET_OS_IPHONE
+#ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_error.h>
+#endif
+
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 #include <servers/bootstrap.h>
 
 extern NTSTATUS apple_spawn_main_thread(void);
