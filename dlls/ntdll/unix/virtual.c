@@ -4570,14 +4570,14 @@ void virtual_init(void)
         if (paneport_mode && session_address_limit)
         {
             /* the session reserved its bounded window when it started; the ranges that the
-             * host reserved for the main image come into use when that image is mapped */
+             * host reserved for the main image come into use when that image is mapped. Nothing
+             * is reserved above the kernel's ranges beside it: the map of an iOS app may end a
+             * few GiB above them, and all of that would be taken */
             for (unsigned int i = 0; i < session_range_count; i++)
             {
                 if (session_ranges[i].held) continue;
                 set_mem_area_state( session_ranges[i].base, session_ranges[i].size, AREA_RESERVED );
             }
-            if ((UINT_PTR)host_addr_space_limit > 0x7000000000)
-                reserve_area( (void *)0x7000000000, min( (void *)0x600000000000, host_addr_space_limit ));
         }
         else
         {
