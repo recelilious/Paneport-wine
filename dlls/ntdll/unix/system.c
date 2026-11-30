@@ -3,6 +3,8 @@
  *
  * Copyright 1996-1998 Marcus Meissner
  *
+ * Changed for Paneport on 2026-11-30: builds for iOS, where IOKit's registry and power sources are not available, with the generic firmware table and no battery.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -62,10 +64,13 @@
 # include <sys/auxv.h>
 #endif
 #ifdef __APPLE__
+# include <TargetConditionals.h>
 # include <CoreFoundation/CoreFoundation.h>
-# include <IOKit/IOKitLib.h>
-# include <IOKit/ps/IOPSKeys.h>
-# include <IOKit/ps/IOPowerSources.h>
+# if !TARGET_OS_IPHONE
+#  include <IOKit/IOKitLib.h>
+#  include <IOKit/ps/IOPSKeys.h>
+#  include <IOKit/ps/IOPowerSources.h>
+# endif
 # include <mach/mach.h>
 # include <mach/machine.h>
 # include <mach/mach_init.h>
@@ -2334,7 +2339,7 @@ static struct smbios_prologue *create_smbios_data(void)
     return buf.prologue;
 }
 
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
 
 static struct smbios_prologue *get_smbios_from_iokit(void)
 {
@@ -4451,7 +4456,7 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
     return STATUS_SUCCESS;
 }
 
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
 
 static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
 {

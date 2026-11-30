@@ -3,6 +3,7 @@
  *
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the server socket from the launch, makes each thread one that thread control can interrupt, skips the task port and the host's main thread, reports the start, and closes a process's descriptors at its end.
+ * Changed for Paneport on 2026-11-30: builds for iOS, which has no bootstrap server to send the task port to.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -65,6 +66,7 @@
 #endif
 #include <unistd.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <crt_externs.h>
 #include <spawn.h>
 #ifndef _POSIX_SPAWN_DISABLE_ASLR
@@ -1490,7 +1492,7 @@ static int server_connect(void)
 }
 
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <servers/bootstrap.h>
@@ -1539,7 +1541,7 @@ static void send_server_task_port(void)
 
     mach_port_deallocate(mach_task_self(), wineserver_port);
 }
-#endif  /* __APPLE__ */
+#endif  /* __APPLE__ && !TARGET_OS_IPHONE */
 
 
 /***********************************************************************
@@ -1799,7 +1801,7 @@ void server_init_process_done(void)
         chdir( "/" );
     close( initial_cwd );
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     /* in single-process mode the server has our task already, and the host's main thread is
      * the host's */
     if (!paneport_mode)

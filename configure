@@ -14,6 +14,7 @@
 # Changed for Paneport on 2026-11-15, 2026-11-16 and 2026-11-22: carries the hunks of Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, links the macOS loader so that macOS 27 starts it and keeps x18, and uses the dynamic shared user data in ARM64EC code too; edited by hand, not regenerated.
 # Changed for Paneport on 2026-11-23: links and installs the wineserver.so library of single-process mode; edited by hand, not regenerated.
 # Changed for Paneport on 2026-11-27: links the macOS loader with the SDK that builds it, since nothing takes the TEB from x18 any more, and builds the thread-local variables of ARM64 and ARM64EC PE code with emulated TLS; edited by hand, not regenerated.
+# Changed for Paneport on 2026-11-30: configures for the iPhoneOS SDK, which has no IOKit registry, CoreServices, DiskArbitration, ApplicationServices or AppKit; edited by hand, not regenerated.
 ## -------------------- ##
 ## M4sh Initialization. ##
 ## -------------------- ##
@@ -12429,6 +12430,48 @@ case $host_os in
     SYSTEMCONFIGURATION_LIBS="-framework SystemConfiguration"
 
 
+    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether the target is iOS" >&5
+printf %s "checking whether the target is iOS... " >&6; }
+if test ${wine_cv_ios+y}
+then :
+  printf %s "(cached) " >&6
+else case e in #(
+  e) cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <TargetConditionals.h>
+int
+main (void)
+{
+#if !TARGET_OS_IPHONE
+#error not iOS
+#endif
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  wine_cv_ios=yes
+else case e in #(
+  e) wine_cv_ios=no ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext ;;
+esac
+fi
+{ printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $wine_cv_ios" >&5
+printf '%s\n' "$wine_cv_ios" >&6; }
+    if test "$wine_cv_ios" = yes
+    then
+        IOKIT_LIBS=""
+        APPLICATIONSERVICES_LIBS=""
+        CORESERVICES_LIBS=""
+        DISKARBITRATION_LIBS=""
+        APPKIT_LIBS=""
+        enable_winemac_drv=no
+        with_coreaudio=${with_coreaudio:-no}
+    fi
+
     WINELOADER_LDFLAGS="-Wl,-segalign,0x1000,-pagezero_size,0x1000,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist"
 
     case $HOST_ARCH in
@@ -12470,8 +12513,11 @@ fi
         ;;
       aarch64)
                                                                                         WINELOADER_LDFLAGS="-Wl,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist"
-        CFLAGS="$CFLAGS -mmacosx-version-min=12"
-        LDFLAGS="$LDFLAGS -mmacosx-version-min=12"
+        if test "$wine_cv_ios" != yes
+        then
+            CFLAGS="$CFLAGS -mmacosx-version-min=12"
+            LDFLAGS="$LDFLAGS -mmacosx-version-min=12"
+        fi
         wine_use_preloader=no
         ;;
       *)    wine_use_preloader=no ;;

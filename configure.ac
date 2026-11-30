@@ -4,6 +4,7 @@ dnl For detailed change history, see the git commit logs.
 dnl Changed for Paneport on 2026-11-15, 2026-11-16 and 2026-11-22: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, links the macOS loader so that macOS 27 starts it and keeps x18, and uses the dynamic shared user data in ARM64EC code too.
 dnl Changed for Paneport on 2026-11-23: links and installs the wineserver.so library of single-process mode.
 dnl Changed for Paneport on 2026-11-27: links the macOS loader with the SDK that builds it, since nothing takes the TEB from x18 any more, and builds the thread-local variables of ARM64 and ARM64EC PE code with emulated TLS.
+dnl Changed for Paneport on 2026-11-30: configures for the iPhoneOS SDK, which has no IOKit registry, CoreServices, DiskArbitration, ApplicationServices or AppKit.
 
 m4_define(WINE_VERSION,regexp(m4_include(VERSION),[version \([-.0-9A-Za-z]+\)],[\1]))
 
@@ -1024,6 +1025,26 @@ case $host_os in
     AC_SUBST(SECURITY_LIBS,"-framework Security -framework CoreFoundation")
     AC_SUBST(SYSTEMCONFIGURATION_LIBS,"-framework SystemConfiguration")
 
+    dnl Paneport builds the Unix side for iOS with the host triple of macOS and the target in the
+    dnl compiler's flags. The iPhoneOS SDK lacks the frameworks of the registry, of the Mac's
+    dnl services and of AppKit, so no library names them there, and the Mac's driver and
+    dnl CoreAudio are not built.
+    AC_CACHE_CHECK([whether the target is iOS],[wine_cv_ios],
+        [AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <TargetConditionals.h>]],
+[[#if !TARGET_OS_IPHONE
+#error not iOS
+#endif]])],[wine_cv_ios=yes],[wine_cv_ios=no])])
+    if test "$wine_cv_ios" = yes
+    then
+        IOKIT_LIBS=""
+        APPLICATIONSERVICES_LIBS=""
+        CORESERVICES_LIBS=""
+        DISKARBITRATION_LIBS=""
+        APPKIT_LIBS=""
+        enable_winemac_drv=no
+        with_coreaudio=${with_coreaudio:-no}
+    fi
+
     WINELOADER_LDFLAGS="-Wl,-segalign,0x1000,-pagezero_size,0x1000,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist"
 
     case $HOST_ARCH in
@@ -1049,8 +1070,11 @@ case $host_os in
         dnl kills an arm64 executable whose segments are aligned to 4K at exec
         dnl time.
         WINELOADER_LDFLAGS="-Wl,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist"
-        CFLAGS="$CFLAGS -mmacosx-version-min=12"
-        LDFLAGS="$LDFLAGS -mmacosx-version-min=12"
+        if test "$wine_cv_ios" != yes
+        then
+            CFLAGS="$CFLAGS -mmacosx-version-min=12"
+            LDFLAGS="$LDFLAGS -mmacosx-version-min=12"
+        fi
         wine_use_preloader=no
         ;;
       *)    wine_use_preloader=no ;;
