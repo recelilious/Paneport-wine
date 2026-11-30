@@ -35,6 +35,7 @@
 #ifndef __WINE_WINE_PANEPORT_H
 #define __WINE_WINE_PANEPORT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <paneport/wine_bridge.h>
@@ -43,21 +44,46 @@
 extern "C" {
 #endif
 
-/* The version of these declarations: 2 added the query of a process. */
-#define WINE_PANEPORT_ENTRY_VERSION 2
+/* The version of these declarations: 2 added the query of a process, 3 the folders of a session. */
+#define WINE_PANEPORT_ENTRY_VERSION 3
 
 /* The architecture of a session's programs. */
 #define WINE_PANEPORT_ARCH_X86_64 1
 
+/*
+ * Where a session finds Wine's files. The install layout is that of a Wine install: the Unix
+ * libraries in <dll folder>/aarch64-unix/<module>.so, the PE modules in
+ * <dll folder>/aarch64-windows, the server's library and the NLS files in the install's bin and
+ * share folders, all found from the path of ntdll's own library. The framework layout is that of
+ * an iOS app, where each Unix library is a framework of its own: wine_<module>.framework in
+ * unix_folder, with its binary inside, named wine_<module>. The PE modules lie in
+ * <pe_folder>/aarch64-windows and the NLS files in nls_folder, and the session names all three.
+ */
+#define WINE_PANEPORT_LAYOUT_INSTALL    0
+#define WINE_PANEPORT_LAYOUT_FRAMEWORKS 1
+
 /* A session. */
 struct wine_paneport_session
 {
-    uint32_t    struct_size;    /* sizeof(struct wine_paneport_session) */
+    uint32_t    struct_size;    /* sizeof(struct wine_paneport_session); a host of version 2
+                                   passes WINE_PANEPORT_SESSION_SIZE_V2, and its session has
+                                   the install layout */
     uint32_t    architecture;   /* WINE_PANEPORT_ARCH_X86_64 */
     const char *prefix_folder;  /* absolute Unix path of the prefix's folder */
     const char *environment;    /* "NAME=value" strings, each NUL-terminated, ending with an
                                    empty string; or NULL */
+    uint32_t    layout;         /* WINE_PANEPORT_LAYOUT_INSTALL or _FRAMEWORKS */
+    uint32_t    reserved;       /* 0 */
+    const char *pe_folder;      /* framework layout: absolute path of the folder that holds
+                                   aarch64-windows; else NULL */
+    const char *unix_folder;    /* framework layout: absolute path of the folder that holds the
+                                   wine_<module>.framework folders; else NULL */
+    const char *nls_folder;     /* framework layout: absolute path of the folder of the NLS files,
+                                   which must be named nls; else NULL */
 };
+
+/* The size of a session without the members of version 3. */
+#define WINE_PANEPORT_SESSION_SIZE_V2 offsetof(struct wine_paneport_session, layout)
 
 /* A launch of a Windows program as a process of the session. */
 struct wine_paneport_launch

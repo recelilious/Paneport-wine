@@ -1504,7 +1504,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
     if (!host_bridge || host_bridge->struct_size < sizeof(*host_bridge) ||
         host_bridge->version < PP_WINE_BRIDGE_VERSION)
         return PP_WINE_E_INVALID_ARGUMENT;
-    if (!session || session->struct_size < sizeof(*session) ||
+    if (!session || session->struct_size < WINE_PANEPORT_SESSION_SIZE_V2 ||
         session->architecture != WINE_PANEPORT_ARCH_X86_64 ||
         !session->prefix_folder || session->prefix_folder[0] != '/')
         return PP_WINE_E_INVALID_ARGUMENT;
@@ -1536,7 +1536,12 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         paneport_log( PP_WINE_LOG_ERROR, "the session's environment could not be set" );
         return PP_WINE_E_OUT_OF_MEMORY;
     }
-    paneport_init_paths();
+    if (!paneport_init_paths( session ))
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "the session's folders are not absolute paths, or its "
+                      "NLS folder is not named nls" );
+        return PP_WINE_E_INVALID_ARGUMENT;
+    }
 
     /* umask can only be read by setting it, which must not race with the server thread */
     paneport_umask = umask( 0777 );
