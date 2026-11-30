@@ -5,6 +5,7 @@
  * Copyright 2003 Eric Pouech
  * Copyright 1996, 2004 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the umask that the session read before the server thread started.
+ * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no vnode types and no device types of the file system.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -105,7 +106,13 @@
 #include <sys/extattr.h>
 #endif
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
+#if TARGET_OS_IPHONE && !defined(VLNK)
+/* The iPhoneOS SDK has no <sys/vnode.h>. fsobj_type_t of getattrlist(2) holds the number of the
+ * vnode type, and a symbolic link is type 5. */
+#define VLNK 5
+#endif
 #endif
 #include <time.h>
 #include <unistd.h>
@@ -6958,7 +6965,7 @@ NTSTATUS get_device_info( int fd, FILE_FS_DEVICE_INFORMATION *info )
             info->DeviceType = FILE_DEVICE_TAPE;
             break;
         }
-#elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__APPLE__)
+#elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || (defined(__APPLE__) && !TARGET_OS_IPHONE)
         {
             int d_type;
             if (ioctl(fd, FIODTYPE, &d_type) == 0)
