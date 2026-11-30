@@ -2970,7 +2970,8 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, 
  * a bounded window instead, when it starts: the ranges that the host reserved for it before
  * anything else could take them, which stay out of use until the main image is mapped, since
  * they hold the preferred base of an EXE; then free ranges above the low 4 GiB, the lowest
- * first, until the session's budget is spent. A window that would leave the host less than
+ * first, until the session's budget is spent. A range that the kernel keeps to itself, as
+ * iOS keeps 64 to 448 GiB, refuses the mapping and is passed over. A window that would leave the host less than
  * SESSION_HOST_ROOM of free addresses below the limit is given back, and the session fails.
  */
 
@@ -3032,7 +3033,7 @@ BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULO
 #if defined(__APPLE__) && defined(__aarch64__)
     const size_t align_mask = 0xffffff;  /* as reserve_area aligns above 4 GiB */
     UINT_PTR host_limit = get_system_addr_space_limit();
-    vm_address_t address = limit_4g, window_end;
+    vm_address_t address = limit_4g;
     ULONG64 taken = 0, room = 0;
     unsigned int i;
 
@@ -3041,7 +3042,6 @@ BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULO
     host_limit &= ~granularity_mask;
     if (host_limit <= limit_4g) return FALSE;
     if (!budget) budget = host_limit <= ((UINT_PTR)64 << 30) ? (ULONG64)8 << 30 : (ULONG64)24 << 30;
-    window_end = min( host_limit, (UINT_PTR)64 << 30 );  /* above lie the kernel's own ranges */
 
     for (i = 0; i < count; i++)
     {
@@ -3084,11 +3084,13 @@ BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULO
         {
             size_t want = 0;
 
-            if (hole < window_end && taken < budget && session_range_count < SESSION_MAX_RANGES)
+            BOOL usable = TRUE;
+
+            if (taken < budget && session_range_count < SESSION_MAX_RANGES)
             {
                 ULONG64 left = (budget - taken + align_mask) & ~(ULONG64)align_mask;
 
-                want = (min( region, window_end ) - hole) & ~align_mask;
+                want = (region - hole) & ~align_mask;
                 if (want > left) want = left;
                 if (want < SESSION_MIN_PIECE) want = 0;
             }
@@ -3107,12 +3109,17 @@ BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULO
                     session_address_stats.window_bytes += want;
                     taken += want;
                 }
-                else want = 0;  /* something took the range first */
+                else
+                {
+                    /* something took the range first, or the kernel keeps it: nobody has it */
+                    want = 0;
+                    usable = FALSE;
+                }
             }
-            room += region - hole - want;
+            if (usable) room += region - hole - want;
         }
         /* the walk ends once the window is whole and the host is known to have its room */
-        if (room >= SESSION_HOST_ROOM && (taken >= budget || region >= window_end)) break;
+        if (room >= SESSION_HOST_ROOM && (taken >= budget || session_range_count == SESSION_MAX_RANGES)) break;
         if (region + region_size <= address) break;
         address = region + region_size;
     }
