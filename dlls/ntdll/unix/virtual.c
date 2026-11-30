@@ -5,6 +5,7 @@
  * Changed for Paneport on 2026-11-15: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, and maps ARM64EC code with MAP_JIT on Apple silicon.
  * Changed for Paneport on 2026-11-25: in single-process mode, ends the app through the host instead of exiting when the shared user data or the ARM64EC code map cannot be mapped.
  * Changed for Paneport on 2026-11-28: serves ARM64EC code from the host's JIT code pool, gives no other memory execute permission but the images of the native machine, and adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
+ * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no mach_vm.h and no pthread_jit_write_protect_np.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -68,12 +69,24 @@
 #endif
 #if defined(__APPLE__)
 #define host_page_size mac_host_page_size
+# include <TargetConditionals.h>
 # include <mach/mach_init.h>
-# include <mach/mach_vm.h>
+# if !TARGET_OS_IPHONE
+#  include <mach/mach_vm.h>
+# endif
 # include <mach/task.h>
 # include <mach/thread_state.h>
 # include <mach/vm_map.h>
 #undef host_page_size
+# if TARGET_OS_IPHONE
+/* <mach/mach_vm.h> is an error in the iPhoneOS SDK. Its calls have the 64-bit forms of the
+ * vm_* calls below, which that SDK declares: in LP64 the two sets of types have the same width. */
+#  define mach_vm_address_t vm_address_t
+#  define mach_vm_size_t vm_size_t
+#  define mach_vm_map vm_map
+#  define mach_vm_deallocate vm_deallocate
+#  define mach_vm_region vm_region_64
+# endif
 #endif
 
 #if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H) && !defined(__ANDROID__)
@@ -4580,7 +4593,7 @@ NTSTATUS unixcall_get_shared_user_data( void *args )
  */
 NTSTATUS unixcall_jit_write_protect( void *args )
 {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__) && !TARGET_OS_IPHONE
     const struct jit_write_protect_params *params = args;
 
     /* pool memory has no switch: it is written through its alias */

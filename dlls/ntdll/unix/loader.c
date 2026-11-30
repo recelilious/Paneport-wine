@@ -5,6 +5,7 @@
  * Changed for Paneport on 2026-11-15: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, and adds __wine_jit_write_protect.
  * Changed for Paneport on 2026-11-23: starts a process on a thread of the host in single-process mode, where a fatal error goes to the host's log.
  * Changed for Paneport on 2026-11-28: adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
+ * Changed for Paneport on 2026-11-30: builds for iOS, without CoreServices and the main thread's run loop.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -62,12 +63,15 @@
 # include <sys/sysctl.h>
 #endif
 #ifdef __APPLE__
+# include <TargetConditionals.h>
 # include <CoreFoundation/CoreFoundation.h>
-# define LoadResource MacLoadResource
-# define GetCurrentThread MacGetCurrentThread
-# include <CoreServices/CoreServices.h>
-# undef LoadResource
-# undef GetCurrentThread
+# if !TARGET_OS_IPHONE
+#  define LoadResource MacLoadResource
+#  define GetCurrentThread MacGetCurrentThread
+#  include <CoreServices/CoreServices.h>
+#  undef LoadResource
+#  undef GetCurrentThread
+# endif
 # include <pthread.h>
 # include <mach/mach.h>
 # include <mach/mach_error.h>
@@ -1904,7 +1908,7 @@ static void start_main_thread(void)
 }
 
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
 static void *apple_wine_thread( void *arg )
 {
     start_main_thread();
@@ -1972,7 +1976,7 @@ static void apple_main_thread(void)
     CFRelease( source );
     CFRunLoopRun(); /* Should never return, except on error. */
 }
-#endif  /* __APPLE__ */
+#endif  /* __APPLE__ && !TARGET_OS_IPHONE */
 
 
 #if defined(__linux__) && !defined(__ANDROID__) && (defined(__i386__) || defined(__arm__))
@@ -2153,7 +2157,7 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
     virtual_init();
     init_environment();
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     apple_main_thread();
 #endif
     start_main_thread();

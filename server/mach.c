@@ -4,6 +4,7 @@
  * Copyright (C) 1999, 2006 Alexandre Julliard
  * Copyright (C) 2006 Ken Thomases for CodeWeavers
  * Changed for Paneport on 2026-11-23: in single-process mode, uses the server's own task port and has the host interrupt threads instead of signaling them.
+ * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no mach_vm.h and no bootstrap registration.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -47,8 +48,22 @@
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <mach/thread_act.h>
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
 #include <mach/mach_vm.h>
 #include <servers/bootstrap.h>
+#else
+#include <mach/vm_map.h>
+/* <mach/mach_vm.h> is an error in the iPhoneOS SDK. Its calls have the 64-bit forms of the vm_*
+ * calls, which that SDK declares: in LP64 the two sets of types have the same width. */
+#define mach_vm_address_t vm_address_t
+#define mach_vm_offset_t vm_offset_t
+#define mach_vm_size_t vm_size_t
+#define mach_vm_read_overwrite vm_read_overwrite
+#define mach_vm_write vm_write
+#define mach_vm_region vm_region_64
+#define mach_vm_protect vm_protect
+#endif
 
 static mach_port_t server_mach_port;
 
@@ -94,6 +109,15 @@ static int is_rosetta( void )
     return rosetta_status;
 }
 
+#if TARGET_OS_IPHONE
+
+/* an iOS app has no bootstrap server to register with, and runs only in single-process mode */
+void init_tracing_mechanism(void)
+{
+}
+
+#else  /* TARGET_OS_IPHONE */
+
 extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, mach_port_t sp, uint64_t flags );
 
 /* initialize the process control mechanism */
@@ -114,6 +138,8 @@ void init_tracing_mechanism(void)
         fatal_error( "Can't check in server_mach_port\n" );
     mach_port_deallocate( mach_task_self(), bp );
 }
+
+#endif  /* TARGET_OS_IPHONE */
 
 /* initialize the per-process tracing mechanism */
 void init_process_tracing( struct process *process )
