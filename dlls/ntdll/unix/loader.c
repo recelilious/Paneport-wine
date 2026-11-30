@@ -5,7 +5,7 @@
  * Changed for Paneport on 2026-11-15: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, and adds __wine_jit_write_protect.
  * Changed for Paneport on 2026-11-23: starts a process on a thread of the host in single-process mode, where a fatal error goes to the host's log.
  * Changed for Paneport on 2026-11-28: adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
- * Changed for Paneport on 2026-11-30: builds for iOS, without CoreServices and the main thread's run loop.
+ * Changed for Paneport on 2026-11-30: builds for iOS, without CoreServices and the main thread's run loop, and finds the Unix libraries, the server and the NLS files from the folders of a session in the framework layout.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -95,6 +95,7 @@
 #include "unix_private.h"
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "wine/paneport.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(module);
 
@@ -122,6 +123,10 @@ static const char *dll_dir;
 static const char *ntdll_dir;
 static const char *alt_build_dir;
 static SIZE_T dll_path_maxlen;
+/* Paneport's framework layout (include/wine/paneport.h): where each module's Unix library is a
+ * framework, and where the NLS files are. NULL in the install layout. */
+static const char *unix_folder;
+static const char *nls_folder;
 
 const char *home_dir = NULL;
 const char *data_dir = NULL;
@@ -294,6 +299,17 @@ static const char *get_pe_dir( WORD machine )
     default: return "";
     }
 }
+
+/* The path of a module's Unix library in the framework layout: its name without the extension
+ * becomes <unix_folder>/wine_<name>.framework/wine_<name> */
+static char *get_framework_unixlib_path( const char *name, size_t len )
+{
+    char *ret = NULL;
+
+    asprintf( &ret, "%s/wine_%.*s.framework/wine_%.*s", unix_folder, (int)len, name, (int)len, name );
+    return ret;
+}
+
 
 static WORD get_alt_machine( WORD machine )
 {
@@ -1272,8 +1288,18 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
 done:
     if (NT_SUCCESS(status) && ext)
     {
-        strcpy( ext, ".so" );
-        set_builtin_unixlib_name( *module, ptr );
+        if (unix_folder)
+        {
+            char *unixlib = get_framework_unixlib_path( file + pos + 1, ext - (file + pos + 1) );
+
+            if (unixlib) set_builtin_unixlib_name( *module, unixlib );
+            free( unixlib );
+        }
+        else
+        {
+            strcpy( ext, ".so" );
+            set_builtin_unixlib_name( *module, ptr );
+        }
     }
     free( file );
     return status;
@@ -1380,6 +1406,15 @@ NTSTATUS load_unixlib_by_name( const UNICODE_STRING *nt_name, void **handle_ret 
     }
     file[pos + len] = 0;
     file[--pos] = '/';
+
+    if (unix_folder)
+    {
+        char *unixlib = get_framework_unixlib_path( file + pos + 1, ext - (file + pos + 1) );
+
+        if (unixlib) handle = dlopen( unixlib, RTLD_NOW );
+        free( unixlib );
+        goto done;
+    }
 
     if (build_dir)
     {
@@ -2167,11 +2202,49 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
 /***********************************************************************
  *           paneport_init_paths
  *
- * Paneport's single-process mode: the paths of __wine_main, once per session.
+ * Paneport's single-process mode: the paths of __wine_main, once per session. A session with the
+ * install layout finds everything from the path of ntdll's library, as __wine_main does. One with
+ * the framework layout names its folders: the PE modules are those of pe_folder, each Unix
+ * library is found by get_framework_unixlib_path, and nothing is a build tree or has a loader.
  */
-void paneport_init_paths(void)
+BOOL paneport_init_paths( const struct wine_paneport_session *session )
 {
-    init_paths();
+    Dl_info info;
+    size_t len;
+    BOOL frameworks = session->struct_size >= sizeof(*session) &&
+                      session->layout == WINE_PANEPORT_LAYOUT_FRAMEWORKS;
+
+    if (!frameworks)
+    {
+        init_paths();
+        return TRUE;
+    }
+
+    /* the NLS files are read from nls/ in data_dir, so nls_folder must be a folder of that name */
+    if (!session->pe_folder || session->pe_folder[0] != '/' ||
+        !session->unix_folder || session->unix_folder[0] != '/' ||
+        !session->nls_folder || session->nls_folder[0] != '/' ||
+        (len = strlen( session->nls_folder )) < 5 || strcmp( session->nls_folder + len - 4, "/nls" ))
+        return FALSE;
+
+    if (!dladdr( paneport_init_paths, &info ) || !(ntdll_dir = realpath_dirname( info.dli_fname )))
+        fatal_error( "cannot get path to ntdll\n" );
+
+    build_dir = NULL;
+    alt_build_dir = NULL;
+    bin_dir = NULL;
+    dll_dir = strdup( session->pe_folder );
+    unix_folder = strdup( session->unix_folder );
+    nls_folder = strdup( session->nls_folder );
+    data_dir = strndup( session->nls_folder, len - 4 );
+    /* an app has no loader to start: the name is only argv[0] of the process and WINELOADER */
+    wineloader = build_path( dll_dir, "wine" );
+
+    set_dll_path();
+    set_system_dll_path();
+    set_home_dir();
+    set_config_dir();
+    return TRUE;
 }
 
 
@@ -2203,6 +2276,7 @@ void paneport_start_process( int argc, char *argv[] )
  */
 char *paneport_server_library_path(void)
 {
+    if (unix_folder) return get_framework_unixlib_path( "wineserver", sizeof("wineserver") - 1 );
     if (bin_dir) return build_path( bin_dir, "wineserver.so" );
     if (build_dir) return build_path( build_dir, "server/wineserver.so" );
     return NULL;
@@ -2216,6 +2290,7 @@ char *paneport_server_library_path(void)
  */
 char *paneport_nls_dir(void)
 {
+    if (nls_folder) return strdup( nls_folder );
     if (build_dir) return build_path( build_dir, "nls" );
     return build_path( data_dir, "nls" );
 }

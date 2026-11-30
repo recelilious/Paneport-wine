@@ -265,21 +265,29 @@ static BOOL read_jit_pool(void)
  */
 static BOOL reserve_addresses( const struct wine_paneport_session *session )
 {
-    ULONG64 ranges[2 * 8];
+    const struct wine_paneport_reservation *reservations = NULL;
+    ULONG64 ranges[2 * 8], limit = 0, budget = 0;
     struct wine_address_space_stats stats;
     unsigned int count = 0;
     BOOL ret;
 
-    if (session->reservations)
+    /* A host of version 2 names no addresses, and gets the defaults. */
+    if (session->struct_size >= WINE_PANEPORT_SESSION_SIZE_V3)
     {
-        for ( ; session->reservations[count].size; count++)
+        limit = session->address_limit;
+        budget = session->address_budget;
+        reservations = session->reservations;
+    }
+    if (reservations)
+    {
+        for ( ; reservations[count].size; count++)
         {
             if (count == ARRAY_SIZE(ranges) / 2) return FALSE;
-            ranges[2 * count]     = session->reservations[count].address;
-            ranges[2 * count + 1] = session->reservations[count].size;
+            ranges[2 * count]     = reservations[count].address;
+            ranges[2 * count + 1] = reservations[count].size;
         }
     }
-    ret = virtual_reserve_session_addresses( session->address_limit, session->address_budget, ranges, count );
+    ret = virtual_reserve_session_addresses( limit, budget, ranges, count );
     virtual_get_address_space_stats( &stats );
     paneport_log( ret ? PP_WINE_LOG_INFO : PP_WINE_LOG_ERROR,
                   "address space: limit %llu budget %llu host_bytes %llu window_bytes %llu pieces %llu "
@@ -1547,7 +1555,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
     if (!host_bridge || host_bridge->struct_size < sizeof(*host_bridge) ||
         host_bridge->version < PP_WINE_BRIDGE_VERSION)
         return PP_WINE_E_INVALID_ARGUMENT;
-    if (!session || session->struct_size < sizeof(*session) ||
+    if (!session || session->struct_size < WINE_PANEPORT_SESSION_SIZE_V2 ||
         session->architecture != WINE_PANEPORT_ARCH_X86_64 ||
         !session->prefix_folder || session->prefix_folder[0] != '/')
         return PP_WINE_E_INVALID_ARGUMENT;
@@ -1580,7 +1588,12 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         paneport_log( PP_WINE_LOG_ERROR, "the session's environment could not be set" );
         return PP_WINE_E_OUT_OF_MEMORY;
     }
-    paneport_init_paths();
+    if (!paneport_init_paths( session ))
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "the session's folders are not absolute paths, or its "
+                      "NLS folder is not named nls" );
+        return PP_WINE_E_INVALID_ARGUMENT;
+    }
 
     /* umask can only be read by setting it, which must not race with the server thread */
     paneport_umask = umask( 0777 );
