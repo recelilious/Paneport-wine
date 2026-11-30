@@ -6,6 +6,7 @@
  * Changed for Paneport on 2026-11-23: declares single-process mode, and gives a thread's data a record for its thread control.
  * Changed for Paneport on 2026-11-27: declares signal_check_tsd.
  * Changed for Paneport on 2026-11-28: declares the JIT code pool's hand-over and counters, and the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
+ * Changed for Paneport on 2026-12-01: counts the images in the JIT code pool, and declares the reservation of a session's addresses and its counters.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -359,16 +360,38 @@ struct wine_jit_pool_stats
     ULONG64 allocations;            /* ranges handed out */
     ULONG64 frees;                  /* ranges given back */
     ULONG64 refusals;               /* requests that the pool could not serve */
-    ULONG64 exec_pages_outside;     /* host pages made executable outside the pool, images of
-                                     * the native machine not counted */
+    ULONG64 exec_pages_outside;     /* host pages made executable outside the pool, images not
+                                     * counted */
     ULONG64 exec_pages_denied;      /* host pages for which Windows code asked for execute
                                      * permission and the host gave none, counted per request */
-    ULONG64 image_exec_pages;       /* executable host pages of native images now */
-    ULONG64 image_exec_peak_pages;  /* and at their largest */
+    ULONG64 image_exec_pages_outside; /* host pages of images made executable outside the pool */
+    ULONG64 image_bytes;            /* the spans of the images that are mapped in the pool now */
+    ULONG64 image_peak_bytes;       /* and at their largest */
+    ULONG64 image_code_bytes;       /* the host pages of their native code, which stay the pool's */
+    ULONG64 image_code_peak_bytes;  /* and at their largest */
+    ULONG64 image_slots;            /* spans that the pool keeps for image files, mapped or not */
+    ULONG64 image_slot_bytes;       /* and their size */
+    ULONG64 image_reuses;           /* images that took the span that their file had left */
+    ULONG64 image_spill_bytes;      /* spans outside the part that is kept for images */
+};
+
+/* what a session of single-process mode reserved of the address space */
+struct wine_address_space_stats
+{
+    ULONG64 limit;         /* where the session's addresses end */
+    ULONG64 budget;        /* the size that the window may have */
+    ULONG64 host_bytes;    /* the ranges that the host reserved for the session */
+    ULONG64 window_bytes;  /* the free ranges that the session reserved itself */
+    ULONG64 pieces;        /* and how many they are */
+    ULONG64 free_bytes;    /* the free addresses below the limit that the walk saw afterwards;
+                            * it stops counting once the host has its room */
 };
 
 extern BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned int count );
 extern void virtual_get_jit_pool_stats( struct wine_jit_pool_stats *stats );
+extern BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULONG64 *ranges,
+                                               unsigned int count );
+extern void virtual_get_address_space_stats( struct wine_address_space_stats *stats );
 extern void wait_suspend( CONTEXT *context );
 extern NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
                                   CONTEXT *context, BOOL first_chance );

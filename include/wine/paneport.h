@@ -43,11 +43,20 @@
 extern "C" {
 #endif
 
-/* The version of these declarations: 2 added the query of a process. */
-#define WINE_PANEPORT_ENTRY_VERSION 2
+/* The version of these declarations: 2 added the query of a process, 3 the session's
+ * addresses. */
+#define WINE_PANEPORT_ENTRY_VERSION 3
 
 /* The architecture of a session's programs. */
 #define WINE_PANEPORT_ARCH_X86_64 1
+
+/* A range of addresses that the host reserved for the session, with inaccessible memory,
+ * before anything else could take it. */
+struct wine_paneport_reservation
+{
+    uint64_t    address;        /* a multiple of 64 KiB, above the low 4 GiB */
+    uint64_t    size;           /* in bytes, a multiple of 64 KiB; 0 ends the list */
+};
 
 /* A session. */
 struct wine_paneport_session
@@ -57,6 +66,17 @@ struct wine_paneport_session
     const char *prefix_folder;  /* absolute Unix path of the prefix's folder */
     const char *environment;    /* "NAME=value" strings, each NUL-terminated, ending with an
                                    empty string; or NULL */
+    uint64_t    address_limit;  /* where the host's address space ends, when the host knows a
+                                   lower end than the system reports; or 0 */
+    uint64_t    address_budget; /* how many bytes of addresses the session may reserve for
+                                   Windows code, the reservations below included; or 0 for
+                                   the default, 8 GiB in a space of up to 64 GiB and 24 GiB
+                                   in a larger one */
+    const struct wine_paneport_reservation *reservations;
+                                /* the ranges that the host reserved for the session, ending
+                                   with a size of 0, which hold the preferred base of an EXE:
+                                   Wine keeps them for the main image, then uses them as its
+                                   own; or NULL */
 };
 
 /* A launch of a Windows program as a process of the session. */

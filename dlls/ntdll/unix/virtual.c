@@ -5,6 +5,7 @@
  * Changed for Paneport on 2026-11-15: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, and maps ARM64EC code with MAP_JIT on Apple silicon.
  * Changed for Paneport on 2026-11-25: in single-process mode, ends the app through the host instead of exiting when the shared user data or the ARM64EC code map cannot be mapped.
  * Changed for Paneport on 2026-11-28: serves ARM64EC code from the host's JIT code pool, gives no other memory execute permission but the images of the native machine, and adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
+ * Changed for Paneport on 2026-12-01: places the images of the native machine in the JIT code pool, so that nothing outside it is executable, reads the host's address limit from the system, and in single-process mode reserves a bounded window of addresses instead of every free range.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -71,8 +72,10 @@
 # include <mach/mach_init.h>
 # include <mach/mach_vm.h>
 # include <mach/task.h>
+# include <mach/task_info.h>
 # include <mach/thread_state.h>
 # include <mach/vm_map.h>
+# include <libkern/OSCacheControl.h>
 #undef host_page_size
 #endif
 
@@ -138,7 +141,7 @@ struct file_view
 #define VPROT_PLACEHOLDER      0x0400
 #define VPROT_FREE_PLACEHOLDER 0x0800
 #define VPROT_JIT              0x1000  /* view mapped with MAP_JIT (Apple silicon), or taken from the JIT code pool */
-#define VPROT_NATIVE_IMAGE     0x2000  /* image whose code the host runs itself (ARM64, ARM64EC, ARM64X) */
+#define VPROT_POOL_IMAGE       0x2000  /* image whose code the host runs itself (ARM64, ARM64EC, ARM64X), placed in the JIT code pool */
 
 /* Conversion from VPROT_* to Win32 flags */
 static const BYTE VIRTUAL_Win32Flags[16] =
@@ -1401,13 +1404,24 @@ static void virtual_release_address_space(void)
  * one address, readable and writable at another. No page is ever writable and executable at
  * once, and neither view can be given the other's permission. The host lists the regions
  * through the bridge's get_jit_pool, and the allocator below hands their memory out: to the
- * translator, whose requests for ARM64EC code map_jit_view serves from it, and later to the
- * code of PE images, for which the last region is kept.
+ * translator, whose requests for ARM64EC code map_jit_view serves from it, and to the images
+ * of the native machine (ARM64, ARM64EC, ARM64X), for which the last region is kept.
  *
- * A view of pool memory lies at the execute address and carries VPROT_JIT. Its protections are
- * bookkeeping only: nothing here calls mmap, munmap or mprotect on pool memory. Whoever writes
- * code asks __wine_jit_get_write_address for the alias of a range and writes there. With a
- * pool, nothing outside it is given PROT_EXEC but the images of the native machine.
+ * A view of generated code lies at the execute address and carries VPROT_JIT. Its protections
+ * are bookkeeping only: nothing here calls mmap, munmap or mprotect on pool memory. Whoever
+ * writes code asks __wine_jit_get_write_address for the alias of a range and writes there.
+ *
+ * An image of the native machine gets its whole span from the pool, at the execute address,
+ * because its code reaches its data at fixed distances, and carries VPROT_POOL_IMAGE. The
+ * host pages of its native code stay pool memory, and the loader writes them through the
+ * alias. Every other host page of the span, the header included, is replaced by ordinary
+ * memory with a fixed mapping, and behaves as the memory of any image; the same range of the
+ * alias is replaced by inaccessible memory, so that the pool's pages there are given up. A
+ * replaced page can never run code again, so an image's span stays with its file when the
+ * image is unmapped, as a slot that the same file takes again when it is mapped again.
+ *
+ * With a pool, nothing outside it is given PROT_EXEC: the code of the guest's own images and
+ * the memory that it allocates as executable is read by the translator, never run.
  *
  * The pool is cut into granules of the allocation granularity, each with a state byte. A freed
  * range keeps its contents until it is handed out again, and is cleared through the alias
@@ -1418,8 +1432,9 @@ static void virtual_release_address_space(void)
 #define JIT_POOL_GRANULE_SHIFT 16
 #define JIT_POOL_GRANULE_SIZE  ((size_t)1 << JIT_POOL_GRANULE_SHIFT)
 
-#define JIT_GRANULE_USED   0x01  /* part of a view */
+#define JIT_GRANULE_USED   0x01  /* part of a view, or of an image's slot */
 #define JIT_GRANULE_DIRTY  0x02  /* was part of a view before: cleared when handed out again */
+#define JIT_GRANULE_IMAGE  0x04  /* part of an image's slot, which keeps it */
 
 struct jit_pool_region
 {
@@ -1427,12 +1442,29 @@ struct jit_pool_region
     char   *write;     /* the same memory in the writable alias */
     size_t  granules;  /* number of granules */
     BYTE   *state;     /* JIT_GRANULE_ flags of each granule */
+    BYTE   *replaced;  /* for each Windows page, whether ordinary memory replaced it */
+};
+
+/* the span of an image in the pool, which stays with the image's file */
+struct jit_image_slot
+{
+    dev_t   dev;        /* the file, as fstat names it */
+    ino_t   ino;
+    off_t   file_size;
+    time_t  mtime;
+    char   *base;       /* execute address of the span */
+    size_t  size;       /* size of the image's view */
+    size_t  code_size;  /* size of the host pages that hold its native code */
+    BOOL    used;       /* whether a view has it now */
 };
 
 static struct jit_pool_region jit_pool[JIT_POOL_MAX_REGIONS];
 static unsigned int jit_pool_count;          /* number of regions; 0 without a pool */
 static unsigned int jit_pool_code_regions;   /* the first regions, which serve generated code;
-                                              * the rest is kept for the code of PE images */
+                                              * the rest is kept for the images */
+static struct jit_image_slot *jit_image_slots;
+static unsigned int jit_image_slot_count;
+static unsigned int jit_image_slot_capacity;
 static struct wine_jit_pool_stats jit_pool_stats;
 
 
@@ -1452,14 +1484,17 @@ BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned 
         /* granules start on multiples of the allocation granularity of the execute address */
         UINT_PTR start = ((UINT_PTR)regions[i].exec + JIT_POOL_GRANULE_SIZE - 1) & ~(JIT_POOL_GRANULE_SIZE - 1);
         UINT_PTR end = ((UINT_PTR)regions[i].exec + regions[i].size) & ~(JIT_POOL_GRANULE_SIZE - 1);
-        void *state;
+        void *state, *replaced;
 
         if (!regions[i].exec || !regions[i].write || end <= start) return FALSE;
         if (end > (UINT_PTR)user_space_limit) return FALSE;
         jit_pool[i].granules = (end - start) >> JIT_POOL_GRANULE_SHIFT;
         state = mmap( NULL, jit_pool[i].granules, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
         if (state == MAP_FAILED) return FALSE;
+        replaced = mmap( NULL, (end - start) >> page_shift, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
+        if (replaced == MAP_FAILED) return FALSE;
         jit_pool[i].state = state;
+        jit_pool[i].replaced = replaced;
         jit_pool[i].exec  = (char *)start;
         jit_pool[i].write = (char *)regions[i].write + (start - (UINT_PTR)regions[i].exec);
         jit_pool_stats.pool_bytes += end - start;
@@ -1611,20 +1646,166 @@ static void jit_pool_free( void *addr, size_t size )
 
 
 /***********************************************************************
- *           count_exec_host_pages
+ *           is_jit_pool_page
  *
- * Count the host pages of a view that the host maps executable.
+ * Whether an address lies in memory of the pool: in a region, and not in a page of an image
+ * that ordinary memory replaced.
+ */
+static BOOL is_jit_pool_page( const void *addr )
+{
+    struct jit_pool_region *region;
+
+    if (!jit_pool_count || !(region = find_jit_pool_region( addr, 0 ))) return FALSE;
+    return !region->replaced[((const char *)addr - region->exec) >> page_shift];
+}
+
+
+/***********************************************************************
+ *           image_write_ptr
+ *
+ * The address at which the loader writes to an address of an image: the alias for the native
+ * code of an image in the JIT code pool, and the address itself for everything else.
+ */
+static void *image_write_ptr( void *addr )
+{
+    struct jit_pool_region *region;
+    size_t offset;
+
+    if (!jit_pool_count || !(region = find_jit_pool_region( addr, 0 ))) return addr;
+    offset = (char *)addr - region->exec;
+    return region->replaced[offset >> page_shift] ? addr : region->write + offset;
+}
+
+
+/***********************************************************************
+ *           find_jit_image_slot
+ *
+ * Find the slot that a view of an image in the pool has, or NULL.
+ */
+static struct jit_image_slot *find_jit_image_slot( const void *base )
+{
+    unsigned int i;
+
+    for (i = 0; i < jit_image_slot_count; i++)
+        if (jit_image_slots[i].used && jit_image_slots[i].base == base) return &jit_image_slots[i];
+    return NULL;
+}
+
+
+/***********************************************************************
+ *           jit_pool_alloc_image
+ *
+ * Take the span of an image out of the pool: the slot that the same file left when it was
+ * unmapped, or a new range, from the end of the part that is kept for images, and from the
+ * end of generated code's part once that one is full. Returns NULL when no region has room.
  * virtual_mutex must be held by caller.
  */
-static size_t count_exec_host_pages( const struct file_view *view )
+static struct jit_image_slot *jit_pool_alloc_image( size_t size, const struct stat *st )
 {
-    const char *page = ROUND_ADDR( view->base, host_page_mask );
-    const char *end = (const char *)view->base + view->size;
-    size_t count = 0;
+    ssize_t count = (size + JIT_POOL_GRANULE_SIZE - 1) >> JIT_POOL_GRANULE_SHIFT;
+    struct jit_image_slot *slot;
+    unsigned int n;
+    ssize_t i, j;
+    int r;
 
-    for ( ; page < end; page += host_page_size)
-        if (get_unix_prot( get_host_page_vprot( page )) & PROT_EXEC) count++;
-    return count;
+    if (count <= 0) return NULL;
+    for (n = 0; n < jit_image_slot_count; n++)
+    {
+        slot = &jit_image_slots[n];
+        if (slot->used || slot->size != size) continue;
+        if (slot->dev != st->st_dev || slot->ino != st->st_ino) continue;
+        if (slot->file_size != st->st_size || slot->mtime != st->st_mtime) continue;
+        jit_pool_stats.image_reuses++;
+        goto found;
+    }
+    if (jit_image_slot_count == jit_image_slot_capacity)
+    {
+        unsigned int capacity = jit_image_slot_capacity + 64;
+        struct jit_image_slot *slots = realloc( jit_image_slots, capacity * sizeof(*slots) );
+
+        if (!slots) return NULL;
+        jit_image_slots = slots;
+        jit_image_slot_capacity = capacity;
+    }
+    for (r = jit_pool_count - 1; r >= 0; r--)
+    {
+        struct jit_pool_region *region = &jit_pool[r];
+
+        for (i = (ssize_t)region->granules - count; i >= 0; i--)
+        {
+            char *ptr = region->exec + ((size_t)i << JIT_POOL_GRANULE_SHIFT);
+
+            for (j = count - 1; j >= 0; j--) if (region->state[i + j] & JIT_GRANULE_USED) break;
+            if (j >= 0)
+            {
+                i -= count - 1 - j;  /* the next range that ends below the granule in use */
+                continue;
+            }
+            if (mem_area_state( find_mem_area( ptr )) != AREA_FREE)
+            {
+                ERR( "the JIT code pool at %p lies in an area that Wine reserved\n", ptr );
+                return NULL;
+            }
+            for (j = 0; j < count; j++)
+                region->state[i + j] = JIT_GRANULE_USED | JIT_GRANULE_DIRTY | JIT_GRANULE_IMAGE;
+            slot = &jit_image_slots[jit_image_slot_count++];
+            slot->dev       = st->st_dev;
+            slot->ino       = st->st_ino;
+            slot->file_size = st->st_size;
+            slot->mtime     = st->st_mtime;
+            slot->base      = ptr;
+            slot->size      = size;
+            jit_pool_stats.image_slots++;
+            jit_pool_stats.image_slot_bytes += (size_t)count << JIT_POOL_GRANULE_SHIFT;
+            if ((unsigned int)r < jit_pool_code_regions && jit_pool_code_regions < jit_pool_count)
+                jit_pool_stats.image_spill_bytes += (size_t)count << JIT_POOL_GRANULE_SHIFT;
+            goto found;
+        }
+    }
+    jit_pool_stats.refusals++;
+    return NULL;
+
+found:
+    slot->used = TRUE;
+    slot->code_size = 0;
+    jit_pool_stats.image_bytes += (size_t)count << JIT_POOL_GRANULE_SHIFT;
+    if (jit_pool_stats.image_bytes > jit_pool_stats.image_peak_bytes)
+        jit_pool_stats.image_peak_bytes = jit_pool_stats.image_bytes;
+    return slot;
+}
+
+
+/***********************************************************************
+ *           jit_pool_release_image
+ *
+ * Leave the span of an image in the pool to its slot, when its view goes away. The ordinary
+ * memory that replaced parts of the span gives its pages up and stays inaccessible; the pages
+ * of the native code stay as they are, for the same file to take them again.
+ * virtual_mutex must be held by caller.
+ */
+static void jit_pool_release_image( void *base, size_t size )
+{
+    struct jit_pool_region *region = find_jit_pool_region( base, size );
+    struct jit_image_slot *slot = find_jit_image_slot( base );
+    size_t count = (size + JIT_POOL_GRANULE_SIZE - 1) >> JIT_POOL_GRANULE_SHIFT;
+    char *addr = base, *end = (char *)base + ROUND_SIZE( 0, size, host_page_mask );
+
+    if (!region || !slot) return;
+    while (addr < end)
+    {
+        char *start = addr;
+
+        if (!region->replaced[(addr - region->exec) >> page_shift])
+        {
+            addr += host_page_size;
+            continue;
+        }
+        while (addr < end && region->replaced[(addr - region->exec) >> page_shift]) addr += host_page_size;
+        anon_mmap_fixed( start, addr - start, PROT_NONE, 0 );
+    }
+    jit_pool_stats.image_bytes -= min( jit_pool_stats.image_bytes, count << JIT_POOL_GRANULE_SHIFT );
+    jit_pool_stats.image_code_bytes -= min( jit_pool_stats.image_code_bytes, slot->code_size );
+    slot->used = FALSE;
 }
 
 
@@ -1708,10 +1889,9 @@ static void unregister_view( struct file_view *view )
  */
 static void delete_view( struct file_view *view ) /* [in] View */
 {
-    if (jit_pool_count && (view->protect & VPROT_NATIVE_IMAGE))
-        jit_pool_stats.image_exec_pages -= min( jit_pool_stats.image_exec_pages, count_exec_host_pages( view ));
-    /* pool memory is never unmapped: its range goes back to the pool */
-    if (jit_pool_count && (view->protect & VPROT_JIT)) jit_pool_free( view->base, view->size );
+    /* pool memory is never unmapped: its range goes back to the pool, or stays with its image */
+    if (jit_pool_count && (view->protect & VPROT_POOL_IMAGE)) jit_pool_release_image( view->base, view->size );
+    else if (jit_pool_count && (view->protect & VPROT_JIT)) jit_pool_free( view->base, view->size );
     else if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
     set_page_vprot( view->base, view->size, 0 );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
@@ -1850,19 +2030,24 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 {
     if (jit_pool_count)
     {
-        /* with the host's JIT code pool, the only memory outside it that the host may execute
-         * is the images of the native machine, until their code is placed in the pool too.
-         * Everything else that Windows code marks executable is code of the guest, which the
-         * translator reads and never runs. */
+        /* with the host's JIT code pool, the host executes no memory outside it: the images of
+         * the native machine have their code in the pool, and everything else that Windows
+         * code marks executable is code of the guest, which the translator reads and never
+         * runs. Only a view whose mapping is not ours keeps what it has, and is counted. */
         if (unix_prot & PROT_EXEC)
         {
             struct file_view *view = find_view( base, 0 );
 
             if (view && (view->protect & VPROT_SYSTEM))
-                jit_pool_stats.exec_pages_outside += size / host_page_size;
-            else if (!view || !(view->protect & VPROT_NATIVE_IMAGE))
             {
-                jit_pool_stats.exec_pages_denied += size / host_page_size;
+                if (view->protect & SEC_IMAGE) jit_pool_stats.image_exec_pages_outside += size / host_page_size;
+                else jit_pool_stats.exec_pages_outside += size / host_page_size;
+            }
+            else
+            {
+                /* the ordinary memory of an image in the pool holds no native code */
+                if (!view || !(view->protect & VPROT_POOL_IMAGE))
+                    jit_pool_stats.exec_pages_denied += size / host_page_size;
                 unix_prot &= ~PROT_EXEC;
             }
         }
@@ -1881,19 +2066,16 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 
 
 /***********************************************************************
- *           mprotect_range
+ *           mprotect_host_range
  *
  * Call mprotect on a page range, applying the protections from the per-page byte.
  */
-static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+static int mprotect_host_range( void *base, size_t size, BYTE set, BYTE clear )
 {
     size_t i, count;
     char *addr = ROUND_ADDR( base, host_page_mask );
     int prot, next;
     BYTE vprot;
-
-    /* the protections of pool memory are fixed: a view of it keeps them as bookkeeping only */
-    if (is_jit_pool_address( base )) return 0;
 
     size = ROUND_SIZE( base, size, host_page_mask );
 
@@ -1910,6 +2092,38 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
         count = 0;
     }
     return mprotect_exec( addr, count * host_page_size, prot );
+}
+
+
+/***********************************************************************
+ *           mprotect_range
+ *
+ * Apply the protections from the per-page byte to a page range. The protections of pool
+ * memory are fixed, and a view of it keeps them as bookkeeping only; inside the pool, only
+ * the ordinary memory that replaced parts of an image is protected as other memory is.
+ */
+static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+{
+    char *addr, *end;
+
+    if (!is_jit_pool_address( base )) return mprotect_host_range( base, size, set, clear );
+
+    addr = ROUND_ADDR( base, host_page_mask );
+    end = addr + ROUND_SIZE( base, size, host_page_mask );
+    while (addr < end)
+    {
+        char *start = addr;
+
+        if (!is_jit_pool_address( addr )) break;
+        if (is_jit_pool_page( addr ))
+        {
+            addr += host_page_size;
+            continue;
+        }
+        while (addr < end && is_jit_pool_address( addr ) && !is_jit_pool_page( addr )) addr += host_page_size;
+        if (mprotect_host_range( start, addr - start, set, clear )) return -1;
+    }
+    return 0;
 }
 
 
@@ -2585,7 +2799,7 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
     }
 
     /* a view of pool memory is freed as a whole */
-    if (jit_pool_count && (view->protect & VPROT_JIT)) return STATUS_UNABLE_TO_FREE_VM;
+    if (jit_pool_count && (view->protect & (VPROT_JIT | VPROT_POOL_IMAGE))) return STATUS_UNABLE_TO_FREE_VM;
 
     /* new view needs to start on page boundary */
 
@@ -2747,13 +2961,222 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, 
 }
 
 /***********************************************************************
+ * The addresses of a session of Paneport's single-process mode.
+ *
+ * Wine as a process of its own reserves every free range of the low 64 GiB, and a large range
+ * above the kernel's, so that Windows code finds its addresses free. In single-process mode
+ * the address space is the host's too, and the map of an iOS app may end at 63 GiB: reserving
+ * every free range there would leave the host nothing to allocate from. So a session reserves
+ * a bounded window instead, when it starts: the ranges that the host reserved for it before
+ * anything else could take them, which stay out of use until the main image is mapped, since
+ * they hold the preferred base of an EXE; then free ranges above the low 4 GiB, the lowest
+ * first, until the session's budget is spent. A window that would leave the host less than
+ * SESSION_HOST_ROOM of free addresses below the limit is given back, and the session fails.
+ */
+
+#define SESSION_MAX_RANGES  32
+#define SESSION_MIN_PIECE   ((size_t)64 << 20)   /* no free range smaller than this is taken */
+#define SESSION_HOST_ROOM   ((ULONG64)4 << 30)   /* what the window must leave the host */
+
+struct session_range
+{
+    void   *base;
+    size_t  size;
+    BOOL    held;   /* reserved by the host, and kept for the main image until it is mapped */
+};
+
+static struct session_range session_ranges[SESSION_MAX_RANGES];
+static unsigned int session_range_count;
+static UINT_PTR session_address_limit;  /* the limit of a session's addresses, or 0 without a session */
+static struct wine_address_space_stats session_address_stats;
+
+
+/***********************************************************************
+ *           get_system_addr_space_limit
+ *
+ * Where the system says that the address space of this process ends.
+ */
+#ifdef __APPLE__
+static UINT_PTR get_system_addr_space_limit(void)
+{
+    /* See MACH_VM_MAX_ADDRESS_RAW in xnu osfmk/mach/arm/vm_param.h */
+    UINT_PTR limit = 0x7ffffe000000;
+#if defined(__aarch64__) && defined(TASK_VM_INFO)
+    /* the map of a process may end far below that: an iOS app's map ends at 63 GiB, or a
+     * little above 448 GiB, depending on the system and on the app's entitlements */
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+
+    memset( &info, 0, sizeof(info) );
+    if (!task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count ) &&
+        info.max_address > limit_4g && info.max_address < limit)
+        limit = info.max_address;
+#endif
+    return limit;
+}
+#endif  /* __APPLE__ */
+
+
+/***********************************************************************
+ *           virtual_reserve_session_addresses
+ *
+ * Reserve the addresses of a session of Paneport's single-process mode, once, when the
+ * session starts. limit is where the host says that its address space ends, or 0 for what
+ * the system reports; budget is the size of the window, or 0 for the default; ranges holds
+ * count pairs of the base and the size of the ranges that the host reserved for the session.
+ * Returns FALSE when the ranges are not usable, or when the window would leave the host too
+ * little; nothing stays reserved then.
+ */
+BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULONG64 *ranges, unsigned int count )
+{
+#if defined(__APPLE__) && defined(__aarch64__)
+    const size_t align_mask = 0xffffff;  /* as reserve_area aligns above 4 GiB */
+    UINT_PTR host_limit = get_system_addr_space_limit();
+    vm_address_t address = limit_4g, window_end;
+    ULONG64 taken = 0, room = 0;
+    unsigned int i;
+
+    if (session_address_limit) return FALSE;
+    if (limit && limit < host_limit) host_limit = limit;
+    host_limit &= ~granularity_mask;
+    if (host_limit <= limit_4g) return FALSE;
+    if (!budget) budget = host_limit <= ((UINT_PTR)64 << 30) ? (ULONG64)8 << 30 : (ULONG64)24 << 30;
+    window_end = min( host_limit, (UINT_PTR)64 << 30 );  /* above lie the kernel's own ranges */
+
+    for (i = 0; i < count; i++)
+    {
+        ULONG64 base = ranges[2 * i], size = ranges[2 * i + 1];
+
+        if (!size) continue;
+        if (((base | size) & granularity_mask) || base < limit_4g || base + size < base ||
+            base + size > host_limit || session_range_count == SESSION_MAX_RANGES)
+        {
+            session_range_count = 0;
+            return FALSE;
+        }
+        session_ranges[session_range_count].base = (void *)(UINT_PTR)base;
+        session_ranges[session_range_count].size = size;
+        session_ranges[session_range_count].held = TRUE;
+        session_range_count++;
+        session_address_stats.host_bytes += size;
+        taken += size;
+    }
+
+    while (address < host_limit)
+    {
+        vm_address_t region = address;
+        vm_size_t region_size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        vm_address_t hole = (address + align_mask) & ~(vm_address_t)align_mask;
+
+        /* find the mapped region at or above the current address */
+        if (vm_region_64( mach_task_self(), &region, &region_size, VM_REGION_BASIC_INFO_64,
+                          (vm_region_info_t)&info, &info_count, &object ))
+        {
+            region = host_limit;
+            region_size = 0;
+        }
+        if (region > host_limit) region = host_limit;
+
+        if (hole < region)
+        {
+            size_t want = 0;
+
+            if (hole < window_end && taken < budget && session_range_count < SESSION_MAX_RANGES)
+            {
+                ULONG64 left = (budget - taken + align_mask) & ~(ULONG64)align_mask;
+
+                want = (min( region, window_end ) - hole) & ~align_mask;
+                if (want > left) want = left;
+                if (want < SESSION_MIN_PIECE) want = 0;
+            }
+            if (want)
+            {
+                vm_address_t at = hole;
+
+                if (!vm_map( mach_task_self(), &at, want, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0, FALSE,
+                             VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY ))
+                {
+                    session_ranges[session_range_count].base = (void *)hole;
+                    session_ranges[session_range_count].size = want;
+                    session_ranges[session_range_count].held = FALSE;
+                    session_range_count++;
+                    session_address_stats.pieces++;
+                    session_address_stats.window_bytes += want;
+                    taken += want;
+                }
+                else want = 0;  /* something took the range first */
+            }
+            room += region - hole - want;
+        }
+        /* the walk ends once the window is whole and the host is known to have its room */
+        if (room >= SESSION_HOST_ROOM && (taken >= budget || region >= window_end)) break;
+        if (region + region_size <= address) break;
+        address = region + region_size;
+    }
+
+    session_address_stats.limit = host_limit;
+    session_address_stats.budget = budget;
+    session_address_stats.free_bytes = room;
+    if (room < SESSION_HOST_ROOM)
+    {
+        for (i = 0; i < session_range_count; i++)
+            if (!session_ranges[i].held)
+                vm_deallocate( mach_task_self(), (vm_address_t)session_ranges[i].base, session_ranges[i].size );
+        session_range_count = 0;
+        return FALSE;
+    }
+    session_address_limit = host_limit;
+#endif
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           virtual_get_address_space_stats
+ */
+void virtual_get_address_space_stats( struct wine_address_space_stats *stats )
+{
+    *stats = session_address_stats;
+}
+
+
+/***********************************************************************
+ *           release_session_ranges
+ *
+ * Take the ranges that the host reserved for the session into use, right before the main
+ * image is mapped: until then they are kept free of everything else, because the preferred
+ * base of an EXE lies in them and an EXE without relocations can be mapped nowhere else.
+ */
+static void release_session_ranges(void)
+{
+    sigset_t sigset;
+    unsigned int i;
+
+    if (!session_range_count) return;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (i = 0; i < session_range_count; i++)
+    {
+        if (!session_ranges[i].held) continue;
+        set_mem_area_state( session_ranges[i].base, session_ranges[i].size, AREA_RESERVED );
+        session_ranges[i].held = FALSE;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+
+
+/***********************************************************************
  *           get_host_addr_space_limit
  */
 static void *get_host_addr_space_limit(void)
 {
 #ifdef __APPLE__
-    /* See MACH_VM_MAX_ADDRESS_RAW in xnu osfmk/mach/arm/vm_param.h */
-    return (void *)0x7ffffe000000;
+    /* a session of Paneport's single-process mode has read the limit already, and the host
+     * may have lowered it */
+    if (session_address_limit) return (void *)session_address_limit;
+    return (void *)get_system_addr_space_limit();
 #elif defined _WIN64
     UINT_PTR addr = (UINT_PTR)1 << 63;
 
@@ -2856,7 +3279,7 @@ static void apply_arm64x_relocations( char *base, const IMAGE_BASE_RELOCATION *r
     {
         const USHORT *rel = (const USHORT *)(reloc + 1);
         const USHORT *rel_end = (const USHORT *)reloc + reloc->SizeOfBlock / sizeof(USHORT);
-        char *page = base + reloc->VirtualAddress;
+        char *page = image_write_ptr( base + reloc->VirtualAddress );
 
         while (rel < rel_end && *rel)
         {
@@ -3197,10 +3620,6 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     }
 
 #ifdef __aarch64__
-    /* the host runs the code of such an image itself, so it stays executable beside the pool */
-    if (image_info->machine == IMAGE_FILE_MACHINE_ARM64 || image_info->is_hybrid)
-        view->protect |= VPROT_NATIVE_IMAGE;
-
     if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG )))
     {
         if (image_info->machine == IMAGE_FILE_MACHINE_ARM64 &&
@@ -3293,13 +3712,6 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             ERR( "failed to set %08x protection on %s section %.8s, noexec filesystem?\n",
                  sec[i].Characteristics, debugstr_us(nt_name), sec[i].Name );
     }
-    if (jit_pool_count && (view->protect & VPROT_NATIVE_IMAGE))
-    {
-        jit_pool_stats.image_exec_pages += count_exec_host_pages( view );
-        if (jit_pool_stats.image_exec_pages > jit_pool_stats.image_exec_peak_pages)
-            jit_pool_stats.image_exec_peak_pages = jit_pool_stats.image_exec_pages;
-    }
-
 #ifdef VALGRIND_LOAD_PDB_DEBUGINFO
     VALGRIND_LOAD_PDB_DEBUGINFO(fd, ptr, total_size, ptr - (char *)wine_server_get_ptr( image_info->base ));
 #endif
@@ -3309,6 +3721,431 @@ done:
     free( sections );
     return status;
 }
+
+
+#ifdef __aarch64__
+
+/* what a host page of an image in the JIT code pool holds */
+#define POOL_PAGE_NONE  0  /* nothing yet */
+#define POOL_PAGE_DATA  1  /* ordinary memory, which replaced the pool's */
+#define POOL_PAGE_CODE  2  /* native code, in the pool's memory */
+
+/***********************************************************************
+ *           set_pool_image_pages
+ *
+ * Give the host pages of a range of an image in the JIT code pool their kind. A page of data
+ * is replaced by ordinary memory that reads as zeroes, and the same page of the alias by
+ * inaccessible memory; a page of code stays pool memory and is cleared through the alias.
+ * Fails with STATUS_INVALID_IMAGE_FORMAT when a page already has the other kind: native code
+ * cannot share a host page with anything else, since the page is either the pool's or not.
+ * virtual_mutex must be held by caller.
+ */
+static NTSTATUS set_pool_image_pages( struct file_view *view, BYTE *kinds, size_t start, size_t size, BYTE kind )
+{
+    struct jit_pool_region *region = find_jit_pool_region( view->base, view->size );
+    char *base = view->base;
+    size_t first = start / host_page_size;
+    size_t last = (start + size + host_page_mask) / host_page_size;
+    size_t limit = (view->size + host_page_mask) / host_page_size;
+    size_t i, run;
+
+    if (!region || first >= limit) return STATUS_INVALID_IMAGE_FORMAT;
+    if (last > limit) last = limit;
+
+    for (i = first; i < last; i++)
+    {
+        if (kinds[i] == kind) continue;
+        if (kinds[i] != POOL_PAGE_NONE) return STATUS_INVALID_IMAGE_FORMAT;
+        /* a page that was replaced for an earlier image of this slot cannot run code again */
+        if (kind == POOL_PAGE_CODE && region->replaced[(base + i * host_page_size - region->exec) >> page_shift])
+            return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    for (i = first; i < last; i = run)
+    {
+        char *addr = base + i * host_page_size;
+        size_t offset = addr - region->exec;
+        size_t len;
+
+        if (kinds[i] != POOL_PAGE_NONE)
+        {
+            run = i + 1;
+            continue;
+        }
+        for (run = i; run < last && kinds[run] == POOL_PAGE_NONE; run++) kinds[run] = kind;
+        len = (run - i) * host_page_size;
+        if (kind == POOL_PAGE_CODE)
+        {
+            memset( region->write + offset, 0, len );
+            continue;
+        }
+        if (anon_mmap_fixed( addr, len, PROT_READ | PROT_WRITE, 0 ) == MAP_FAILED)
+        {
+            ERR( "mmap error %s, range %p-%p in the JIT code pool\n", strerror(errno), addr, addr + len );
+            return STATUS_NO_MEMORY;
+        }
+        memset( region->replaced + (offset >> page_shift), 1, len >> page_shift );
+        /* nothing is written through the alias of this range any more: it gives its pages up */
+        anon_mmap_fixed( region->write + offset, len, PROT_NONE, 0 );
+    }
+    return STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
+ *           is_pool_image_data
+ *
+ * Whether a range of an image in the JIT code pool lies in pages that are loaded as data.
+ */
+static BOOL is_pool_image_data( const struct file_view *view, const BYTE *kinds, size_t start, size_t size )
+{
+    size_t i;
+
+    if (!size || start >= view->size || size > view->size - start) return FALSE;
+    for (i = start / host_page_size; i <= (start + size - 1) / host_page_size; i++)
+        if (kinds[i] != POOL_PAGE_DATA) return FALSE;
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           get_pool_image_code_map
+ *
+ * Find the code map of a hybrid image whose header and non-executable sections are loaded:
+ * the ranges of its ARM64, ARM64EC and x86-64 code. Returns NULL for an image without one.
+ */
+static const IMAGE_CHPE_RANGE_ENTRY *get_pool_image_code_map( struct file_view *view, const BYTE *kinds,
+                                                              IMAGE_NT_HEADERS *nt, ULONG *count )
+{
+    const IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
+    const IMAGE_ARM64EC_METADATA *metadata;
+    const IMAGE_DATA_DIRECTORY *dir;
+    char *base = view->base;
+    ULONG_PTR rva;
+    ULONG size;
+
+    if (!(dir = get_data_dir( nt, view->size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG ))) return NULL;
+    if (!is_pool_image_data( view, kinds, dir->VirtualAddress, dir->Size )) return NULL;
+    if (dir->Size < sizeof(cfg->Size)) return NULL;
+    cfg = (const IMAGE_LOAD_CONFIG_DIRECTORY *)(base + dir->VirtualAddress);
+    size = min( dir->Size, cfg->Size );
+    if (size <= offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer )) return NULL;
+    if (!cfg->CHPEMetadataPointer) return NULL;
+    rva = cfg->CHPEMetadataPointer - nt->OptionalHeader.ImageBase;
+    if (!is_pool_image_data( view, kinds, rva, sizeof(*metadata) )) return NULL;
+    metadata = (const IMAGE_ARM64EC_METADATA *)(base + rva);
+    if (!metadata->CodeMap || !metadata->CodeMapCount) return NULL;
+    if (metadata->CodeMapCount > view->size / sizeof(IMAGE_CHPE_RANGE_ENTRY)) return NULL;
+    if (!is_pool_image_data( view, kinds, metadata->CodeMap,
+                             metadata->CodeMapCount * sizeof(IMAGE_CHPE_RANGE_ENTRY) )) return NULL;
+    *count = metadata->CodeMapCount;
+    return (const IMAGE_CHPE_RANGE_ENTRY *)(base + metadata->CodeMap);
+}
+
+
+/***********************************************************************
+ *           is_native_code_section
+ *
+ * Whether a section holds code that the host runs itself: it is executable and, by the code
+ * map of a hybrid image, does not hold x86-64 code only. A section of x86-64 code only, such
+ * as the export thunks of an ARM64X file, is data to the translator, and stays writable for a
+ * guest that patches it.
+ */
+static BOOL is_native_code_section( const IMAGE_SECTION_HEADER *sec, size_t map_size,
+                                    const IMAGE_CHPE_RANGE_ENTRY *map, ULONG count )
+{
+    BOOL emulated = FALSE;
+    ULONG i;
+
+    if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) return FALSE;
+    if (!map) return TRUE;
+    for (i = 0; i < count; i++)
+    {
+        ULONG64 start = map[i].StartOffset & ~3;
+
+        if (start >= (ULONG64)sec->VirtualAddress + map_size || start + map[i].Length <= sec->VirtualAddress)
+            continue;
+        if ((map[i].StartOffset & 3) != 2 /* x86-64 */) return TRUE;
+        emulated = TRUE;
+    }
+    /* a section that the map does not name counts as native */
+    return !emulated;
+}
+
+
+/***********************************************************************
+ *           map_image_into_pool_view
+ *
+ * Map an image of the native machine into its view in the JIT code pool.
+ * virtual_mutex must be held by caller.
+ *
+ * The header and the sections without native code are loaded into ordinary memory that
+ * replaces the pool's, the sections of native code through the alias. The image is always
+ * relocated here, to where it is, before any protection is set: its native code cannot be
+ * written later, so nothing is left for the PE side to relocate.
+ */
+static NTSTATUS map_image_into_pool_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
+                                          struct pe_image_info *image_info, USHORT machine )
+{
+    struct jit_image_slot *slot = find_jit_image_slot( view->base );
+    const IMAGE_CHPE_RANGE_ENTRY *code_map = NULL;
+    IMAGE_SECTION_HEADER *sec = NULL;
+    IMAGE_DATA_DIRECTORY *dir;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    NTSTATUS status = STATUS_INVALID_IMAGE_FORMAT;
+    struct stat st;
+    char *ptr = view->base;
+    char *alias = jit_pool_write_address( view->base, view->size );
+    char *header_end;
+    SIZE_T header_size, total_size = view->size;
+    SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
+    SIZE_T host_pages = (total_size + host_page_mask) / host_page_size;
+    SIZE_T code_size = 0, page, run;
+    ULONG code_map_count = 0;
+    BYTE *kinds;
+    INT_PTR delta;
+    int i, pass;
+
+    TRACE_(module)( "mapping PE file %s at %p-%p in the JIT code pool\n", debugstr_us(nt_name), ptr, ptr + total_size );
+
+    /* a file that is mapped flat has no section of its own for its code */
+    if (image_info->image_flags & IMAGE_FLAGS_ImageMappedFlat) return status;
+    if (!slot || !alias || fstat( fd, &st )) return status;
+    if (!(kinds = calloc( host_pages, 1 ))) return STATUS_NO_MEMORY;
+
+    /* the header */
+
+    header_size = min( image_info->header_size, st.st_size );
+    if (header_size < sizeof(*dos) || ROUND_SIZE( 0, header_size, align_mask ) > total_size) goto done;
+    if ((status = set_pool_image_pages( view, kinds, 0, ROUND_SIZE( 0, header_size, align_mask ), POOL_PAGE_DATA )))
+        goto done;
+    status = STATUS_INVALID_IMAGE_FORMAT;
+    if (pread( fd, ptr, header_size, 0 ) != (ssize_t)header_size) goto done;
+    dos = (IMAGE_DOS_HEADER *)ptr;
+    header_end = ptr + ROUND_SIZE( 0, header_size, align_mask );
+    if (dos->e_lfanew < 0 || (SIZE_T)dos->e_lfanew > header_size) goto done;
+    nt = (IMAGE_NT_HEADERS *)(ptr + dos->e_lfanew);
+    if ((char *)(nt + 1) > header_end) goto done;
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) goto done;
+    if ((char *)(IMAGE_FIRST_SECTION( nt ) + nt->FileHeader.NumberOfSections) > header_end) goto done;
+    if (!(sec = malloc( sizeof(*sec) * (nt->FileHeader.NumberOfSections + 1) )))
+    {
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
+    memcpy( sec, IMAGE_FIRST_SECTION( nt ), sizeof(*sec) * nt->FileHeader.NumberOfSections );
+
+    /* the sections: first those that cannot hold code, among which the code map lies, then
+     * the executable ones, each as native code or as data by the code map */
+
+    for (pass = 0; pass < 2; pass++)
+    {
+        if (pass) code_map = get_pool_image_code_map( view, kinds, nt, &code_map_count );
+
+        for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+        {
+            static const SIZE_T sector_align = 0x1ff;
+            SIZE_T map_size, file_start, file_size, end;
+            BOOL native;
+
+            if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != !pass) continue;
+
+            if (!sec[i].Misc.VirtualSize)
+                map_size = ROUND_SIZE( 0, sec[i].SizeOfRawData, align_mask );
+            else
+                map_size = ROUND_SIZE( 0, sec[i].Misc.VirtualSize, align_mask );
+
+            /* file positions are rounded to sector boundaries regardless of OptionalHeader.FileAlignment */
+            file_start = sec[i].PointerToRawData & ~sector_align;
+            file_size = ROUND_SIZE( sec[i].PointerToRawData, sec[i].SizeOfRawData, sector_align );
+            if (file_size > map_size) file_size = map_size;
+
+            end = sec[i].VirtualAddress + ROUND_SIZE( sec[i].VirtualAddress, map_size, align_mask );
+            if (sec[i].VirtualAddress > total_size || end > total_size || end < sec[i].VirtualAddress)
+            {
+                WARN_(module)( "%s section %.8s too large (%x+%lx/%lx)\n",
+                               debugstr_us(nt_name), sec[i].Name, sec[i].VirtualAddress, map_size, total_size );
+                goto done;
+            }
+            if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
+                (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
+            {
+                ERR_(module)( "%s has the shared section %.8s, which an image in the JIT code pool cannot have\n",
+                              debugstr_us(nt_name), sec[i].Name );
+                status = STATUS_NOT_SUPPORTED;
+                goto done;
+            }
+            if (!map_size) continue;
+
+            native = is_native_code_section( &sec[i], map_size, code_map, code_map_count );
+            if ((status = set_pool_image_pages( view, kinds, sec[i].VirtualAddress, map_size,
+                                                native ? POOL_PAGE_CODE : POOL_PAGE_DATA )))
+            {
+                if (status == STATUS_INVALID_IMAGE_FORMAT)
+                    ERR_(module)( "%s section %.8s shares a host page with %s, which the JIT code pool cannot hold\n",
+                                  debugstr_us(nt_name), sec[i].Name, native ? "data" : "native code" );
+                goto done;
+            }
+            status = STATUS_INVALID_IMAGE_FORMAT;
+
+            TRACE_(module)( "loading %s section %.8s at %p off %x size %x virt %x flags %x as %s\n",
+                            debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
+                            sec[i].PointerToRawData, sec[i].SizeOfRawData,
+                            sec[i].Misc.VirtualSize, sec[i].Characteristics, native ? "native code" : "data" );
+
+            if (!sec[i].PointerToRawData || !file_size) continue;
+
+            end = file_start + file_size;
+            if (sec[i].PointerToRawData >= st.st_size ||
+                end > ((st.st_size + sector_align) & ~sector_align) ||
+                end < file_start ||
+                pread( fd, (native ? alias : ptr) + sec[i].VirtualAddress, file_size, file_start ) < 0)
+            {
+                ERR_(module)( "Could not load %s section %.8s, file probably truncated\n",
+                              debugstr_us(nt_name), sec[i].Name );
+                goto done;
+            }
+        }
+    }
+
+    /* what no section covers holds no code either */
+
+    for (page = 0; page < host_pages; page++)
+    {
+        if (kinds[page] == POOL_PAGE_CODE) code_size += host_page_size;
+        if (kinds[page] != POOL_PAGE_NONE) continue;
+        if ((status = set_pool_image_pages( view, kinds, page * host_page_size, host_page_size, POOL_PAGE_DATA )))
+            goto done;
+    }
+    status = STATUS_INVALID_IMAGE_FORMAT;
+
+    if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG )))
+    {
+        if (image_info->machine == IMAGE_FILE_MACHINE_ARM64 &&
+            (machine == IMAGE_FILE_MACHINE_AMD64 ||
+             (!machine && main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64)))
+        {
+            update_arm64x_mapping( view, nt, dir, sec );
+            /* reload changed machine from NT header */
+            image_info->machine = nt->FileHeader.Machine;
+        }
+        if (image_info->machine == IMAGE_FILE_MACHINE_AMD64)
+            update_arm64ec_ranges( view, nt, dir, &image_info->entry_point );
+    }
+    if (machine && machine != nt->FileHeader.Machine)
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
+    }
+
+    /* relocate to where the image is */
+
+    if ((delta = (ULONG_PTR)ptr - image_info->base))
+    {
+        if (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED)
+        {
+            ERR_(module)( "%s has no relocations, so it cannot be placed in the JIT code pool\n", debugstr_us(nt_name) );
+            status = STATUS_CONFLICTING_ADDRESSES;
+            goto done;
+        }
+        TRACE_(module)( "relocating %s from %lx to %p\n", debugstr_us(nt_name), (ULONG_PTR)image_info->base, ptr );
+
+        nt->OptionalHeader.ImageBase = (ULONG_PTR)ptr;
+        if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC )))
+        {
+            IMAGE_BASE_RELOCATION *rel = (IMAGE_BASE_RELOCATION *)(ptr + dir->VirtualAddress);
+            IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
+
+            while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
+                rel = process_relocation_block( image_write_ptr( ptr + rel->VirtualAddress ), rel, delta );
+        }
+    }
+
+    /* set the image protections: the pages of native code keep theirs, readable and
+     * executable, and their view records the sections' as bookkeeping only */
+
+    set_vprot_track( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        SIZE_T size;
+        BYTE vprot = VPROT_COMMITTED;
+
+        if (sec[i].Misc.VirtualSize)
+            size = ROUND_SIZE( sec[i].VirtualAddress, sec[i].Misc.VirtualSize, align_mask );
+        else
+            size = ROUND_SIZE( sec[i].VirtualAddress, sec[i].SizeOfRawData, align_mask );
+
+        if (sec[i].Characteristics & IMAGE_SCN_MEM_READ)    vprot |= VPROT_READ;
+        if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)   vprot |= VPROT_WRITECOPY;
+        if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) vprot |= VPROT_EXEC;
+
+        set_vprot_track( view, ptr + sec[i].VirtualAddress, size, vprot );
+    }
+    if (mprotect_range( ptr, total_size, 0, 0 ))
+        ERR( "failed to set the protections of %s in the JIT code pool\n", debugstr_us(nt_name) );
+
+    /* the code that was written through the alias runs from here on */
+
+    for (page = 0; page < host_pages; page = run)
+    {
+        if (kinds[page] != POOL_PAGE_CODE)
+        {
+            run = page + 1;
+            continue;
+        }
+        for (run = page; run < host_pages && kinds[run] == POOL_PAGE_CODE; run++) /* nothing */;
+#ifdef __APPLE__
+        sys_icache_invalidate( ptr + page * host_page_size, (run - page) * host_page_size );
+#elif defined(HAVE___CLEAR_CACHE)
+        __clear_cache( ptr + page * host_page_size, ptr + run * host_page_size );
+#endif
+    }
+
+    slot->code_size = code_size;
+    jit_pool_stats.image_code_bytes += code_size;
+    if (jit_pool_stats.image_code_bytes > jit_pool_stats.image_code_peak_bytes)
+        jit_pool_stats.image_code_peak_bytes = jit_pool_stats.image_code_bytes;
+    status = STATUS_SUCCESS;
+
+done:
+    free( sec );
+    free( kinds );
+    return status;
+}
+
+
+/***********************************************************************
+ *           map_pool_image_view
+ *
+ * Create the view of an image of the native machine in the JIT code pool, at the execute
+ * address of the slot that its file has there, or of a new one.
+ * virtual_mutex must be held by caller.
+ */
+static NTSTATUS map_pool_image_view( struct file_view **view_ret, SIZE_T size, int fd )
+{
+    unsigned int vprot = SEC_IMAGE | SEC_FILE | VPROT_COMMITTED | VPROT_READ | VPROT_EXEC | VPROT_WRITECOPY;
+    struct jit_image_slot *slot;
+    struct stat st;
+    NTSTATUS status;
+
+    if (fstat( fd, &st )) return STATUS_INVALID_IMAGE_FORMAT;
+    if (!(slot = jit_pool_alloc_image( size, &st )))
+    {
+        ERR( "the JIT code pool has no room for an image of %p bytes (%s bytes of images, %s of generated code)\n",
+             (void *)size, wine_dbgstr_longlong( jit_pool_stats.image_slot_bytes ),
+             wine_dbgstr_longlong( jit_pool_stats.code_bytes ));
+        return STATUS_NO_MEMORY;
+    }
+    if ((status = create_view( view_ret, slot->base, size, vprot | VPROT_POOL_IMAGE )))
+    {
+        jit_pool_release_image( slot->base, size );
+        return status;
+    }
+    TRACE( "got JIT code pool mem %p-%p for an image\n", slot->base, slot->base + size );
+    return STATUS_SUCCESS;
+}
+
+#endif  /* __aarch64__ */
 
 
 /***********************************************************************
@@ -3447,6 +4284,13 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     struct file_view *view;
     unsigned int status;
     sigset_t sigset;
+#ifdef __aarch64__
+    /* with the host's JIT code pool, an image whose code the host runs itself lies in the pool */
+    const BOOL pool_image = jit_pool_count && (pe_mapping->image.machine == IMAGE_FILE_MACHINE_ARM64 ||
+                                               pe_mapping->image.is_hybrid);
+#else
+    const BOOL pool_image = FALSE;
+#endif
 
     if (offset >= size)
         return STATUS_INVALID_PARAMETER;
@@ -3476,9 +4320,20 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
+#ifdef __aarch64__
+    /* the pool's addresses are given, and a view of it is unmapped as a whole */
+    if (pool_image && (offset || (alloc_type & MEM_REPLACE_PLACEHOLDER))) status = STATUS_NOT_SUPPORTED;
+    else if (pool_image) status = map_pool_image_view( &view, size, unix_fd );
+    else
+#endif
     status = map_image_view( &view, &pe_mapping->image, size, limit_low, limit_high, alloc_type );
     if (status) goto done;
 
+#ifdef __aarch64__
+    if (pool_image)
+        status = map_image_into_pool_view( view, &pe_mapping->nt_name, unix_fd, &pe_mapping->image, machine );
+    else
+#endif
     status = map_image_into_view( view, &pe_mapping->nt_name, unix_fd, &pe_mapping->image,
                                   machine, shared_fd, needs_close );
     if (status == STATUS_SUCCESS)
@@ -3501,6 +4356,8 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
+        /* an image in the pool is relocated to where it is, with nothing left to the PE side */
+        if (pool_image && status == STATUS_IMAGE_NOT_AT_BASE) status = STATUS_SUCCESS;
     }
     if (NT_SUCCESS(status))
     {
@@ -3703,8 +4560,23 @@ void virtual_init(void)
          * cache occupies ~6-12GB, and 64-448GB is kernel-reserved. Reserve the
          * usable ranges that Windows images and top-down allocations need;
          * unmappable ranges are skipped by reserve_area(). */
-        reserve_area( (void *)0x000000010000, (void *)0x1000000000 );
-        reserve_area( (void *)0x7000000000, (void *)0x600000000000 );
+        if (paneport_mode && session_address_limit)
+        {
+            /* the session reserved its bounded window when it started; the ranges that the
+             * host reserved for the main image come into use when that image is mapped */
+            for (unsigned int i = 0; i < session_range_count; i++)
+            {
+                if (session_ranges[i].held) continue;
+                set_mem_area_state( session_ranges[i].base, session_ranges[i].size, AREA_RESERVED );
+            }
+            if ((UINT_PTR)host_addr_space_limit > 0x7000000000)
+                reserve_area( (void *)0x7000000000, min( (void *)0x600000000000, host_addr_space_limit ));
+        }
+        else
+        {
+            reserve_area( (void *)0x000000010000, (void *)0x1000000000 );
+            reserve_area( (void *)0x7000000000, (void *)0x600000000000 );
+        }
 #else
         reserve_area( (void *)0x00010000, (void *)0x200000000 );
 #endif
@@ -3861,6 +4733,7 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
 
     if (!is_machine_64bit( pe_mapping->image.machine )) limit_high = (limit_2g - 1) & ~granularity_mask;
     main_module = NULL;
+    release_session_ranges();
 
     /* check if we can replace that mapping with the builtin */
     status = load_builtin( pe_mapping, machine, &main_image_info, &main_module, &size, 0, limit_high, 0 );
@@ -4788,7 +5661,7 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
 
     /* the protections of pool memory never change, so a fault on it cannot be resolved here:
      * it is a write to an execute address */
-    if (is_jit_pool_address( addr )) return STATUS_ACCESS_VIOLATION;
+    if (is_jit_pool_page( addr )) return STATUS_ACCESS_VIOLATION;
 
     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
     vprot = get_host_page_vprot( page );
@@ -4910,6 +5783,8 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
         if (vprot & VPROT_WRITEWATCH) *has_write_watch = TRUE;
         if (!(get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE))
             return STATUS_INVALID_USER_BUFFER;
+        /* pool memory is never writable where it is, whatever its view records */
+        if (is_jit_pool_page( addr + i )) return STATUS_INVALID_USER_BUFFER;
     }
     if (*has_write_watch)
         mprotect_range( addr, size, 0, VPROT_WRITEWATCH );  /* temporarily enable write access */

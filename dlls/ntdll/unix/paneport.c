@@ -256,6 +256,44 @@ static BOOL read_jit_pool(void)
 
 
 /***********************************************************************
+ *           reserve_addresses
+ *
+ * Reserves the session's window of addresses, bounded by the session's budget, and takes over
+ * the ranges that the host reserved for it. One line of the host's log says what was taken,
+ * which Paneport's harness reads. A window that would leave the host too little of its own
+ * address space fails the session's start.
+ */
+static BOOL reserve_addresses( const struct wine_paneport_session *session )
+{
+    ULONG64 ranges[2 * 8];
+    struct wine_address_space_stats stats;
+    unsigned int count = 0;
+    BOOL ret;
+
+    if (session->reservations)
+    {
+        for ( ; session->reservations[count].size; count++)
+        {
+            if (count == ARRAY_SIZE(ranges) / 2) return FALSE;
+            ranges[2 * count]     = session->reservations[count].address;
+            ranges[2 * count + 1] = session->reservations[count].size;
+        }
+    }
+    ret = virtual_reserve_session_addresses( session->address_limit, session->address_budget, ranges, count );
+    virtual_get_address_space_stats( &stats );
+    paneport_log( ret ? PP_WINE_LOG_INFO : PP_WINE_LOG_ERROR,
+                  "address space: limit %llu budget %llu host_bytes %llu window_bytes %llu pieces %llu "
+                  "free_bytes %llu%s",
+                  (unsigned long long)stats.limit, (unsigned long long)stats.budget,
+                  (unsigned long long)stats.host_bytes, (unsigned long long)stats.window_bytes,
+                  (unsigned long long)stats.pieces, (unsigned long long)stats.free_bytes,
+                  ret ? "" : " (the window cannot be reserved: it would leave the host too few addresses, "
+                             "or the host's ranges are not usable)" );
+    return ret;
+}
+
+
+/***********************************************************************
  *           log_jit_pool
  *
  * Hands the counters of the JIT code pool to the host's log in one line, when the process
@@ -268,15 +306,20 @@ static void log_jit_pool(void)
     virtual_get_jit_pool_stats( &stats );
     if (!stats.regions) return;
     paneport_log( PP_WINE_LOG_INFO, "jit pool: regions %llu pool_bytes %llu code_limit %llu "
-                  "pool_fex_bytes %llu pool_fex_peak_bytes %llu pool_pe_bytes 0 allocations %llu "
+                  "pool_fex_bytes %llu pool_fex_peak_bytes %llu pool_pe_bytes %llu allocations %llu "
                   "frees %llu refusals %llu exec_pages_outside_pool %llu exec_pages_denied %llu "
-                  "image_exec_pages_outside_pool %llu",
+                  "image_exec_pages_outside_pool %llu pool_pe_code_bytes %llu pool_pe_images %llu "
+                  "pool_pe_slot_bytes %llu pool_pe_reuses %llu pool_pe_spill_bytes %llu",
                   (unsigned long long)stats.regions, (unsigned long long)stats.pool_bytes,
                   (unsigned long long)stats.code_limit, (unsigned long long)stats.code_bytes,
-                  (unsigned long long)stats.code_peak_bytes, (unsigned long long)stats.allocations,
+                  (unsigned long long)stats.code_peak_bytes, (unsigned long long)stats.image_peak_bytes,
+                  (unsigned long long)stats.allocations,
                   (unsigned long long)stats.frees, (unsigned long long)stats.refusals,
                   (unsigned long long)stats.exec_pages_outside, (unsigned long long)stats.exec_pages_denied,
-                  (unsigned long long)stats.image_exec_peak_pages );
+                  (unsigned long long)stats.image_exec_pages_outside,
+                  (unsigned long long)stats.image_code_peak_bytes, (unsigned long long)stats.image_slots,
+                  (unsigned long long)stats.image_slot_bytes, (unsigned long long)stats.image_reuses,
+                  (unsigned long long)stats.image_spill_bytes );
 }
 
 
@@ -1530,6 +1573,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
 #endif
 
     if (!read_jit_pool()) return PP_WINE_E_SYSTEM;
+    if (!reserve_addresses( session )) return PP_WINE_E_OUT_OF_MEMORY;
 
     if (!apply_environment( session->environment ) || setenv( "WINEPREFIX", session->prefix_folder, 1 ))
     {
