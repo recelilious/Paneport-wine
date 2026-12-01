@@ -6,8 +6,7 @@
  * Changed for Paneport on 2026-11-23: declares single-process mode, and gives a thread's data a record for its thread control.
  * Changed for Paneport on 2026-11-27: declares signal_check_tsd.
  * Changed for Paneport on 2026-11-28: declares the JIT code pool's hand-over and counters, and the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
- * Changed for Paneport on 2026-11-30: paneport_init_paths takes the session, for the framework layout.
- * Changed for Paneport on 2026-12-01: counts the images in the JIT code pool, and declares the reservation of a session's addresses and its counters.
+ * Changed for Paneport on 2026-11-30: paneport_init_paths takes the session, for the framework layout, counts the images in the JIT code pool, and declares the reservation of a session's addresses and its counters.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
