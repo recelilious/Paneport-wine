@@ -1,0 +1,26 @@
+# Display driver of the single-process mode of Paneport
+#
+# Copyright 2026 recelilious and the Paneport contributors
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+MODULE    = wineios.drv
+UNIXLIB   = wineios.so
+IMPORTS   = user32 win32u
+UNIX_LIBS    = \
+	-lwin32u \
+	-framework CoreGraphics \
+	-framework Foundation \
+	-framework Metal \
+	-framework QuartzCore \
+	$(PTHREAD_LIBS)
+
+VER_FILEDESCRIPTION_STR = "Wine display driver for Paneport"
+
+SOURCES = \
+	display.c \
+	dllmain.c \
+	event.c \
+	iosdrv_main.c \
+	layer_ios.m \
+	vulkan.c \
+	window.c

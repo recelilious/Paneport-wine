@@ -5,6 +5,7 @@ dnl Changed for Paneport on 2026-11-15, 2026-11-16 and 2026-11-22: carries Wine 
 dnl Changed for Paneport on 2026-11-23: links and installs the wineserver.so library of single-process mode.
 dnl Changed for Paneport on 2026-11-27: links the macOS loader with the SDK that builds it, since nothing takes the TEB from x18 any more, and builds the thread-local variables of ARM64 and ARM64EC PE code with emulated TLS.
 dnl Changed for Paneport on 2026-11-30: configures for the iPhoneOS SDK, which has no IOKit registry, CoreServices, DiskArbitration, ApplicationServices or AppKit.
+dnl Changed for Paneport on 2026-12-03: builds the display driver of single-process mode, wineios.drv, for macOS and iOS.
 
 m4_define(WINE_VERSION,regexp(m4_include(VERSION),[version \([-.0-9A-Za-z]+\)],[\1]))
 
@@ -1013,6 +1014,7 @@ case $host_os in
     DLLFLAGS="$DLLFLAGS -fPIC"
     LDDLLFLAGS="-fPIC"
     enable_winemac_drv=${enable_winemac_drv:-yes}
+    enable_wineios_drv=${enable_wineios_drv:-yes}
     with_fontconfig=${with_fontconfig:-no}
     dnl declare needed frameworks
     AC_SUBST(CORETEXT_LIBS,"-framework CoreText")
@@ -1198,6 +1200,7 @@ esac
 
 enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-no}
 enable_wineandroid_drv=${enable_wineandroid_drv:-no}
+enable_wineios_drv=${enable_wineios_drv:-no}
 enable_winemac_drv=${enable_winemac_drv:-no}
 
 dnl **** External libraries ****
@@ -3411,6 +3414,7 @@ WINE_CONFIG_MAKEFILE(dlls/wined3d)
 WINE_CONFIG_MAKEFILE(dlls/winedmo)
 WINE_CONFIG_MAKEFILE(dlls/winegstreamer)
 WINE_CONFIG_MAKEFILE(dlls/winehid.sys)
+WINE_CONFIG_MAKEFILE(dlls/wineios.drv)
 WINE_CONFIG_MAKEFILE(dlls/winemac.drv)
 WINE_CONFIG_MAKEFILE(dlls/winemapi)
 WINE_CONFIG_MAKEFILE(dlls/wineoss.drv)

@@ -15,6 +15,7 @@
 # Changed for Paneport on 2026-11-23: links and installs the wineserver.so library of single-process mode; edited by hand, not regenerated.
 # Changed for Paneport on 2026-11-27: links the macOS loader with the SDK that builds it, since nothing takes the TEB from x18 any more, and builds the thread-local variables of ARM64 and ARM64EC PE code with emulated TLS; edited by hand, not regenerated.
 # Changed for Paneport on 2026-11-30: configures for the iPhoneOS SDK, which has no IOKit registry, CoreServices, DiskArbitration, ApplicationServices or AppKit; edited by hand, not regenerated.
+# Changed for Paneport on 2026-12-03: builds the display driver of single-process mode, wineios.drv, for macOS and iOS; edited by hand, not regenerated.
 ## -------------------- ##
 ## M4sh Initialization. ##
 ## -------------------- ##
@@ -1626,6 +1627,7 @@ enable_wined3d
 enable_winedmo
 enable_winegstreamer
 enable_winehid_sys
+enable_wineios_drv
 enable_winemac_drv
 enable_winemapi
 enable_wineoss_drv
@@ -12410,6 +12412,7 @@ case $host_os in
     DLLFLAGS="$DLLFLAGS -fPIC"
     LDDLLFLAGS="-fPIC"
     enable_winemac_drv=${enable_winemac_drv:-yes}
+    enable_wineios_drv=${enable_wineios_drv:-yes}
     with_fontconfig=${with_fontconfig:-no}
         CORETEXT_LIBS="-framework CoreText"
 
@@ -13033,6 +13036,7 @@ esac
 
 enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-no}
 enable_wineandroid_drv=${enable_wineandroid_drv:-no}
+enable_wineios_drv=${enable_wineios_drv:-no}
 enable_winemac_drv=${enable_winemac_drv:-no}
 
 
@@ -22873,6 +22877,7 @@ wine_fn_config_makefile dlls/wined3d enable_wined3d
 wine_fn_config_makefile dlls/winedmo enable_winedmo
 wine_fn_config_makefile dlls/winegstreamer enable_winegstreamer
 wine_fn_config_makefile dlls/winehid.sys enable_winehid_sys
+wine_fn_config_makefile dlls/wineios.drv enable_wineios_drv
 wine_fn_config_makefile dlls/winemac.drv enable_winemac_drv
 wine_fn_config_makefile dlls/winemapi enable_winemapi
 wine_fn_config_makefile dlls/wineoss.drv enable_wineoss_drv

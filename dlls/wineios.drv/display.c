@@ -1,0 +1,234 @@
+/*
+ * iOS driver for Paneport: the monitor and its modes
+ *
+ * Copyright 2026 recelilious and the Paneport contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ *
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+#if 0
+#pragma makedep unix
+#endif
+
+#include "config.h"
+
+#include <math.h>
+
+#include "iosdrv.h"
+#include "wine/unix_paneport.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
+
+/* The sizes of the display modes, as fractions of the screen's size in pixels. The layer scales
+ * each of them to the full screen, and all have the screen's aspect ratio. */
+static const struct { UINT num, den; } mode_ratios[] = { {1, 1}, {3, 4}, {2, 3}, {1, 2}, {1, 3} };
+
+static const pp_wine_bridge_t *bridge;
+
+/* lock held for all of these */
+static pp_wine_display_t display = { sizeof(display) };  /* the size stays after a detach */
+static BOOL display_changed;   /* no thread has handled the last change yet */
+static UINT current_ratio;     /* the current mode's index in mode_ratios */
+static UINT current_frequency; /* the current mode's refresh rate */
+
+
+static void ratio_size( UINT ratio, SIZE *size )
+{
+    size->cx = display.width * mode_ratios[ratio].num / mode_ratios[ratio].den;
+    size->cy = display.height * mode_ratios[ratio].num / mode_ratios[ratio].den;
+    /* even sizes, except for the screen's own */
+    if (ratio) size->cx = max( size->cx & ~1, 2 );
+    if (ratio) size->cy = max( size->cy & ~1, 2 );
+}
+
+void iosdrv_get_mode_size( SIZE *size )
+{
+    ratio_size( current_ratio, size );
+}
+
+SIZE iosdrv_monitor_size(void)
+{
+    SIZE size;
+
+    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_get_mode_size( &size );
+    pthread_mutex_unlock( &iosdrv_mutex );
+    return size;
+}
+
+
+/* Takes the host's values. Lock held. */
+static void set_display( const pp_wine_display_t *new_display )
+{
+    UINT old_frequency = lround( display.refresh_rate );
+
+    if (new_display->serial < display.serial) return;
+
+    if (new_display->attached)
+    {
+        display = *new_display;
+        /* a game that chose 60 Hz keeps it */
+        if (current_frequency == old_frequency || current_frequency != 60)
+            current_frequency = lround( display.refresh_rate );
+    }
+    else
+    {
+        display.attached = 0;
+        display.layer = NULL;
+        display.serial = new_display->serial;
+    }
+    display.struct_size = sizeof(display);
+    iosdrv_layer_set( display.layer );
+}
+
+
+/***********************************************************************
+ *           display_handler
+ *
+ * The bridge's display handler, on the host's main thread, which is no thread of Wine: it calls
+ * nothing of win32u. The driver no longer uses the layer of a detached display when it returns,
+ * because every present holds the lock.
+ */
+static void display_handler( const pp_wine_display_t *new_display, void *user_data )
+{
+    pthread_mutex_lock( &iosdrv_mutex );
+    set_display( new_display );
+    display_changed = TRUE;
+    iosdrv_wake_threads();
+    pthread_mutex_unlock( &iosdrv_mutex );
+}
+
+
+BOOL iosdrv_init_display(void)
+{
+    pp_wine_display_t now = { sizeof(now) };
+    BOOL ret;
+
+    if (!(bridge = __wine_paneport_get_bridge()))
+    {
+        ERR( "the driver needs the single-process mode of Paneport\n" );
+        return FALSE;
+    }
+
+    if (bridge->set_display_handler( display_handler, NULL ) || bridge->get_display( &now ))
+        return FALSE;
+
+    pthread_mutex_lock( &iosdrv_mutex );
+    set_display( &now );
+    ret = display.width && display.height;
+    pthread_mutex_unlock( &iosdrv_mutex );
+
+    if (ret) bridge->log( PP_WINE_LOG_INFO, "display driver: wineios.drv" );
+    else bridge->set_display_handler( NULL, NULL );
+    return ret;
+}
+
+
+/* Whether the display changed since the last call, for the one thread that handles the change. */
+BOOL iosdrv_take_display_change(void)
+{
+    BOOL ret;
+
+    pthread_mutex_lock( &iosdrv_mutex );
+    ret = display_changed;
+    display_changed = FALSE;
+    pthread_mutex_unlock( &iosdrv_mutex );
+    return ret;
+}
+
+
+static void fill_mode( DEVMODEW *mode, UINT ratio, UINT frequency )
+{
+    SIZE size;
+
+    ratio_size( ratio, &size );
+    memset( mode, 0, sizeof(*mode) );
+    mode->dmSize = sizeof(*mode);
+    mode->dmFields = DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT |
+                     DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY;
+    mode->dmBitsPerPel = 32;
+    mode->dmPelsWidth = size.cx;
+    mode->dmPelsHeight = size.cy;
+    mode->dmDisplayFrequency = frequency;
+}
+
+
+/***********************************************************************
+ *           ChangeDisplaySettings   (IOSDRV.@)
+ */
+LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd,
+                                   DWORD flags, LPVOID lparam )
+{
+    LONG ret = DISP_CHANGE_BADMODE;
+    SIZE size;
+    UINT i;
+
+    pthread_mutex_lock( &iosdrv_mutex );
+    for (i = 0; i < ARRAY_SIZE(mode_ratios); i++)
+    {
+        ratio_size( i, &size );
+        if (size.cx != displays->dmPelsWidth || size.cy != displays->dmPelsHeight) continue;
+        current_ratio = i;
+        if (displays->dmFields & DM_DISPLAYFREQUENCY && displays->dmDisplayFrequency > 1)
+            current_frequency = displays->dmDisplayFrequency;
+        ret = DISP_CHANGE_SUCCESSFUL;
+        break;
+    }
+    pthread_mutex_unlock( &iosdrv_mutex );
+
+    /* in single-process mode, the desktop window has no procedure that would do it */
+    if (ret == DISP_CHANGE_SUCCESSFUL) iosdrv_set_desktop_size( size );
+
+    TRACE( "%ux%u -> %d\n", (int)displays->dmPelsWidth, (int)displays->dmPelsHeight, (int)ret );
+    return ret;
+}
+
+
+/***********************************************************************
+ *           UpdateDisplayDevices   (IOSDRV.@)
+ */
+UINT iosdrv_UpdateDisplayDevices( const struct gdi_device_manager *device_manager, void *param )
+{
+    static const DWORD source_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE |
+                                      DISPLAY_DEVICE_VGA_COMPATIBLE;
+    static const struct pci_id pci_id = { .vendor = 0x106b };
+    DEVMODEW modes[2 * ARRAY_SIZE(mode_ratios)], current;
+    struct gdi_monitor monitor = {0};
+    UINT i, frequency, count = 0;
+    char name[128];
+
+    pthread_mutex_lock( &iosdrv_mutex );
+    frequency = lround( display.refresh_rate );
+    for (i = 0; i < ARRAY_SIZE(mode_ratios); i++)
+    {
+        fill_mode( &modes[count++], i, frequency );
+        if (frequency > 60) fill_mode( &modes[count++], i, 60 );
+    }
+    fill_mode( &current, current_ratio, current_frequency );
+    iosdrv_layer_device_name( name, sizeof(name) );
+    pthread_mutex_unlock( &iosdrv_mutex );
+
+    current.dmFields |= DM_POSITION;
+    SetRect( &monitor.rc_monitor, 0, 0, current.dmPelsWidth, current.dmPelsHeight );
+    monitor.rc_work = monitor.rc_monitor;
+
+    device_manager->add_gpu( name, &pci_id, NULL, param );
+    device_manager->add_source( "screen", source_flags, NtUserGetSystemDpiForProcess( NULL ), param );
+    device_manager->add_monitor( &monitor, param );
+    device_manager->add_modes( &current, count, modes, param );
+    return STATUS_SUCCESS;
+}
