@@ -3,6 +3,7 @@
  *
  * Copyright 1994 Bob Amstadt
  * Copyright 1996, 2001 Alexandre Julliard
+ * Changed for Paneport on 2026-12-03: in single-process mode, takes the display driver from the bridge instead of the registry.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -32,6 +33,7 @@
 #include "wine/winbase16.h"
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "wine/unix_paneport.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(driver);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
@@ -958,6 +960,25 @@ static const WCHAR guid_key_prefixW[] =
 };
 static const WCHAR guid_key_suffixW[] = {'}','\\','0','0','0','0'};
 
+/* Paneport's single-process mode has no explorer that writes the driver's name into the registry.
+ * The session shows its windows with wineios.drv when the host has attached a display by the time
+ * of the first window, and has the null driver, whose windows nobody sees, when it has not. */
+static BOOL load_paneport_driver( const pp_wine_bridge_t *bridge )
+{
+    static const WCHAR driverW[] = {'w','i','n','e','i','o','s','.','d','r','v',0};
+    pp_wine_display_t display = { sizeof(display) };
+    void *ret_ptr;
+    ULONG ret_len;
+
+    if (bridge->get_display( &display ) || !display.attached)
+    {
+        __wine_set_user_driver( &null_user_driver, WINE_GDI_DRIVER_VERSION );
+        return TRUE;
+    }
+    asciiz_to_unicode( driver_load_error, "The display driver wineios.drv failed to load." );
+    return !KeUserModeCallback( NtUserLoadDriver, driverW, sizeof(driverW), &ret_ptr, &ret_len );
+}
+
 static BOOL load_desktop_driver( HWND hwnd )
 {
     static const WCHAR guid_nullW[] = {'0','0','0','0','0','0','0','0','-','0','0','0','0','-','0','0','0','0','-',
@@ -966,6 +987,7 @@ static BOOL load_desktop_driver( HWND hwnd )
     char buf[4096];
     KEY_VALUE_PARTIAL_INFORMATION *info = (void *)buf;
     ATOM_BASIC_INFORMATION *abi = (ATOM_BASIC_INFORMATION *)buf;
+    const pp_wine_bridge_t *bridge;
     BOOL ret = FALSE;
     HKEY hkey;
     DWORD size;
@@ -976,6 +998,8 @@ static BOOL load_desktop_driver( HWND hwnd )
          '_','g','u','i','d',0};
 
     user_check_not_lock();
+
+    if ((bridge = __wine_paneport_get_bridge())) return load_paneport_driver( bridge );
 
     asciiz_to_unicode( driver_load_error, "The explorer process failed to start." );  /* default error */
     /* wait for graphics driver to be ready */

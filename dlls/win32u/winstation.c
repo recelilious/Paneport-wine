@@ -2,6 +2,7 @@
  * Window stations and desktops
  *
  * Copyright 2002 Alexandre Julliard
+ * Changed for Paneport on 2026-12-03: in single-process mode, has the server create the desktop window instead of starting explorer.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -37,6 +38,7 @@
 #include "ntuser_private.h"
 #include "wine/server.h"
 #include "wine/debug.h"
+#include "wine/unix_paneport.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(winstation);
 WINE_DECLARE_DEBUG_CHANNEL(win);
@@ -809,8 +811,10 @@ HWND get_desktop_window(void)
 
     if (thread_info->top_window) return thread_info->top_window;
 
-    /* don't create an actual explorer desktop window for services */
-    is_service = is_service_process();
+    /* don't create an actual explorer desktop window for services, nor in Paneport's
+     * single-process mode, where no second process can start: the display driver sizes the
+     * desktop window that the server creates */
+    is_service = is_service_process() || __wine_paneport_get_bridge();
 
     SERVER_START_REQ( get_desktop_window )
     {

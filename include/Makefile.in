@@ -1,4 +1,5 @@
 # Changed for Paneport on 2026-11-23: lists the headers of single-process mode, wine/paneport.h and wine/server_paneport.h.
+# Changed for Paneport on 2026-12-03: lists wine/unix_paneport.h, which the display driver and win32u use.
 SOURCES = \
 	accctrl.h \
 	access.idl \
@@ -1151,6 +1152,7 @@ SOURCES = \
 	wine/strmbase.h \
 	wine/svcctl.idl \
 	wine/test.h \
+	wine/unix_paneport.h \
 	wine/unixlib.h \
 	wine/vulkan.h \
 	wine/vulkan_driver.h \

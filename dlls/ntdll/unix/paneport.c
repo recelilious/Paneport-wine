@@ -72,6 +72,7 @@
 #include "wine/debug.h"
 #include "wine/paneport.h"
 #include "wine/server_paneport.h"
+#include "wine/unix_paneport.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
@@ -1537,6 +1538,18 @@ static BOOL check_tsd(void)
 }
 
 #endif  /* __aarch64__ */
+
+
+/***********************************************************************
+ *           __wine_paneport_get_bridge
+ *
+ * For the Unix libraries of other modules, such as the display driver: the bridge, or NULL
+ * outside of single-process mode. The session start sets it before any of them loads.
+ */
+DECLSPEC_EXPORT const pp_wine_bridge_t *__wine_paneport_get_bridge(void)
+{
+    return paneport_mode ? bridge : NULL;
+}
 
 
 /***********************************************************************
