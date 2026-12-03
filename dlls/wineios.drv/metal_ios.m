@@ -227,15 +227,17 @@ static void *next_drawable( void *handle )
     iosdrv_block_signals( &old_set );
     iosdrv_lock();
     layer = iosdrv_layer_get();
-    if (layer && view->device && layer_owner() == view && view->state != iosdrv_layer_state())
+    /* the wait gives the lock up, and another thread of the view may get a drawable meanwhile */
+    while (layer && view->device && layer_owner() == view && view->state != iosdrv_layer_state())
     {
-        iosdrv_wait_presents();
-        layer = iosdrv_layer_get();
-        if (layer && layer_owner() == view)
+        if (pending_presents)
         {
-            iosdrv_layer_wait();
-            set_layer_properties( layer, view );
+            iosdrv_wait_presents();
+            layer = iosdrv_layer_get();
+            continue;
         }
+        iosdrv_layer_wait();
+        set_layer_properties( layer, view );
     }
     if (!layer || !view->device || layer_owner() != view || view->state != iosdrv_layer_state()) layer = nil;
     [layer retain];
@@ -246,7 +248,13 @@ static void *next_drawable( void *handle )
     if (layer)
     {
         if ((drawable = [layer nextDrawable]))
-            objc_setAssociatedObject( drawable, &generation_key, @(present_generation), OBJC_ASSOCIATION_RETAIN );
+        {
+            /* a Wine thread may have no autorelease pool, so nothing here is autoreleased */
+            NSNumber *number = [[NSNumber alloc] initWithUnsignedInt:present_generation];
+
+            objc_setAssociatedObject( drawable, &generation_key, number, OBJC_ASSOCIATION_RETAIN_NONATOMIC );
+            [number release];
+        }
         else
         {
             iosdrv_lock();
@@ -267,7 +275,10 @@ static void present_drawable( void *command_buffer, void *handle, double minimum
     id<MTLCommandBuffer> commands = command_buffer;
     id<CAMetalDrawable> drawable = handle;
     unsigned int present_generation = [objc_getAssociatedObject( drawable, &generation_key ) unsignedIntValue];
+    sigset_t old_set;
 
+    /* no thread ends inside Metal or QuartzCore, as in next_drawable */
+    iosdrv_block_signals( &old_set );
     [commands addCompletedHandler:^(id<MTLCommandBuffer> completed)
     {
         iosdrv_lock();
@@ -276,6 +287,7 @@ static void present_drawable( void *command_buffer, void *handle, double minimum
     }];
     if (minimum_duration > 0.0) [commands presentDrawable:drawable afterMinimumDuration:minimum_duration];
     else [commands presentDrawable:drawable];
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 }
 
 

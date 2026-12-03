@@ -100,8 +100,10 @@ static void set_display( const pp_wine_display_t *new_display )
  *           display_handler
  *
  * The bridge's display handler, on the host's main thread, which is no thread of Wine: it calls
- * nothing of win32u. The driver no longer uses the layer of a detached display when it returns,
- * because every present holds the lock.
+ * nothing of win32u. When it returns, no present starts into the layer of a detached display,
+ * because each present takes the layer under the lock. A drawable that a swapchain got before may
+ * be out still: iosdrv_layer_set waits for those, for two seconds at most, since a thread can end
+ * while it has one.
  */
 static void display_handler( const pp_wine_display_t *new_display, void *user_data )
 {
