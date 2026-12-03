@@ -44,6 +44,7 @@ void iosdrv_layer_device_name( char *name, size_t size );
 static CAMetalLayer *layer;
 static id<MTLCommandQueue> queue;
 static id<MTLCommandBuffer> last_present;
+static unsigned int last_width, last_height;  /* of last_present */
 
 
 /***********************************************************************
@@ -96,6 +97,11 @@ int iosdrv_layer_present( const void *bits, unsigned int width, unsigned int hei
         id<MTLBlitCommandEncoder> blit;
         id<CAMetalDrawable> drawable;
         id<MTLBuffer> buffer;
+
+        /* the GPU is done with the drawables of the old size before the layer gets another */
+        if (width != last_width || height != last_height) [last_present waitUntilCompleted];
+        last_width = width;
+        last_height = height;
 
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
