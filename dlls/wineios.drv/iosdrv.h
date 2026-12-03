@@ -64,6 +64,7 @@ extern pthread_mutex_t iosdrv_mutex;
 extern void iosdrv_lock(void);
 extern void iosdrv_unlock(void);
 extern void iosdrv_block_signals( sigset_t *old_set );
+extern int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
 
 /* display.c */
 extern BOOL iosdrv_init_display(void);
@@ -76,7 +77,9 @@ extern BOOL iosdrv_init_thread(void);
 extern void iosdrv_wake_threads(void);  /* lock held, on any thread of the host */
 
 /* window.c */
-extern void iosdrv_compose(void);       /* lock held */
+extern void iosdrv_compose(void);       /* lock held, and given up while it waits for the GPU */
+extern BOOL iosdrv_window_visible( HWND hwnd );  /* lock held */
+extern HWND iosdrv_toplevel_window( HWND hwnd );
 extern SIZE iosdrv_desktop_size(void);
 extern void iosdrv_set_desktop_size( SIZE size );
 extern void iosdrv_fit_windows( SIZE old_size );
@@ -86,6 +89,13 @@ extern void iosdrv_layer_set( void *layer );
 extern BOOL iosdrv_layer_present( const void *bits, UINT width, UINT height, UINT stride );
 extern void *iosdrv_layer_get(void);
 extern void iosdrv_layer_device_name( char *name, size_t size );
+extern unsigned int iosdrv_layer_state(void);
+extern unsigned int iosdrv_layer_changed(void);
+extern void iosdrv_layer_wait(void);
+
+/* metal_ios.m, lock held */
+extern BOOL iosdrv_view_has_layer(void);
+extern void iosdrv_wait_presents(void);
 
 extern LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd,
                                           DWORD flags, LPVOID lparam );

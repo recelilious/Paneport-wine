@@ -67,6 +67,16 @@ void iosdrv_unlock(void)
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 }
 
+/* Waits for a condition with the lock held, which other threads take meanwhile. */
+int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline )
+{
+    sigset_t old_set = lock_set;
+    int ret = pthread_cond_timedwait( cond, &iosdrv_mutex, deadline );
+
+    lock_set = old_set;
+    return ret;
+}
+
 
 /* Input (M6.1 of Paneport) adds the keyboard, mouse and cursor entries. win32u's null driver
  * stands in for every entry that is missing. */

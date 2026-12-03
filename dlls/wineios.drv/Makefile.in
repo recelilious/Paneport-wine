@@ -22,4 +22,5 @@ SOURCES = \
 	event.c \
 	iosdrv_main.c \
 	layer_ios.m \
+	metal_ios.m \
 	window.c

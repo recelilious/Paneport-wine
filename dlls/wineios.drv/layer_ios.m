@@ -40,11 +40,16 @@ void iosdrv_layer_set( void *new_layer );
 int iosdrv_layer_present( const void *bits, unsigned int width, unsigned int height, unsigned int stride );
 void *iosdrv_layer_get(void);
 void iosdrv_layer_device_name( char *name, size_t size );
+unsigned int iosdrv_layer_state(void);
+unsigned int iosdrv_layer_changed(void);
+void iosdrv_layer_wait(void);
+void iosdrv_wait_presents(void);
 
 static CAMetalLayer *layer;
 static id<MTLCommandQueue> queue;
 static id<MTLCommandBuffer> last_present;
 static unsigned int last_width, last_height;  /* of last_present */
+static unsigned int state;  /* grows when the layer or its properties change */
 
 
 /***********************************************************************
@@ -54,15 +59,37 @@ static unsigned int last_width, last_height;  /* of last_present */
  */
 void iosdrv_layer_set( void *new_layer )
 {
+    CAMetalLayer *old_layer = layer;
+
     if (new_layer == layer) return;
     @autoreleasepool
     {
+        /* no thread takes the old layer while the wait for the swapchain gives the lock up */
+        layer = nil;
+        state++;
+        iosdrv_wait_presents();
         [last_present waitUntilCompleted];
         [last_present release];
         last_present = nil;
-        [layer release];
+        [old_layer release];
         layer = [(CAMetalLayer *)new_layer retain];
     }
+}
+
+unsigned int iosdrv_layer_state(void)
+{
+    return state;
+}
+
+unsigned int iosdrv_layer_changed(void)
+{
+    return ++state;
+}
+
+/* Waits until the GPU is done with the last image of the windows. */
+void iosdrv_layer_wait(void)
+{
+    [last_present waitUntilCompleted];
 }
 
 void *iosdrv_layer_get(void)
@@ -116,6 +143,7 @@ int iosdrv_layer_present( const void *bits, unsigned int width, unsigned int hei
         layer.framebufferOnly = NO;
         layer.drawableSize = CGSizeMake( width, height );
         [CATransaction commit];
+        state++;
         CGColorSpaceRelease( colorspace );
 
         if (queue.device != layer.device)

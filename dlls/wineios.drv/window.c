@@ -37,7 +37,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 /* A top-level window. The driver keeps a copy of the pixels of its surface, and composes the
  * copies of the visible windows, from the bottom to the top, into the image of the whole monitor
  * that it presents. That is slow and enough: a game presents into the layer itself, through a
- * client surface, and what GDI draws is a launcher or a message box. */
+ * view of metal_ios.m, and what GDI draws is a launcher or a message box. */
 struct window
 {
     struct list entry;    /* in the list of windows, the topmost first */
@@ -85,6 +85,18 @@ static DWORD blend_pixel( DWORD dst, DWORD src )
 }
 
 
+BOOL iosdrv_window_visible( HWND hwnd )
+{
+    struct window *window = find_window( hwnd );
+    return window && window->visible;
+}
+
+HWND iosdrv_toplevel_window( HWND hwnd )
+{
+    return NtUserGetAncestor( hwnd, GA_ROOT );
+}
+
+
 /***********************************************************************
  *           iosdrv_compose
  *
@@ -96,7 +108,10 @@ void iosdrv_compose(void)
     SIZE size;
     int x, y;
 
-    if (!iosdrv_layer_get()) return;
+    /* a swapchain has the layer, or had it until now */
+    if (!iosdrv_layer_get() || iosdrv_view_has_layer()) return;
+    iosdrv_wait_presents();
+    if (!iosdrv_layer_get() || iosdrv_view_has_layer()) return;
 
     iosdrv_get_mode_size( &size );
     if (size.cx != screen_size.cx || size.cy != screen_size.cy)
