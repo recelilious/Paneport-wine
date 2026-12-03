@@ -30,6 +30,44 @@
 
 pthread_mutex_t iosdrv_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+static sigset_t lock_set;  /* the mask of the thread that holds the lock, guarded by it */
+
+
+/* The signals that ntdll's server_block_set holds, thread control's SIGUSR1 and SIGUSR2 among them. */
+void iosdrv_block_signals( sigset_t *old_set )
+{
+    sigset_t set;
+
+    sigemptyset( &set );
+    sigaddset( &set, SIGALRM );
+    sigaddset( &set, SIGIO );
+    sigaddset( &set, SIGINT );
+    sigaddset( &set, SIGHUP );
+    sigaddset( &set, SIGQUIT );
+    sigaddset( &set, SIGUSR1 );
+    sigaddset( &set, SIGUSR2 );
+    sigaddset( &set, SIGCHLD );
+    pthread_sigmask( SIG_BLOCK, &set, old_set );
+}
+
+void iosdrv_lock(void)
+{
+    sigset_t old_set;
+
+    iosdrv_block_signals( &old_set );
+    pthread_mutex_lock( &iosdrv_mutex );
+    lock_set = old_set;
+}
+
+void iosdrv_unlock(void)
+{
+    sigset_t old_set = lock_set;
+
+    pthread_mutex_unlock( &iosdrv_mutex );
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+}
+
+
 /* Input (M6.1 of Paneport) adds the keyboard, mouse and cursor entries. win32u's null driver
  * stands in for every entry that is missing. */
 static const struct user_driver_funcs iosdrv_funcs =
@@ -45,9 +83,7 @@ static const struct user_driver_funcs iosdrv_funcs =
     .pWindowMessage = iosdrv_WindowMessage,
     .pWindowPosChanging = iosdrv_WindowPosChanging,
     .pWindowPosChanged = iosdrv_WindowPosChanged,
-    .pCreateClientSurface = iosdrv_CreateClientSurface,
     .pCreateWindowSurface = iosdrv_CreateWindowSurface,
-    .pVulkanInit = iosdrv_VulkanInit,
     .pThreadDetach = iosdrv_ThreadDetach,
 };
 

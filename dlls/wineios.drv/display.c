@@ -64,9 +64,9 @@ SIZE iosdrv_monitor_size(void)
 {
     SIZE size;
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     iosdrv_get_mode_size( &size );
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
     return size;
 }
 
@@ -105,18 +105,19 @@ static void set_display( const pp_wine_display_t *new_display )
  */
 static void display_handler( const pp_wine_display_t *new_display, void *user_data )
 {
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     set_display( new_display );
     display_changed = TRUE;
     iosdrv_wake_threads();
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
 }
 
 
 BOOL iosdrv_init_display(void)
 {
     pp_wine_display_t now = { sizeof(now) };
-    BOOL ret;
+    sigset_t old_set;
+    BOOL ret = FALSE;
 
     if (!(bridge = __wine_paneport_get_bridge()))
     {
@@ -124,16 +125,20 @@ BOOL iosdrv_init_display(void)
         return FALSE;
     }
 
-    if (bridge->set_display_handler( display_handler, NULL ) || bridge->get_display( &now ))
-        return FALSE;
+    /* no thread ends or is suspended inside the host, whose locks its main thread takes too */
+    iosdrv_block_signals( &old_set );
+    if (bridge->set_display_handler( display_handler, NULL ) || bridge->get_display( &now )) goto done;
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     set_display( &now );
     ret = display.width && display.height;
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
 
     if (ret) bridge->log( PP_WINE_LOG_INFO, "display driver: wineios.drv" );
     else bridge->set_display_handler( NULL, NULL );
+
+done:
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     return ret;
 }
 
@@ -143,10 +148,10 @@ BOOL iosdrv_take_display_change(void)
 {
     BOOL ret;
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     ret = display_changed;
     display_changed = FALSE;
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
     return ret;
 }
 
@@ -177,7 +182,7 @@ LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HW
     SIZE size;
     UINT i;
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     for (i = 0; i < ARRAY_SIZE(mode_ratios); i++)
     {
         ratio_size( i, &size );
@@ -188,7 +193,7 @@ LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HW
         ret = DISP_CHANGE_SUCCESSFUL;
         break;
     }
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
 
     /* in single-process mode, the desktop window has no procedure that would do it */
     if (ret == DISP_CHANGE_SUCCESSFUL) iosdrv_set_desktop_size( size );
@@ -211,7 +216,7 @@ UINT iosdrv_UpdateDisplayDevices( const struct gdi_device_manager *device_manage
     UINT i, frequency, count = 0;
     char name[128];
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     frequency = lround( display.refresh_rate );
     for (i = 0; i < ARRAY_SIZE(mode_ratios); i++)
     {
@@ -220,7 +225,7 @@ UINT iosdrv_UpdateDisplayDevices( const struct gdi_device_manager *device_manage
     }
     fill_mode( &current, current_ratio, current_frequency );
     iosdrv_layer_device_name( name, sizeof(name) );
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
 
     current.dmFields |= DM_POSITION;
     SetRect( &monitor.rc_monitor, 0, 0, current.dmPelsWidth, current.dmPelsHeight );

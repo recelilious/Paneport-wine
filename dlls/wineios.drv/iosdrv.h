@@ -31,6 +31,7 @@
 #define __WINE_IOSDRV_H
 
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 
@@ -58,6 +59,12 @@ enum iosdrv_window_messages
  * thread, calls win32u or calls the server while it holds it. */
 extern pthread_mutex_t iosdrv_mutex;
 
+/* Every thread takes the lock with these. Thread control ends and suspends a guest thread through
+ * a signal, which they block while the thread holds the lock: the host's main thread waits for it. */
+extern void iosdrv_lock(void);
+extern void iosdrv_unlock(void);
+extern void iosdrv_block_signals( sigset_t *old_set );
+
 /* display.c */
 extern BOOL iosdrv_init_display(void);
 extern BOOL iosdrv_take_display_change(void);
@@ -80,11 +87,6 @@ extern BOOL iosdrv_layer_present( const void *bits, UINT width, UINT height, UIN
 extern void *iosdrv_layer_get(void);
 extern void iosdrv_layer_device_name( char *name, size_t size );
 
-/* the client surface that presents into the layer, or NULL, lock held */
-extern struct client_surface *iosdrv_client;
-
-extern void *iosdrv_client_surface_acquire_layer( struct client_surface *client );
-
 extern LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd,
                                           DWORD flags, LPVOID lparam );
 extern UINT iosdrv_UpdateDisplayDevices( const struct gdi_device_manager *device_manager, void *param );
@@ -96,10 +98,8 @@ extern LRESULT iosdrv_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 extern BOOL iosdrv_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects );
 extern void iosdrv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                      const struct window_rects *new_rects, struct window_surface *surface );
-extern struct client_surface *iosdrv_CreateClientSurface( HWND hwnd, int pixel_format, BOOL raw );
 extern BOOL iosdrv_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect,
                                         struct window_surface **surface );
 extern void iosdrv_ThreadDetach(void);
-extern UINT iosdrv_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs );
 
 #endif /* __WINE_IOSDRV_H */

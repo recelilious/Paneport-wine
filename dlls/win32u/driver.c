@@ -26,6 +26,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <signal.h>
 
 #include "ntstatus.h"
 #include "ntgdi_private.h"
@@ -967,10 +968,20 @@ static BOOL load_paneport_driver( const pp_wine_bridge_t *bridge )
 {
     static const WCHAR driverW[] = {'w','i','n','e','i','o','s','.','d','r','v',0};
     pp_wine_display_t display = { sizeof(display) };
+    sigset_t set, old_set;
     void *ret_ptr;
     ULONG ret_len;
+    BOOL attached;
 
-    if (bridge->get_display( &display ) || !display.attached)
+    /* thread control does not end or suspend the thread while it holds a lock of the host */
+    sigemptyset( &set );
+    sigaddset( &set, SIGUSR1 );
+    sigaddset( &set, SIGUSR2 );
+    pthread_sigmask( SIG_BLOCK, &set, &old_set );
+    attached = !bridge->get_display( &display ) && display.attached;
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+
+    if (!attached)
     {
         __wine_set_user_driver( &null_user_driver, WINE_GDI_DRIVER_VERSION );
         return TRUE;

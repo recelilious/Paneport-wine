@@ -22,5 +22,4 @@ SOURCES = \
 	event.c \
 	iosdrv_main.c \
 	layer_ios.m \
-	vulkan.c \
 	window.c

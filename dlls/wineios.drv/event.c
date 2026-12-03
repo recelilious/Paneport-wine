@@ -114,9 +114,9 @@ BOOL iosdrv_init_thread(void)
     }
 
     pthread_setspecific( thread_data_key, data );
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     list_add_tail( &threads, &data->entry );
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
     return TRUE;
 }
 
@@ -129,9 +129,9 @@ void iosdrv_ThreadDetach(void)
     struct thread_data *data = get_thread_data();
 
     if (!data) return;
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     list_remove( &data->entry );
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
     close( data->read_fd );
     close( data->write_fd );
     free( data );
@@ -166,9 +166,9 @@ static void handle_display_change(void)
     }
 
     /* a layer that has just been attached shows nothing yet */
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     iosdrv_compose();
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
 }
 
 

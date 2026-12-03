@@ -129,7 +129,11 @@ int iosdrv_layer_present( const void *bits, unsigned int width, unsigned int hei
         if (!buffer) return 0;
 
         commands = [queue commandBuffer];
-        blit = [commands blitCommandEncoder];
+        if (!(blit = [commands blitCommandEncoder]))
+        {
+            [buffer release];
+            return 0;
+        }
         [blit copyFromBuffer:buffer
                 sourceOffset:0
            sourceBytesPerRow:stride

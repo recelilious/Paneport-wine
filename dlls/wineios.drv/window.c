@@ -55,8 +55,6 @@ static struct list windows = LIST_INIT( windows );
 static DWORD *screen;
 static SIZE screen_size;
 
-struct client_surface *iosdrv_client;
-
 
 static struct window *find_window( HWND hwnd )
 {
@@ -90,7 +88,7 @@ static DWORD blend_pixel( DWORD dst, DWORD src )
 /***********************************************************************
  *           iosdrv_compose
  *
- * Presents the windows, unless a client surface presents into the layer.
+ * Presents the windows.
  */
 void iosdrv_compose(void)
 {
@@ -98,7 +96,7 @@ void iosdrv_compose(void)
     SIZE size;
     int x, y;
 
-    if (!iosdrv_layer_get() || iosdrv_client) return;
+    if (!iosdrv_layer_get()) return;
 
     iosdrv_get_mode_size( &size );
     if (size.cx != screen_size.cx || size.cy != screen_size.cy)
@@ -152,7 +150,7 @@ static BOOL iosdrv_surface_flush( struct window_surface *surface, const RECT *re
     const DWORD *bits = color_bits;
     struct window *window;
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     if ((window = find_window( surface->hwnd )))
     {
         if (window->size.cx != width || window->size.cy != height)
@@ -175,7 +173,7 @@ static BOOL iosdrv_surface_flush( struct window_surface *surface, const RECT *re
         window->blend = !!surface->alpha_mask;
         if (window->visible) iosdrv_compose();
     }
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
     return TRUE;
 }
 
@@ -218,79 +216,6 @@ BOOL iosdrv_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
 
     *surface = window_surface_create( &iosdrv_surface_funcs, hwnd, surface_rect, info, 0 );
     return TRUE;
-}
-
-
-/***********************************************************************
- *           client surface
- *
- * A client surface presents into the layer itself, as a swapchain does. While one holds the
- * layer, the driver presents nothing.
- */
-static void release_client( struct client_surface *client )
-{
-    pthread_mutex_lock( &iosdrv_mutex );
-    if (iosdrv_client == client)
-    {
-        iosdrv_client = NULL;
-        iosdrv_compose();
-    }
-    pthread_mutex_unlock( &iosdrv_mutex );
-}
-
-static void iosdrv_client_surface_destroy( struct client_surface *client )
-{
-    release_client( client );
-}
-
-static void iosdrv_client_surface_detach( struct client_surface *client )
-{
-    release_client( client );
-}
-
-static void iosdrv_client_surface_update( struct client_surface *client )
-{
-}
-
-static void iosdrv_client_surface_present( struct client_surface *client, HDC hdc )
-{
-}
-
-static const struct client_surface_funcs iosdrv_client_surface_funcs =
-{
-    .size = sizeof(struct client_surface),
-    .destroy = iosdrv_client_surface_destroy,
-    .detach = iosdrv_client_surface_detach,
-    .update = iosdrv_client_surface_update,
-    .present = iosdrv_client_surface_present,
-};
-
-
-/***********************************************************************
- *           iosdrv_client_surface_acquire_layer
- *
- * Gives the CAMetalLayer to a client surface until it is detached or destroyed; the last surface
- * that asks has it. Returns NULL when no layer is attached.
- */
-void *iosdrv_client_surface_acquire_layer( struct client_surface *client )
-{
-    void *layer;
-
-    if (client->funcs != &iosdrv_client_surface_funcs) return NULL;
-    pthread_mutex_lock( &iosdrv_mutex );
-    if ((layer = iosdrv_layer_get())) iosdrv_client = client;
-    pthread_mutex_unlock( &iosdrv_mutex );
-    return layer;
-}
-
-
-/***********************************************************************
- *           CreateClientSurface   (IOSDRV.@)
- */
-struct client_surface *iosdrv_CreateClientSurface( HWND hwnd, int pixel_format, BOOL raw )
-{
-    TRACE( "hwnd %p, pixel_format %d, raw %u\n", hwnd, pixel_format, raw );
-    return client_surface_create( &iosdrv_client_surface_funcs, hwnd, pixel_format, raw );
 }
 
 
@@ -354,7 +279,7 @@ void iosdrv_fit_windows( SIZE old_size )
     HWND hwnds[16];
     UINT i, count = 0;
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     LIST_FOR_EACH_ENTRY( window, &windows, struct window, entry )
     {
         if (!window->visible || count == ARRAY_SIZE(hwnds)) continue;
@@ -362,7 +287,7 @@ void iosdrv_fit_windows( SIZE old_size )
         if (window->rect.right < old_size.cx || window->rect.bottom < old_size.cy) continue;
         hwnds[count++] = window->hwnd;
     }
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
 
     for (i = 0; i < count; i++) NtUserPostMessage( hwnds[i], WM_IOSDRV_FIT_MONITOR, 0, 0 );
 }
@@ -396,14 +321,12 @@ BOOL iosdrv_CreateWindow( HWND hwnd )
 }
 
 
-/***********************************************************************
- *           DestroyWindow   (IOSDRV.@)
- */
-void iosdrv_DestroyWindow( HWND hwnd )
+/* Forgets a window that is destroyed or no longer top-level, on the window's thread. */
+static void remove_window( HWND hwnd )
 {
     struct window *window;
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     if ((window = find_window( hwnd )))
     {
         list_remove( &window->entry );
@@ -411,7 +334,15 @@ void iosdrv_DestroyWindow( HWND hwnd )
         free( window->pixels );
         free( window );
     }
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
+}
+
+/***********************************************************************
+ *           DestroyWindow   (IOSDRV.@)
+ */
+void iosdrv_DestroyWindow( HWND hwnd )
+{
+    remove_window( hwnd );
 }
 
 
@@ -425,15 +356,20 @@ BOOL iosdrv_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const str
 
     TRACE( "hwnd %p, swp_flags %04x, shaped %u, rects %s\n", hwnd, swp_flags, shaped, debugstr_window_rects( rects ) );
 
-    if (!toplevel) return FALSE;
+    if (!toplevel)
+    {
+        /* SetParent may have made a child of a window that the driver showed */
+        remove_window( hwnd );
+        return FALSE;
+    }
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     if (!(window = find_window( hwnd )) && (window = calloc( 1, sizeof(*window) )))
     {
         window->hwnd = hwnd;
         list_add_head( &windows, &window->entry );
     }
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
     return !!window;
 }
 
@@ -450,21 +386,21 @@ void iosdrv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
 
     TRACE( "hwnd %p, rects %s, flags %08x, surface %p\n", hwnd, debugstr_window_rects( new_rects ), swp_flags, surface );
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     window = find_window( hwnd );
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
     if (!window) return;  /* only this thread removes it */
 
     /* the nearest window above it that the driver knows gives its place */
     while (!(swp_flags & SWP_NOZORDER) && !above &&
            (above_hwnd = NtUserGetWindowRelative( above_hwnd, GW_HWNDPREV )))
     {
-        pthread_mutex_lock( &iosdrv_mutex );
+        iosdrv_lock();
         above = find_window( above_hwnd );
-        pthread_mutex_unlock( &iosdrv_mutex );
+        iosdrv_unlock();
     }
 
-    pthread_mutex_lock( &iosdrv_mutex );
+    iosdrv_lock();
     if (!(swp_flags & SWP_NOZORDER))
     {
         list_remove( &window->entry );
@@ -478,5 +414,5 @@ void iosdrv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
         window->visible = visible;
         iosdrv_compose();
     }
-    pthread_mutex_unlock( &iosdrv_mutex );
+    iosdrv_unlock();
 }
