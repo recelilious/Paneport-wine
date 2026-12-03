@@ -2,6 +2,7 @@
  * Window related functions
  *
  * Copyright 1993, 1994 Alexandre Julliard
+ * Changed for Paneport on 2026-12-03: knows the desktop window that the server created for this process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -603,7 +604,8 @@ WND *get_win_ptr( HWND hwnd )
 {
     WND *win;
 
-    if ((win = get_user_handle_ptr( hwnd, NTUSER_OBJ_WINDOW )) == WND_OTHER_PROCESS)
+    /* the desktop window belongs to this process, without a WND, when the server created it for us */
+    if (!(win = get_user_handle_ptr( hwnd, NTUSER_OBJ_WINDOW )) || win == WND_OTHER_PROCESS)
     {
         if (is_desktop_window( hwnd )) win = WND_DESKTOP;
     }
