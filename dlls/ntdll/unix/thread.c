@@ -3,6 +3,7 @@
  *
  * Copyright 1996, 2003 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, a process's end closes its descriptors and ends its last thread instead of the host's process.
+ * Changed for Paneport on 2026-12-04: the last chance of NtRaiseException names the exception and its first parameters in every case.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1685,9 +1686,13 @@ NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL 
         ERR_(seh)("Exception frame is not in stack limits => unable to dispatch exception.\n");
     else if (rec->ExceptionCode == STATUS_NONCONTINUABLE_EXCEPTION)
         ERR_(seh)("Process attempted to continue execution after noncontinuable exception.\n");
-    else
-        ERR_(seh)("Unhandled exception code %x flags %x addr %p\n",
-                  rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress );
+
+    /* Paneport: every last chance names the exception and its first parameters, so that the log
+     * can place a dispatch that failed as well. */
+    ERR_(seh)("Unhandled exception code %x flags %x addr %p, %u parameters: %lx %lx\n",
+              rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress, rec->NumberParameters,
+              rec->NumberParameters > 0 ? rec->ExceptionInformation[0] : 0,
+              rec->NumberParameters > 1 ? rec->ExceptionInformation[1] : 0 );
 
     NtTerminateProcess( NtCurrentProcess(), rec->ExceptionCode );
     return STATUS_SUCCESS;

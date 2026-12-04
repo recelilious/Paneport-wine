@@ -3,6 +3,7 @@
  *
  * Copyright 1999, 2005, 2023 Alexandre Julliard
  * Changed for Paneport on 2026-11-27: takes the TEB from the thread's TSD instead of x18.
+ * Changed for Paneport on 2026-12-04: an invalid frame also reports the exception, the unwind's pc and stack pointer, and the regions of the frame and the stack pointer.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1154,6 +1155,38 @@ static DWORD __attribute__((naked)) call_seh_handler( EXCEPTION_RECORD *rec, ULO
 
 
 /**********************************************************************
+ *           report_invalid_frame
+ *
+ * Paneport: reports an establisher frame outside the thread's stacks with the exception, the
+ * unwind's control pc, the unwound context's rip and rsp, and the regions that hold the frame
+ * and that rsp.
+ */
+static void report_invalid_frame( const EXCEPTION_RECORD *rec, const DISPATCHER_CONTEXT_ARM64EC *dispatch,
+                                  const CONTEXT *context )
+{
+    const ULONG_PTR addresses[2] = { dispatch->EstablisherFrame, context->Rsp };
+    MEMORY_BASIC_INFORMATION info;
+    unsigned int i;
+
+    ERR( "invalid frame %I64x (%p-%p)\n", dispatch->EstablisherFrame,
+         NtCurrentTeb()->Tib.StackLimit, NtCurrentTeb()->Tib.StackBase );
+    ERR( " code %lx flags %lx addr %p, control pc %I64x, rip %I64x, rsp %I64x, emulator stack %I64x-%I64x\n",
+         rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress, dispatch->ControlPc,
+         context->Rip, context->Rsp, get_arm64ec_cpu_area()->EmulatorStackLimit,
+         get_arm64ec_cpu_area()->EmulatorStackBase );
+    for (i = 0; i < 2; i++)
+    {
+        if (NtQueryVirtualMemory( NtCurrentProcess(), (void *)addresses[i], MemoryBasicInformation,
+                                  &info, sizeof(info), NULL ))
+            ERR( " %Ix: no region\n", addresses[i] );
+        else
+            ERR( " %Ix: allocation %p, region %p+%Ix, state %lx, protect %lx, type %lx\n", addresses[i],
+                 info.AllocationBase, info.BaseAddress, info.RegionSize, info.State, info.Protect, info.Type );
+    }
+}
+
+
+/**********************************************************************
  *           call_seh_handlers
  *
  * Call the SEH handlers.
@@ -1187,8 +1220,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 
         if (!is_valid_arm64ec_frame( dispatch.EstablisherFrame ))
         {
-            ERR( "invalid frame %I64x (%p-%p)\n", dispatch.EstablisherFrame,
-                 NtCurrentTeb()->Tib.StackLimit, NtCurrentTeb()->Tib.StackBase );
+            report_invalid_frame( rec, &dispatch, &context.AMD64_Context );
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
             break;
         }
@@ -1686,8 +1718,7 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
 
         if (!is_valid_arm64ec_frame( dispatch.EstablisherFrame ))
         {
-            ERR( "invalid frame %I64x (%p-%p)\n", dispatch.EstablisherFrame,
-                 NtCurrentTeb()->Tib.StackLimit, NtCurrentTeb()->Tib.StackBase );
+            report_invalid_frame( rec, &dispatch, &new_context.AMD64_Context );
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
             break;
         }
