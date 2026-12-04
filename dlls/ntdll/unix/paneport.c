@@ -575,14 +575,12 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
  * the kernel, or waits there for a page, still runs on to its user boundary when it gets a CPU:
  * it may finish a sigreturn, deliver a signal or write a system call's results, all of which
  * change its user state. A state read before that, and written back with the trampoline's pc
- * after it, would undo that change. A thread at its user boundary, or in an interruptible wait
- * such as a system call's, waits for its suspension to end, and its user state stays until it
- * runs again. One window stays: a thread in an interruptible wait reports TH_STATE_WAITING, as
- * one stopped at its boundary does, and its own event, or a signal, may still wake it between
- * the read and the write; the checks of paneport_interrupt_entry and
- * paneport_check_fault_stack name that case if it happens. Returns FALSE when the thread did
- * not get there in about 100 ms. It waits for the kernel alone, never for a lock that the
- * thread may hold.
+ * after it, would undo that change. A thread at its user boundary waits for its suspension to
+ * end, and its user state stays until it runs again. A thread in an interruptible wait reports
+ * TH_STATE_WAITING too, though it is still inside its system call: paneport_interrupt_thread
+ * therefore aborts an abort-safe wait first, so that the thread leaves its call and parks at its
+ * boundary before its state is read. Returns FALSE when the thread did not get there in about
+ * 100 ms. It waits for the kernel alone, never for a lock that the thread may hold.
  */
 static BOOL wait_for_user_boundary( unsigned int tid )
 {
@@ -610,10 +608,21 @@ static BOOL wait_for_user_boundary( unsigned int tid )
  * thread's code, allocates nothing and takes no lock while the thread is suspended; it waits
  * only for the kernel to bring the thread to its user boundary.
  *
- * The thread's system call is aborted only after its state was written: the kernel then
- * writes the call's results, or its restart, into the trampoline's state, as the trampoline
- * expects. Aborting it first let the thread finish the call, or a sigreturn, between the read
- * and the write, which then put the stale registers back.
+ * The thread's system call is aborted safely right after each suspension, and the read waits
+ * until the thread has reached its user boundary: an abort-safe wait then ends with the call's
+ * result or restart written into the user state that is read, and an abort-woken thread runs
+ * its kernel path to the boundary before the read, never between the read and the write. Once
+ * the trampoline's state is written, the call is aborted once more, for a thread that waits in
+ * the kernel: the kernel writes that call's result or restart into the trampoline's state, as
+ * the trampoline expects.
+ *
+ * Two cases stay open. A wait that is interruptible but not abort-safe still reports
+ * TH_STATE_WAITING, and its own event, such as another thread's signal of a condition, a timer
+ * or a message, can end the call between the read and the write: the write then puts the
+ * registers from before the call back, and the call's result is lost without a message. A fault
+ * whose delivery waits for a task exception port's reply, as under a debugger, can have that
+ * reply come in the same span: the kernel then delivers the fault signal, the write undoes that,
+ * and paneport_interrupt_entry ends the app with its message. Neither case comes up on CI.
  */
 static int paneport_interrupt_thread( unsigned int tid, int sig )
 {
@@ -638,11 +647,15 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
     if (!thread->injected)
     {
         /* A thread that does not reach its boundary gets its CPU back for a moment and is
-         * stopped again, since a state read before the boundary may be stale. Past the last
-         * round the interruption stays pending, without a trampoline: the thread's next SIGUSR2,
-         * from its next interruption or from syscall_dispatcher_return_slowpath, takes it. */
-        for (round = 0; !wait_for_user_boundary( tid ); round++)
+         * stopped again, since a state read before the boundary may be stale. Each round takes
+         * at least 100 ms of the server's only thread. Past the last round the interruption
+         * stays pending, without a trampoline: the thread's next SIGUSR2, from its next
+         * interruption or from syscall_dispatcher_return_slowpath, takes it. */
+        for (round = 0; ; round++)
         {
+            /* an abort-safe wait ends now, before the read */
+            thread_abort_safely( tid );
+            if (wait_for_user_boundary( tid )) break;
             thread_resume( tid );
             if (round + 1 == PANEPORT_BOUNDARY_ROUNDS)
             {
@@ -669,7 +682,7 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
             goto failed;
         thread->entry_fault = 0;
         thread->injected = 1;
-        /* a thread in an interruptible wait leaves it now, for the trampoline */
+        /* a thread that still waits in the kernel leaves its wait now, for the trampoline */
         thread_abort_safely( tid );
     }
     thread_resume( tid );
@@ -687,9 +700,11 @@ failed:
  *           paneport_fault_at_entry
  *
  * Whether a fault signal reached the calling thread at the trampoline's entry, before the
- * trampoline ran: the kernel stops a thread for its suspension before it delivers a pending
- * signal, so a fault signal pending when the trampoline's state was written comes with the
- * trampoline's pc. Its handler then returns without raising anything: the trampoline runs, and
+ * trampoline ran. At its user boundary the kernel delivers a pending signal before it parks the
+ * thread for its suspension, so a signal pending there comes before the state is read. A fault
+ * signal meets the trampoline's entry only when it was posted after the write, because the
+ * thread waited inside the kernel in the middle of its fault, for a page or for an exception
+ * port's reply. Its handler then returns without raising anything: the trampoline runs, and
  * the thread goes back to the faulting instruction, which faults again. Only once for each
  * trampoline, so that a fault of the trampoline itself still gets raised. In the thread's fault
  * handler.
