@@ -373,7 +373,8 @@ struct paneport_thread
     LONG               pending;  /* PANEPORT_IRQ_ bits */
     LONG               injected; /* the trampoline is on its way */
     LONG               deferred; /* a SIGUSR2 waits in the kernel for the thread to unblock it */
-    ULONG64            pc;       /* the state at which the thread was stopped */
+    LONG               slowpath; /* syscall_dispatcher_return_slowpath waits for its frame */
+    ULONG64            pc;      /* the state at which the thread was stopped */
     ULONG64            sp;
     struct paneport_save_area *area; /* where the trampoline saved the registers */
     sigset_t           mask;     /* the thread's signal mask at that point */
@@ -406,6 +407,7 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
         thread->pending = 0;
         thread->injected = 0;
         thread->deferred = 0;
+        thread->slowpath = 0;
         thread->area = NULL;
         WriteRelease( &thread->tid, unix_tid );
         break;
@@ -637,6 +639,42 @@ LONG paneport_take_pending( struct thread_data *data, BOOL *deferred )
     if (!thread) return 0;
     *deferred = InterlockedExchange( &thread->deferred, 0 );
     return InterlockedExchange( &thread->pending, 0 );
+}
+
+
+/***********************************************************************
+ *           paneport_enter_slowpath
+ *
+ * Notes that the calling thread's syscall_dispatcher_return_slowpath raises SIGUSR2 to have
+ * usr2_handler set its context to the syscall frame. Returns FALSE for a thread without thread
+ * control, whose SIGUSR2 always comes from the slowpath.
+ */
+BOOL paneport_enter_slowpath( struct thread_data *data )
+{
+    struct paneport_thread *thread = data->paneport;
+
+    if (!thread) return FALSE;
+    WriteRelease( &thread->slowpath, 1 );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           paneport_take_slowpath
+ *
+ * Whether the calling thread's SIGUSR2 handler may set the context to the syscall frame: the
+ * thread waits in syscall_dispatcher_return_slowpath, and no trampoline of thread control is on
+ * its way, since the context then holds the trampoline's pc and the interruption would be lost.
+ * Ends the wait when it returns TRUE. In the thread's SIGUSR2 handler.
+ */
+BOOL paneport_take_slowpath( struct thread_data *data )
+{
+    struct paneport_thread *thread = data->paneport;
+
+    if (!thread) return TRUE;
+    if (!ReadAcquire( &thread->slowpath ) || ReadAcquire( &thread->injected )) return FALSE;
+    WriteRelease( &thread->slowpath, 0 );
+    return TRUE;
 }
 
 

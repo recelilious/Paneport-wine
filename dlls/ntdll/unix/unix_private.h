@@ -7,6 +7,7 @@
  * Changed for Paneport on 2026-11-27: declares signal_check_tsd.
  * Changed for Paneport on 2026-11-28: declares the JIT code pool's hand-over and counters, and the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
  * Changed for Paneport on 2026-11-30: paneport_init_paths takes the session, for the framework layout, counts the images in the JIT code pool, and declares the reservation of a session's addresses and its counters.
+ * Changed for Paneport on 2026-12-04: declares paneport_enter_slowpath and paneport_take_slowpath.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -328,6 +329,8 @@ extern struct paneport_save_area *paneport_take_area( struct thread_data *data, 
                                                       sigset_t *mask );
 extern void paneport_defer( struct thread_data *data );
 extern LONG paneport_take_pending( struct thread_data *data, BOOL *deferred );
+extern BOOL paneport_enter_slowpath( struct thread_data *data );
+extern BOOL paneport_take_slowpath( struct thread_data *data );
 extern void paneport_get_std_fds( int fds[3] );
 extern void paneport_close_std_fds(void);
 extern WCHAR *paneport_initial_directory(void);

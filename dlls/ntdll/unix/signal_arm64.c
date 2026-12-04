@@ -5,6 +5,7 @@
  * Changed for Paneport on 2026-11-15, 2026-11-16 and 2026-11-22: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, takes the TEB from x18 again instead of TPIDR_EL0, and keeps Wine 11.20's prologues of the syscall and Unix call dispatchers, without the request's global variables.
  * Changed for Paneport on 2026-11-23: in single-process mode, takes faults from the host's signal dispatcher and delivers thread control through SIGUSR2.
  * Changed for Paneport on 2026-11-27: keeps the TEB in the thread's TSD and takes it from there instead of x18, and checks the TSD's layout.
+ * Changed for Paneport on 2026-12-04: in single-process mode, only the SIGUSR2 of the system call return's slowpath sets the syscall frame, and the slowpath raises it until it does.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1617,6 +1618,11 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     frame = get_syscall_frame( data );
     if (!is_inside_syscall( data, SP_sig(sigcontext) )) return;
     if (!frame) return;
+#ifdef __APPLE__
+    /* only the SIGUSR2 of syscall_dispatcher_return_slowpath sets the frame; another one may
+     * find the thread anywhere inside a system call, or holding the trampoline's pc */
+    if (paneport_mode && !paneport_take_slowpath( data )) return;
+#endif
 
     if (is_emulated_code( frame->pc ))
     {
@@ -1783,6 +1789,20 @@ void signal_init_process( TEB *teb )
  */
 void syscall_dispatcher_return_slowpath(void)
 {
+#ifdef __APPLE__
+    /* In single-process mode, thread control raises SIGUSR2 as well. A SIGUSR2 that brings an
+     * interruption, or meets the trampoline on its way, returns without setting the frame, and
+     * pending signals coalesce. A return from here would leave the dispatcher with x16, which
+     * holds the restore flags, clobbered, so raise the signal again until usr2_handler has set
+     * the frame and the raise never returns. */
+    if (paneport_mode && paneport_enter_slowpath( get_thread_data() ))
+    {
+        unsigned int i;
+
+        for (i = 0; i < 256; i++) raise( SIGUSR2 );
+        paneport_fatal( "a return from a system call never got its frame" );
+    }
+#endif
     raise( SIGUSR2 );
 }
 
