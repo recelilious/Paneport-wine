@@ -2,8 +2,7 @@
  * ARM64EC signal handling routines
  *
  * Copyright 1999, 2005, 2023 Alexandre Julliard
- * Changed for Paneport on 2026-11-27: takes the TEB from the thread's TSD instead of x18.
- * Changed for Paneport on 2026-12-04: an invalid frame also reports the exception, the unwind's pc and stack pointer, and the regions of the frame and the stack pointer.
+ * Changed for Paneport on 2026-11-27 and 2026-12-04: takes the TEB from the thread's TSD instead of x18, and an invalid frame also reports the exception, the unwind's pc and stack pointer, and the regions of the frame and the stack pointer.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

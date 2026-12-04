@@ -51,6 +51,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -302,6 +303,11 @@ static BOOL reserve_addresses( const struct wine_paneport_session *session )
 }
 
 
+/* How often thread control left an interruption pending because the thread had not reached its
+ * user boundary in any round of paneport_interrupt_thread. */
+static LONG paneport_boundary_timeouts;
+
+
 /***********************************************************************
  *           log_jit_pool
  *
@@ -341,6 +347,9 @@ static void server_process_ended( unsigned int id, unsigned int exit_code )
 {
     if (!process_launched || (process_id && id != process_id)) return;
     log_jit_pool();
+    if (ReadAcquire( &paneport_boundary_timeouts ))
+        paneport_log( PP_WINE_LOG_WARNING, "thread control: %d interruptions stayed pending, since the thread never reached its user boundary",
+                      (int)ReadAcquire( &paneport_boundary_timeouts ) );
     process_exit_code = exit_code;
     InterlockedExchange( &process_state, WINE_PANEPORT_PROCESS_EXITED );
     bridge->process_exited( process_handle, exit_code );
@@ -377,6 +386,7 @@ struct paneport_thread
     ULONG64            pc;      /* the state at which the thread was stopped */
     ULONG64            sp;
     struct paneport_save_area *area; /* where the trampoline saved the registers */
+    LONG               entry_fault; /* a pending fault signal came at the trampoline's entry */
     sigset_t           mask;     /* the thread's signal mask at that point */
 };
 
@@ -409,6 +419,7 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
         thread->deferred = 0;
         thread->slowpath = 0;
         thread->area = NULL;
+        thread->entry_fault = 0;
         WriteRelease( &thread->tid, unix_tid );
         break;
     }
@@ -520,8 +531,28 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
     struct thread_data *data = get_thread_data();
     struct paneport_thread *thread = data ? data->paneport : NULL;
     sigset_t set;
+    stack_t ss;
 
     if (!thread) abort();
+
+    /* Darwin keeps whether a thread runs on its signal stack as a flag, which a signal's
+     * delivery sets and only its sigreturn clears. The flag set while the thread was stopped
+     * outside its signal stack, and outside the kernel stack where a handler may end the thread,
+     * means that the server's write of the trampoline's state undid a delivery whose handler then
+     * never ran: the thread's next signal would come on its own stack. The check runs only where
+     * the thread's signal stack is the one Wine set, and is enabled. */
+    if (!sigaltstack( NULL, &ss ) && !(ss.ss_flags & SS_DISABLE) && (ss.ss_flags & SS_ONSTACK) &&
+        ss.ss_sp == data->signal_stack && !is_inside_signal_stack( data, (void *)thread->sp ) &&
+        !is_inside_syscall( data, thread->sp ))
+    {
+        char text[256];
+
+        snprintf( text, sizeof(text), "an interruption overwrote a signal delivery: the kernel says the thread "
+                  "runs on its signal stack %p-%p, but it was stopped with sp %p and pc %p",
+                  data->signal_stack, (char *)data->signal_stack + signal_stack_size,
+                  (void *)thread->sp, (void *)thread->pc );
+        paneport_fatal( text );
+    }
     thread->area = area;
     sigemptyset( &set );
     sigaddset( &set, SIGUSR2 );
@@ -531,17 +562,63 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
 }
 
 
+/* the rounds in which paneport_interrupt_thread waits for a thread to reach its user boundary */
+#define PANEPORT_BOUNDARY_ROUNDS 20
+
+/***********************************************************************
+ *           wait_for_user_boundary
+ *
+ * Waits until a suspended thread no longer runs, or waits uninterruptibly, inside the kernel.
+ * thread_suspend returns once the thread is off its CPU, but a thread that was preempted inside
+ * the kernel, or waits there for a page, still runs on to its user boundary when it gets a CPU:
+ * it may finish a sigreturn, deliver a signal or write a system call's results, all of which
+ * change its user state. A state read before that, and written back with the trampoline's pc
+ * after it, would undo that change. A thread at its user boundary, or in an interruptible wait
+ * such as a system call's, waits for its suspension to end, and its user state stays until it
+ * runs again. One window stays: a thread in an interruptible wait reports TH_STATE_WAITING, as
+ * one stopped at its boundary does, and its own event, or a signal, may still wake it between
+ * the read and the write; the checks of paneport_interrupt_entry and
+ * paneport_check_fault_stack name that case if it happens. Returns FALSE when the thread did
+ * not get there in about 100 ms. It waits for the kernel alone, never for a lock that the
+ * thread may hold.
+ */
+static BOOL wait_for_user_boundary( unsigned int tid )
+{
+    unsigned int i;
+
+    for (i = 0; i < 2100; i++)
+    {
+        thread_basic_info_data_t info;
+        mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+
+        if (thread_info( tid, THREAD_BASIC_INFO, (thread_info_t)&info, &count )) return FALSE;
+        if (info.run_state != TH_STATE_RUNNING && info.run_state != TH_STATE_UNINTERRUPTIBLE)
+            return TRUE;
+        if (i < 100) sched_yield();
+        else usleep( 50 );
+    }
+    return FALSE;
+}
+
+
 /***********************************************************************
  *           paneport_interrupt_thread
  *
  * The server's interruption of a thread, on the server's thread. It never waits for the
- * thread, allocates nothing and takes no lock while the thread is suspended.
+ * thread's code, allocates nothing and takes no lock while the thread is suspended; it waits
+ * only for the kernel to bring the thread to its user boundary.
+ *
+ * The thread's system call is aborted only after its state was written: the kernel then
+ * writes the call's results, or its restart, into the trampoline's state, as the trampoline
+ * expects. Aborting it first let the thread finish the call, or a sigreturn, between the read
+ * and the write, which then put the stale registers back.
  */
 static int paneport_interrupt_thread( unsigned int tid, int sig )
 {
     struct paneport_thread *thread;
     arm_thread_state64_t state;
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    unsigned int round;
     LONG bit;
 
     if (sig == SIGQUIT) bit = PANEPORT_IRQ_QUIT;
@@ -558,7 +635,28 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
     InterlockedOr( &thread->pending, bit );
     if (!thread->injected)
     {
-        thread_abort_safely( tid );
+        /* A thread that does not reach its boundary gets its CPU back for a moment and is
+         * stopped again, since a state read before the boundary may be stale. Past the last
+         * round the interruption stays pending, without a trampoline: the thread's next SIGUSR2,
+         * from its next interruption or from syscall_dispatcher_return_slowpath, takes it. */
+        for (round = 0; !wait_for_user_boundary( tid ); round++)
+        {
+            thread_resume( tid );
+            if (round + 1 == PANEPORT_BOUNDARY_ROUNDS)
+            {
+                InterlockedIncrement( &paneport_boundary_timeouts );
+                paneport_log( PP_WINE_LOG_WARNING, "thread control: thread %04x never reached its user "
+                              "boundary, and its interruption stays pending", tid );
+                return 1;
+            }
+            sched_yield();
+            if (thread_suspend( tid ) != KERN_SUCCESS) return 0;
+            if (find_thread( tid ) != thread)
+            {
+                thread_resume( tid );
+                return 0;
+            }
+        }
         if (thread_get_state( tid, ARM_THREAD_STATE64, (thread_state_t)&state, &count ))
             goto failed;
         thread->pc = arm_thread_state64_get_pc( state );
@@ -567,7 +665,10 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
         arm_thread_state64_set_pc_fptr( state, (char *)paneport_interrupt_restart + 4 );
         if (thread_set_state( tid, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT ))
             goto failed;
+        thread->entry_fault = 0;
         thread->injected = 1;
+        /* a thread in an interruptible wait leaves it now, for the trampoline */
+        thread_abort_safely( tid );
     }
     thread_resume( tid );
     return 1;
@@ -579,11 +680,69 @@ failed:
     return 0;
 }
 
+
+/***********************************************************************
+ *           paneport_fault_at_entry
+ *
+ * Whether a fault signal reached the calling thread at the trampoline's entry, before the
+ * trampoline ran: the kernel stops a thread for its suspension before it delivers a pending
+ * signal, so a fault signal pending when the trampoline's state was written comes with the
+ * trampoline's pc. Its handler then returns without raising anything: the trampoline runs, and
+ * the thread goes back to the faulting instruction, which faults again. Only once for each
+ * trampoline, so that a fault of the trampoline itself still gets raised. In the thread's fault
+ * handler.
+ */
+BOOL paneport_fault_at_entry( struct thread_data *data, ULONG64 pc )
+{
+    struct paneport_thread *thread = data->paneport;
+
+    if (!thread || pc != (ULONG64)((char *)paneport_interrupt_restart + 4)) return FALSE;
+    if (!ReadAcquire( &thread->injected ) || thread->area || thread->entry_fault) return FALSE;
+    thread->entry_fault = 1;
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           paneport_check_fault_stack
+ *
+ * Ends the app when a fault signal came to the calling thread on the thread's own stack rather
+ * than on its signal stack: Darwin then believed the thread was already on its signal stack, a
+ * belief that only an undone delivery leaves behind (see paneport_interrupt_entry). Wine would
+ * write the exception's frame over the kernel's signal context. The kernel stack, where a
+ * handler may end the thread, does not count. The check runs only for a
+ * thread of thread control whose signal stack is the one Wine set, and is enabled. In the
+ * thread's fault handler, before the handler writes anything.
+ */
+void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULONG64 sp, ULONG64 pc )
+{
+    stack_t ss;
+    char text[256];
+
+    if (!data->paneport || is_inside_signal_stack( data, sigcontext ) ||
+        is_inside_syscall( data, (ULONG_PTR)sigcontext )) return;
+    if (sigaltstack( NULL, &ss ) || (ss.ss_flags & SS_DISABLE) || ss.ss_sp != data->signal_stack) return;
+    snprintf( text, sizeof(text), "a fault signal came off the signal stack %p-%p: its context is at %p, "
+              "with sp %p and pc %p, so the kernel's flag of the signal stack was stale",
+              data->signal_stack, (char *)data->signal_stack + signal_stack_size, sigcontext,
+              (void *)sp, (void *)pc );
+    paneport_fatal( text );
+}
+
 #else
 
 static int paneport_interrupt_thread( unsigned int tid, int sig )
 {
     return 0;
+}
+
+BOOL paneport_fault_at_entry( struct thread_data *data, ULONG64 pc )
+{
+    return FALSE;
+}
+
+void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULONG64 sp, ULONG64 pc )
+{
 }
 
 #endif

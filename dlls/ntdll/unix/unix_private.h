@@ -6,8 +6,7 @@
  * Changed for Paneport on 2026-11-23: declares single-process mode, and gives a thread's data a record for its thread control.
  * Changed for Paneport on 2026-11-27: declares signal_check_tsd.
  * Changed for Paneport on 2026-11-28: declares the JIT code pool's hand-over and counters, and the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
- * Changed for Paneport on 2026-11-30: paneport_init_paths takes the session, for the framework layout, counts the images in the JIT code pool, and declares the reservation of a session's addresses and its counters.
- * Changed for Paneport on 2026-12-04: declares paneport_enter_slowpath and paneport_take_slowpath.
+ * Changed for Paneport on 2026-11-30 and 2026-12-04: paneport_init_paths takes the session, for the framework layout, counts the images in the JIT code pool, declares the reservation of a session's addresses and its counters, and declares paneport_enter_slowpath, paneport_take_slowpath, paneport_fault_at_entry and paneport_check_fault_stack.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -331,6 +330,8 @@ extern void paneport_defer( struct thread_data *data );
 extern LONG paneport_take_pending( struct thread_data *data, BOOL *deferred );
 extern BOOL paneport_enter_slowpath( struct thread_data *data );
 extern BOOL paneport_take_slowpath( struct thread_data *data );
+extern BOOL paneport_fault_at_entry( struct thread_data *data, ULONG64 pc );
+extern void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULONG64 sp, ULONG64 pc );
 extern void paneport_get_std_fds( int fds[3] );
 extern void paneport_close_std_fds(void);
 extern WCHAR *paneport_initial_directory(void);

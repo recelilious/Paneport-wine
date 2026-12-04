@@ -4,8 +4,7 @@
  * Copyright 2010-2013 André Hentschel
  * Changed for Paneport on 2026-11-15, 2026-11-16 and 2026-11-22: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, takes the TEB from x18 again instead of TPIDR_EL0, and keeps Wine 11.20's prologues of the syscall and Unix call dispatchers, without the request's global variables.
  * Changed for Paneport on 2026-11-23: in single-process mode, takes faults from the host's signal dispatcher and delivers thread control through SIGUSR2.
- * Changed for Paneport on 2026-11-27: keeps the TEB in the thread's TSD and takes it from there instead of x18, and checks the TSD's layout.
- * Changed for Paneport on 2026-12-04: in single-process mode, only the SIGUSR2 of the system call return's slowpath sets the syscall frame, and the slowpath raises it until it does.
+ * Changed for Paneport on 2026-11-27 and 2026-12-04: keeps the TEB in the thread's TSD and takes it from there instead of x18, checks the TSD's layout, and in single-process mode sets the syscall frame only for the SIGUSR2 of the system call return's slowpath, which raises it until it does, ends the app for a fault signal that came off the signal stack, and lets a fault signal that came at thread control's trampoline go to the faulting instruction again.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1701,8 +1700,18 @@ extern int paneport_set_guest_fault_handler( pp_guest_fault_handler_t handler );
  */
 static uint32_t paneport_guest_fault( pp_guest_fault_t *fault, void *user_data )
 {
-    if (fault->thread_mark != PP_THREAD_MARK_GUEST || !get_thread_data())
+    struct thread_data *data = get_thread_data();
+    ucontext_t *sigcontext = fault->context;
+
+    if (fault->thread_mark != PP_THREAD_MARK_GUEST || !data)
         return PP_GUEST_FAULT_DECLINED;
+
+    /* a synchronous fault pending when thread control wrote its trampoline's state comes at the
+     * trampoline's entry; the faulting instruction runs again after the interruption */
+    if ((fault->signal == SIGSEGV || fault->signal == SIGBUS || fault->signal == SIGILL ||
+         fault->signal == SIGTRAP) && paneport_fault_at_entry( data, PC_sig( sigcontext ) ))
+        return PP_GUEST_FAULT_HANDLED;
+    paneport_check_fault_stack( data, sigcontext, SP_sig( sigcontext ), PC_sig( sigcontext ) );
 
     switch (fault->signal)
     {
@@ -1800,6 +1809,7 @@ void syscall_dispatcher_return_slowpath(void)
         unsigned int i;
 
         for (i = 0; i < 256; i++) raise( SIGUSR2 );
+        pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
         paneport_fatal( "a return from a system call never got its frame" );
     }
 #endif
