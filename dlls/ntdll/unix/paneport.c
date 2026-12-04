@@ -308,17 +308,23 @@ static BOOL read_memory(void)
  * The physical memory that Windows reports as available: what the host's budget leaves the app
  * now, bounded by the reported physical memory less the app's footprint. Read through the
  * bridge at each call, which only the performance information of NtQuerySystemInformation
- * makes.
+ * makes. The host's governor takes a lock there that its main thread takes too, so the call runs
+ * with the signals of thread control blocked: no suspension or termination may leave the lock
+ * held.
  */
 ULONG64 paneport_available_memory(void)
 {
     static LONG logged;
     pp_wine_memory_t memory = { sizeof(memory) };
+    ULONG64 available = 0;
+    sigset_t old_set;
 
-    if (!bridge->get_memory( &memory )) return memory.available_physical_bytes;
-    if (!InterlockedExchange( &logged, 1 ))
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+    if (!bridge->get_memory( &memory )) available = memory.available_physical_bytes;
+    else if (!InterlockedExchange( &logged, 1 ))
         paneport_log( PP_WINE_LOG_WARNING, "memory report: the host's available memory could not be read" );
-    return 0;
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+    return available;
 }
 
 
@@ -329,7 +335,8 @@ ULONG64 paneport_available_memory(void)
  * and writable and never executable, to its memory tier. Returns FALSE when the range stays
  * ordinary memory: it is too small, the tier is off, or the host refused it. A refusal leaves
  * the range as it was, except a failure of the system's, after which the range is mapped again
- * with unix_prot. virtual_mutex must be held by caller.
+ * with unix_prot. virtual_mutex must be held by caller, whose uninterrupted section blocks the
+ * signals of thread control while the host holds its locks.
  */
 BOOL paneport_tier_map( void *base, size_t size, int unix_prot )
 {
