@@ -4,6 +4,7 @@
  * Copyright 1996-1998 Marcus Meissner
  *
  * Changed for Paneport on 2026-11-30: builds for iOS, where IOKit's registry and power sources are not available, with the generic firmware table and no battery.
+ * Changed for Paneport on 2026-12-04: in single-process mode, the performance information reports the physical memory that the host derives from the app's memory limit, and no swap.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2715,6 +2716,16 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
 #endif
     }
 #endif
+
+    /* Paneport's single-process mode reports the physical memory that the host derived from the
+     * app's memory limit, what the host's budget leaves of it, and no swap, which iOS does not
+     * have */
+    if (paneport_mode && paneport_physical_memory)
+    {
+        totalram = paneport_physical_memory;
+        freeram = paneport_available_memory();
+        totalswap = freeswap = 0;
+    }
 
     /* Titan Quest refuses to run if TotalPageFile <= TotalPhys */
     if (!totalswap) totalswap = page_size;

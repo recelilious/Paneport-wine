@@ -257,6 +257,139 @@ static BOOL read_jit_pool(void)
 }
 
 
+/* The memory that Windows reports as physical memory in single-process mode: what the host
+ * derived from the app's memory limit when the session started, or 0 when the host knows no
+ * limit. Read once, so that the memory manager never calls the host for it. */
+ULONG64 paneport_physical_memory;
+
+C_ASSERT( PANEPORT_TIER_MIN_BYTES == PP_WINE_TIER_MIN_COMMIT_BYTES );
+
+/* The counters of the memory tier, which one line of the host's log gives when the process
+ * ends. */
+static LONGLONG tier_commits;  /* commits that went to the tier */
+static LONGLONG tier_bytes;    /* their bytes */
+static LONGLONG tier_refused;  /* commits that the tier refused, which stayed ordinary memory */
+static LONGLONG tier_off;      /* commits that found the tier off */
+
+
+/***********************************************************************
+ *           read_memory
+ *
+ * Reads, once, the physical memory that the host derived from the app's memory limit, which
+ * every Windows call that reports physical memory gives from then on. A host that knows no
+ * limit reports 0, and Windows then sees the machine's own memory, as it does without
+ * Paneport: only Paneport's harness and the simulator run without a limit.
+ */
+static BOOL read_memory(void)
+{
+    pp_wine_memory_t memory = { sizeof(memory) };
+    int32_t ret = bridge->get_memory( &memory );
+
+    if (ret)
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "the host's memory could not be read (%d)", ret );
+        return FALSE;
+    }
+    paneport_physical_memory = memory.physical_memory_bytes;
+    if (!paneport_physical_memory)
+        paneport_log( PP_WINE_LOG_WARNING, "memory report: the host knows no memory limit, so Windows sees the machine's memory" );
+    else
+        paneport_log( PP_WINE_LOG_INFO, "memory report: physical_bytes %llu available_bytes %llu limit_bytes %llu",
+                      (unsigned long long)memory.physical_memory_bytes,
+                      (unsigned long long)memory.available_physical_bytes,
+                      (unsigned long long)memory.limit_bytes );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           paneport_available_memory
+ *
+ * The physical memory that Windows reports as available: what the host's budget leaves the app
+ * now, bounded by the reported physical memory less the app's footprint. Read through the
+ * bridge at each call, which only the performance information of NtQuerySystemInformation
+ * makes.
+ */
+ULONG64 paneport_available_memory(void)
+{
+    static LONG logged;
+    pp_wine_memory_t memory = { sizeof(memory) };
+
+    if (!bridge->get_memory( &memory )) return memory.available_physical_bytes;
+    if (!InterlockedExchange( &logged, 1 ))
+        paneport_log( PP_WINE_LOG_WARNING, "memory report: the host's available memory could not be read" );
+    return 0;
+}
+
+
+/***********************************************************************
+ *           paneport_tier_map
+ *
+ * Asks the host to move a range of fresh committed memory, whole host pages that are readable
+ * and writable and never executable, to its memory tier. Returns FALSE when the range stays
+ * ordinary memory: it is too small, the tier is off, or the host refused it. A refusal leaves
+ * the range as it was, except a failure of the system's, after which the range is mapped again
+ * with unix_prot. virtual_mutex must be held by caller.
+ */
+BOOL paneport_tier_map( void *base, size_t size, int unix_prot )
+{
+    int32_t ret;
+
+    if (size < PANEPORT_TIER_MIN_BYTES) return FALSE;
+    ret = bridge->tier_map( (UINT_PTR)base, size );
+    if (!ret)
+    {
+        InterlockedIncrement64( &tier_commits );
+        InterlockedExchangeAdd64( &tier_bytes, size );
+        return TRUE;
+    }
+    if (ret == PP_WINE_E_UNSUPPORTED)
+    {
+        InterlockedIncrement64( &tier_off );
+        return FALSE;
+    }
+    InterlockedIncrement64( &tier_refused );
+    if (ret == PP_WINE_E_SYSTEM && anon_mmap_fixed( base, size, unix_prot, 0 ) == MAP_FAILED)
+        paneport_fatal( "memory that the memory tier could not take could not be mapped again" );
+    return FALSE;
+}
+
+
+/***********************************************************************
+ *           paneport_tier_unmap
+ *
+ * Gives a range of whole host pages back to the host's memory tier, before the memory manager
+ * decommits or frees it: the tier's pages in the range become reserved memory that nothing can
+ * access, and the others stay as they are. virtual_mutex must be held by caller.
+ */
+void paneport_tier_unmap( void *base, size_t size )
+{
+    int32_t ret = bridge->tier_unmap( (UINT_PTR)base, size );
+
+    if (!ret) return;
+    paneport_log( PP_WINE_LOG_ERROR, "memory tier: %p-%p could not be given back (%d)",
+                  base, (char *)base + size, ret );
+    paneport_fatal( "memory could not be given back to the memory tier" );
+}
+
+
+/***********************************************************************
+ *           log_memory_tier
+ *
+ * Hands the counters of the memory tier to the host's log in one line, when the process ends
+ * after any commit asked for the tier. Paneport's harness reads the line.
+ */
+static void log_memory_tier(void)
+{
+    LONGLONG commits = ReadNoFence64( &tier_commits ), refused = ReadNoFence64( &tier_refused );
+    LONGLONG off = ReadNoFence64( &tier_off );
+
+    if (!commits && !refused && !off) return;
+    paneport_log( PP_WINE_LOG_INFO, "memory tier: commits %lld bytes %lld refused %lld off %lld",
+                  (long long)commits, (long long)ReadNoFence64( &tier_bytes ), (long long)refused, (long long)off );
+}
+
+
 /***********************************************************************
  *           reserve_addresses
  *
@@ -347,6 +480,7 @@ static void server_process_ended( unsigned int id, unsigned int exit_code )
 {
     if (!process_launched || (process_id && id != process_id)) return;
     log_jit_pool();
+    log_memory_tier();
     if (ReadAcquire( &paneport_boundary_timeouts ))
         paneport_log( PP_WINE_LOG_WARNING, "thread control: %d interruptions stayed pending, since the thread never reached its user boundary",
                       (int)ReadAcquire( &paneport_boundary_timeouts ) );
@@ -1810,6 +1944,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
 #endif
 
     if (!read_jit_pool()) return PP_WINE_E_SYSTEM;
+    if (!read_memory()) return PP_WINE_E_SYSTEM;
     if (!reserve_addresses( session )) return PP_WINE_E_OUT_OF_MEMORY;
 
     if (!apply_environment( session->environment ) || setenv( "WINEPREFIX", session->prefix_folder, 1 ))

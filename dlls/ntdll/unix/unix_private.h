@@ -7,6 +7,7 @@
  * Changed for Paneport on 2026-11-27: declares signal_check_tsd.
  * Changed for Paneport on 2026-11-28: declares the JIT code pool's hand-over and counters, and the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
  * Changed for Paneport on 2026-11-30 and 2026-12-04: paneport_init_paths takes the session, for the framework layout, counts the images in the JIT code pool, declares the reservation of a session's addresses and its counters, and declares paneport_enter_slowpath, paneport_take_slowpath, paneport_fault_at_entry and paneport_check_fault_stack.
+ * Changed for Paneport on 2026-12-04: declares the physical memory that single-process mode reports, and the calls of the host's memory tier.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -319,6 +320,12 @@ struct paneport_save_area
 };
 
 extern BOOL paneport_mode;
+/* the smallest commit that goes to the host's memory tier, PP_WINE_TIER_MIN_COMMIT_BYTES */
+#define PANEPORT_TIER_MIN_BYTES 0x100000
+extern ULONG64 paneport_physical_memory;
+extern ULONG64 paneport_available_memory(void);
+extern BOOL paneport_tier_map( void *base, size_t size, int unix_prot );
+extern void paneport_tier_unmap( void *base, size_t size );
 extern int paneport_server_socket;
 extern unsigned int paneport_umask;
 extern void DECLSPEC_NORETURN paneport_fatal( const char *text );

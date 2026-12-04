@@ -6,6 +6,7 @@
  * Changed for Paneport on 2026-11-25: in single-process mode, ends the app through the host instead of exiting when the shared user data or the ARM64EC code map cannot be mapped.
  * Changed for Paneport on 2026-11-28: serves ARM64EC code from the host's JIT code pool, gives no other memory execute permission but the images of the native machine, and adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
  * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no mach_vm.h and no pthread_jit_write_protect_np, places the images of the native machine in the JIT code pool, so that nothing outside it is executable, reads the host's address limit from the system, and in single-process mode reserves a bounded window of addresses instead of every free range.
+ * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -154,6 +155,7 @@ struct file_view
 #define VPROT_FREE_PLACEHOLDER 0x0800
 #define VPROT_JIT              0x1000  /* view mapped with MAP_JIT (Apple silicon), or taken from the JIT code pool */
 #define VPROT_POOL_IMAGE       0x2000  /* image whose code the host runs itself (ARM64, ARM64EC, ARM64X), placed in the JIT code pool */
+#define VPROT_TIER             0x4000  /* view with pages in the host's memory tier (Paneport) */
 
 /* Conversion from VPROT_* to Win32 flags */
 static const BYTE VIRTUAL_Win32Flags[16] =
@@ -1894,6 +1896,70 @@ static void unregister_view( struct file_view *view )
 }
 
 
+/* Paneport's memory tier. In single-process mode with the host's JIT code pool, a commit of
+ * private memory that stays readable and writable and never runs, of at least
+ * PANEPORT_TIER_MIN_BYTES in whole host pages, goes to the host's memory tier, which keeps its
+ * pages in a file outside the app's footprint. Nothing outside the pool is executable there, so
+ * a later change of the pages' protection works on the file's mapping as on any other. A commit
+ * that the tier does not take stays ordinary memory. A view with pages in the tier is marked
+ * VPROT_TIER, and gives the tier its whole host pages back before they are decommitted or
+ * freed. */
+
+/***********************************************************************
+ *           tier_range_fresh
+ *
+ * Whether a commit of [base, base + size) in a view may go to the tier: the view is private
+ * memory, and no page of the range's whole host pages is committed yet.
+ * virtual_mutex must be held by caller.
+ */
+static BOOL tier_range_fresh( struct file_view *view, char *base, size_t size )
+{
+    char *start = (char *)ROUND_SIZE( 0, base, host_page_mask ), *end = ROUND_ADDR( base + size, host_page_mask );
+    BYTE vprot;
+
+    if (!paneport_mode || !jit_pool_count || !is_view_valloc( view )) return FALSE;
+    if (start >= end || end - start < PANEPORT_TIER_MIN_BYTES) return FALSE;
+    return get_vprot_range_size( start, end - start, VPROT_COMMITTED, &vprot ) == end - start &&
+           !(vprot & VPROT_COMMITTED);
+}
+
+
+/***********************************************************************
+ *           tier_commit
+ *
+ * Moves the whole host pages of a fresh commit of [base, base + size), with the protection
+ * vprot, to the tier when the commit may go there. virtual_mutex must be held by caller.
+ */
+static void tier_commit( struct file_view *view, char *base, size_t size, BYTE vprot )
+{
+    char *start = (char *)ROUND_SIZE( 0, base, host_page_mask ), *end = ROUND_ADDR( base + size, host_page_mask );
+
+    if (!paneport_mode || !jit_pool_count || !is_view_valloc( view ) || start >= end) return;
+    if (view->protect & (VPROT_SYSTEM | VPROT_JIT | VPROT_POOL_IMAGE | VPROT_ARM64EC |
+                         VPROT_PLACEHOLDER | VPROT_WRITEWATCH))
+        return;
+    if ((vprot & (VPROT_READ | VPROT_WRITE | VPROT_EXEC | VPROT_WRITECOPY | VPROT_GUARD | VPROT_COMMITTED)) !=
+        (VPROT_READ | VPROT_WRITE | VPROT_COMMITTED))
+        return;
+    if (paneport_tier_map( start, end - start, get_unix_prot( vprot ) )) view->protect |= VPROT_TIER;
+}
+
+
+/***********************************************************************
+ *           tier_release
+ *
+ * Gives the tier back the whole host pages of [base, end) of a view, before they are
+ * decommitted or freed. virtual_mutex must be held by caller.
+ */
+static void tier_release( struct file_view *view, char *base, char *end )
+{
+    char *start = (char *)ROUND_SIZE( 0, base, host_page_mask );
+
+    end = ROUND_ADDR( end, host_page_mask );
+    if ((view->protect & VPROT_TIER) && start < end) paneport_tier_unmap( start, end - start );
+}
+
+
 /***********************************************************************
  *           delete_view
  *
@@ -1904,7 +1970,11 @@ static void delete_view( struct file_view *view ) /* [in] View */
     /* pool memory is never unmapped: its range goes back to the pool, or stays with its image */
     if (jit_pool_count && (view->protect & VPROT_POOL_IMAGE)) jit_pool_release_image( view->base, view->size );
     else if (jit_pool_count && (view->protect & VPROT_JIT)) jit_pool_free( view->base, view->size );
-    else if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+    else if (!(view->protect & VPROT_SYSTEM))
+    {
+        tier_release( view, view->base, (char *)view->base + view->size );
+        unmap_area( view->base, view->size );
+    }
     set_page_vprot( view->base, view->size, 0 );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
     unregister_view( view );
@@ -2699,6 +2769,7 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
         set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
         return STATUS_SUCCESS;
     }
+    tier_release( view, host_start, host_end );
     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
     set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
@@ -2837,6 +2908,7 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
     {
         set_page_vprot( base, size, 0 );
         if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( base, size );
+        tier_release( view, host_base, host_end );
         if (host_base < host_end) unmap_area( host_base, host_end - host_base );
     }
     return status;
@@ -4673,6 +4745,10 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
 #else
     info->MmHighestPhysicalPage = 0x7fffffff / page_size;
 #endif
+    /* Paneport's single-process mode reports the physical memory that the host derived from the
+     * app's memory limit, so that what Windows code sizes itself by fits the limit */
+    if (paneport_mode && paneport_physical_memory)
+        info->MmHighestPhysicalPage = paneport_physical_memory / page_size + 1;
 
     info->unknown                 = 0;
     info->KeMaximumIncrement      = 0;  /* FIXME */
@@ -6123,6 +6199,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     void *base;
     unsigned int vprot;
     BOOL is_dos_memory = FALSE;
+    BOOL tier = FALSE;  /* whether the commit may go to Paneport's memory tier */
     struct file_view *view;
     sigset_t sigset;
     SIZE_T size = *size_ptr;
@@ -6218,6 +6295,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             {
                 base = view->base;
                 if (vprot & VPROT_EXEC || force_exec_prot) mprotect_range( base, size, 0, 0 );
+                tier = (type & MEM_COMMIT) && !is_dos_memory;
             }
         }
     }
@@ -6231,16 +6309,20 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
-        else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
+        else
         {
-            SERVER_START_REQ( add_mapping_committed_range )
+            tier = tier_range_fresh( view, base, size );
+            if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
             {
-                req->base   = wine_server_client_ptr( view->base );
-                req->offset = (char *)base - (char *)view->base;
-                req->size   = size;
-                wine_server_call( req );
+                SERVER_START_REQ( add_mapping_committed_range )
+                {
+                    req->base   = wine_server_client_ptr( view->base );
+                    req->offset = (char *)base - (char *)view->base;
+                    req->size   = size;
+                    wine_server_call( req );
+                }
+                SERVER_END_REQ;
             }
-            SERVER_END_REQ;
         }
     }
 
@@ -6249,6 +6331,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         commit_arm64ec_map( view );
         set_arm64ec_range( base, size );
     }
+
+    if (!status && tier) tier_commit( view, base, size, get_page_vprot( base ) );
 
     if (!status) VIRTUAL_DEBUG_DUMP_VIEW( view );
 
