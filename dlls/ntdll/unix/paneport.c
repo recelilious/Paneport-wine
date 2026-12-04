@@ -551,6 +551,8 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
                   "runs on its signal stack %p-%p, but it was stopped with sp %p and pc %p",
                   data->signal_stack, (char *)data->signal_stack + signal_stack_size,
                   (void *)thread->sp, (void *)thread->pc );
+        /* thread control waits until the log call has returned */
+        pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
         paneport_fatal( text );
     }
     thread->area = area;
@@ -726,6 +728,8 @@ void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULO
               "with sp %p and pc %p, so the kernel's flag of the signal stack was stale",
               data->signal_stack, (char *)data->signal_stack + signal_stack_size, sigcontext,
               (void *)sp, (void *)pc );
+    /* thread control waits until the log call has returned */
+    pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
     paneport_fatal( text );
 }
 
