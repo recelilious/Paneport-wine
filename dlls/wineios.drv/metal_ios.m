@@ -47,6 +47,7 @@
 void iosdrv_lock(void);
 void iosdrv_unlock(void);
 void iosdrv_block_signals( sigset_t *old_set );
+void iosdrv_report_present(void);
 int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
 void iosdrv_compose(void);
 void *iosdrv_layer_get(void);
@@ -287,6 +288,8 @@ static void present_drawable( void *command_buffer, void *handle, double minimum
     }];
     if (minimum_duration > 0.0) [commands presentDrawable:drawable afterMinimumDuration:minimum_duration];
     else [commands presentDrawable:drawable];
+    /* the swapchain's presents only: the images that the driver composes of windows are no frames */
+    iosdrv_report_present();
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 }
 

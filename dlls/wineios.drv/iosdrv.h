@@ -71,6 +71,7 @@ extern BOOL iosdrv_init_display(void);
 extern BOOL iosdrv_take_display_change(void);
 extern void iosdrv_get_mode_size( SIZE *size );  /* lock held */
 extern SIZE iosdrv_monitor_size(void);
+extern void iosdrv_report_present(void);
 
 /* event.c */
 extern BOOL iosdrv_init_thread(void);

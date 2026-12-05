@@ -145,6 +145,18 @@ done:
 }
 
 
+/***********************************************************************
+ *           iosdrv_report_present
+ *
+ * Tells the host of one present of a swapchain, for its frame times. The host takes the time and
+ * neither waits nor allocates. The caller blocks the signals, as for every call of the host.
+ */
+void iosdrv_report_present(void)
+{
+    if (bridge) bridge->report_present();
+}
+
+
 /* Whether the display changed since the last call, for the one thread that handles the change. */
 BOOL iosdrv_take_display_change(void)
 {
