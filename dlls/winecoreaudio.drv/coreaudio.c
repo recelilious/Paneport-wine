@@ -5,6 +5,7 @@
  * Copyright 2021 Huw Davies
  *
  * Changed for Paneport on 2026-12-05: plays through one virtual device on iOS, with RemoteIO, and on request on macOS, into a file.
+ * Changed for Paneport on 2026-12-05: the render callback of the virtual device takes no lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -43,6 +44,8 @@
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include <fenv.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 #include <TargetConditionals.h>
@@ -94,7 +97,8 @@ struct coreaudio_stream
     AudioDeviceID dev_id;
 #endif
     struct output *output; /* of a stream of the virtual device, which has no unit above */
-    float *volumes;        /* of its channels, which the render callback applies */
+    _Atomic float *volumes; /* of its channels, which the render callback applies */
+    atomic_int pulling;    /* set while a pull of the virtual device may read the buffer */
 
     EDataFlow flow;
     DWORD flags;
@@ -102,11 +106,13 @@ struct coreaudio_stream
     HANDLE event;
     HANDLE timer_thread;
 
-    BOOL playing, please_quit;
+    _Atomic BOOL playing;  /* the pull of the virtual device reads it without the lock */
+    BOOL please_quit;
     REFERENCE_TIME period;
     UINT32 period_frames;
     UINT32 bufsize_frames, resamp_bufsize_frames;
-    UINT32 lcl_offs_frames, held_frames, wri_offs_frames, tmp_buffer_frames;
+    UINT32 lcl_offs_frames, wri_offs_frames, tmp_buffer_frames;
+    _Atomic UINT32 held_frames; /* the same: the pull takes from it, the client adds to it */
     UINT32 cap_bufsize_frames, cap_offs_frames, cap_held_frames;
     UINT32 wrap_bufsize_frames;
     UINT64 written_frames;
@@ -422,41 +428,84 @@ static void apply_volumes(struct coreaudio_stream *stream, BYTE *buffer, UINT32 
     }
 }
 
+/* Moves up to nframes of the held frames into dst, and returns how many. */
+static UINT32 take_frames(struct coreaudio_stream *stream, BYTE *dst, UINT32 nframes)
+{
+    UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, lcl_offs_bytes;
+    /* read once: the client of the virtual device adds to it while the pull runs */
+    const UINT32 held = stream->held_frames;
+
+    lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
+    to_copy_frames = min(nframes, held);
+    to_copy_bytes = to_copy_frames * stream->fmt->nBlockAlign;
+
+    chunk_bytes = (stream->bufsize_frames - stream->lcl_offs_frames) * stream->fmt->nBlockAlign;
+
+    if(to_copy_bytes > chunk_bytes){
+        memcpy(dst, stream->local_buffer + lcl_offs_bytes, chunk_bytes);
+        memcpy(dst + chunk_bytes, stream->local_buffer, to_copy_bytes - chunk_bytes);
+    }else
+        memcpy(dst, stream->local_buffer + lcl_offs_bytes, to_copy_bytes);
+
+    stream->lcl_offs_frames += to_copy_frames;
+    stream->lcl_offs_frames %= stream->bufsize_frames;
+    /* last: from here on the client may write over what was read */
+    stream->held_frames -= to_copy_frames;
+
+    return to_copy_frames;
+}
+
+#if !TARGET_OS_IPHONE
+
 /* CA is pulling data from us */
 static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
         const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
         AudioBufferList *data)
 {
     struct coreaudio_stream *stream = user;
-    UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, lcl_offs_bytes;
+    UINT32 copied = 0;
 
     os_unfair_lock_lock(&stream->lock);
 
-    if(stream->playing){
-        lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
-        to_copy_frames = min(nframes, stream->held_frames);
-        to_copy_bytes = to_copy_frames * stream->fmt->nBlockAlign;
+    if(stream->playing)
+        copied = take_frames(stream, data->mBuffers[0].mData, nframes);
 
-        chunk_bytes = (stream->bufsize_frames - stream->lcl_offs_frames) * stream->fmt->nBlockAlign;
-
-        if(to_copy_bytes > chunk_bytes){
-            memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, chunk_bytes);
-            memcpy(((BYTE *)data->mBuffers[0].mData) + chunk_bytes, stream->local_buffer, to_copy_bytes - chunk_bytes);
-        }else
-            memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, to_copy_bytes);
-
-        stream->lcl_offs_frames += to_copy_frames;
-        stream->lcl_offs_frames %= stream->bufsize_frames;
-        stream->held_frames -= to_copy_frames;
-
-        if(stream->volumes) apply_volumes(stream, data->mBuffers[0].mData, to_copy_frames);
-    }else
-        to_copy_bytes = to_copy_frames = 0;
-
-    if(nframes > to_copy_frames)
-        silence_buffer(stream, ((BYTE *)data->mBuffers[0].mData) + to_copy_bytes, nframes - to_copy_frames);
+    if(nframes > copied)
+        silence_buffer(stream, ((BYTE *)data->mBuffers[0].mData) + copied * stream->fmt->nBlockAlign,
+                       nframes - copied);
 
     os_unfair_lock_unlock(&stream->lock);
+
+    return noErr;
+}
+
+#endif /* !TARGET_OS_IPHONE */
+
+/* The pull of a stream of the virtual device. It runs on a thread that must never wait, the
+ * system's audio thread on iOS, and takes no lock. The stream's buffer is a ring with one reader,
+ * this function, which alone moves lcl_offs_frames while the stream plays, and one writer, the
+ * client's side, which keeps the lock among its own threads, writes only outside the held frames
+ * and then adds to held_frames. unix_stop waits for a pull that may still read, so that
+ * unix_reset can move the offsets. */
+static OSStatus virtual_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+        const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
+        AudioBufferList *data)
+{
+    struct coreaudio_stream *stream = user;
+    UINT32 copied = 0;
+
+    /* in this order, and unix_stop the other way round: either the pull sees the stream
+     * stopped, or the stop sees the pull */
+    atomic_store(&stream->pulling, 1);
+    if(stream->playing){
+        copied = take_frames(stream, data->mBuffers[0].mData, nframes);
+        apply_volumes(stream, data->mBuffers[0].mData, copied);
+    }
+    atomic_store(&stream->pulling, 0);
+
+    if(nframes > copied)
+        silence_buffer(stream, ((BYTE *)data->mBuffers[0].mData) + copied * stream->fmt->nBlockAlign,
+                       nframes - copied);
 
     return noErr;
 }
@@ -1596,6 +1645,9 @@ static NTSTATUS unix_stop(void *args)
         params->result = S_FALSE;
     else{
         stream->playing = FALSE;
+        /* a pull of the virtual device that saw the stream playing may still read it; it
+         * takes no lock and ends at once */
+        while(atomic_load(&stream->pulling)) sched_yield();
         params->result = S_OK;
     }
 
@@ -2140,7 +2192,7 @@ static NTSTATUS virtual_create_stream(void *args)
         mask = ((WAVEFORMATEXTENSIBLE *)stream->fmt)->dwChannelMask;
 
     /* as with a device, the output runs from here on and plays silence until the stream starts */
-    if(output_open(&stream->dev_desc, mask, stream->period_frames, ca_render_cb, stream,
+    if(output_open(&stream->dev_desc, mask, stream->period_frames, virtual_render_cb, stream,
                    &stream->output) != noErr){
         WARN("Couldn't open the output\n");
         params->result = AUDCLNT_E_ENDPOINT_CREATE_FAILED;
