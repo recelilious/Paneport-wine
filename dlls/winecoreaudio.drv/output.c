@@ -28,12 +28,19 @@
 
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "wine/unix_paneport.h"
 
 #include "output.h"
+
+/* The least time between two checks of the outputs, in nanoseconds: a device that refuses to
+ * start is not made anew every period. */
+#define CHECK_INTERVAL 1000000000
 
 static pthread_mutex_t output_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t bridge_once = PTHREAD_ONCE_INIT;
@@ -77,7 +84,8 @@ static int audio_active(void)
 }
 
 /* Starts the device of an output, with the lock held. A failure is reported once, until a start
- * succeeds: the session goes on without that stream's sound. */
+ * succeeds: the session goes on without that stream's sound until a later check or change of the
+ * audio's state starts it. */
 static OSStatus start_device( struct output *output )
 {
     OSStatus sc = output_backend.start( output, &output->device );
@@ -136,7 +144,6 @@ OSStatus output_open( const AudioStreamBasicDescription *desc, UInt32 channel_ma
 {
     struct output *output;
     sigset_t old_set;
-    OSStatus sc = noErr;
 
     if (!(output = calloc( 1, sizeof(*output) ))) return -1;
     output->desc = *desc;
@@ -152,19 +159,16 @@ OSStatus output_open( const AudioStreamBasicDescription *desc, UInt32 channel_ma
     output->id = ++output_count;
     /* The state is read under the lock: a change after this read calls the handler, which then
      * finds the output in the list. */
-    if (audio_active()) sc = start_device( output );
-    if (sc == noErr)
-    {
-        output->next = outputs;
-        if (outputs) outputs->prev = output;
-        outputs = output;
-    }
+    if (audio_active()) start_device( output );
+    /* an output whose device did not start stays, so that it can be started later */
+    output->next = outputs;
+    if (outputs) outputs->prev = output;
+    outputs = output;
 
     unlock_outputs( &old_set );
 
-    if (sc != noErr) free( output );
-    else *ret = output;
-    return sc;
+    *ret = output;
+    return noErr;
 }
 
 void output_close( struct output *output )
@@ -180,15 +184,27 @@ void output_close( struct output *output )
     free( output );
 }
 
-void output_check( struct output *output )
+/* Checks every output, not only the caller's: a stream that is not event-driven has no thread of
+ * its own that could. */
+void output_check(void)
 {
+    static _Atomic uint64_t next_check;
+    uint64_t now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ), due = atomic_load( &next_check );
+    struct output *output;
     sigset_t old_set;
 
+    if (now < due || !atomic_compare_exchange_strong( &next_check, &due, now + CHECK_INTERVAL ))
+        return;
+
     lock_outputs( &old_set );
-    if (output->device && audio_active() && !output_backend.running( output->device ))
+    if (audio_active())
     {
-        stop_device( output );
-        start_device( output );
+        for (output = outputs; output; output = output->next)
+        {
+            if (output->device && output_backend.running( output->device )) continue;
+            stop_device( output ); /* does nothing where the last start failed */
+            start_device( output );
+        }
     }
     unlock_outputs( &old_set );
 }

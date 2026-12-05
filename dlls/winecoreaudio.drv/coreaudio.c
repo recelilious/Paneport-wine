@@ -7,6 +7,7 @@
  * Changed for Paneport on 2026-12-05: plays through one virtual device on iOS, with RemoteIO, and on request on macOS, into a file.
  * Changed for Paneport on 2026-12-05: the render callback of the virtual device takes no lock.
  * Changed for Paneport on 2026-12-05: an event-driven stream of the virtual device has at least 100 ms of buffer.
+ * Changed for Paneport on 2026-12-05: the outputs of the virtual device are checked for polling streams too.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1577,6 +1578,8 @@ static NTSTATUS unix_get_current_padding(void *args)
     os_unfair_lock_lock(&stream->lock);
     *params->padding = get_current_padding_nolock(stream);
     os_unfair_lock_unlock(&stream->lock);
+    /* a stream that is not event-driven has no timer thread, which would check its output */
+    if(stream->output) output_check();
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -1586,7 +1589,6 @@ static void unix_timer_loop(void *args)
     struct coreaudio_stream *stream = args;
     LARGE_INTEGER delay, next, last;
     int adjust;
-    REFERENCE_TIME since_check = 0;
 
     delay.QuadPart = -stream->period;
     NtQueryPerformanceCounter(&last, NULL);
@@ -1594,10 +1596,7 @@ static void unix_timer_loop(void *args)
 
     while(!stream->please_quit){
         NtSetEvent(stream->event, NULL);
-        if(stream->output && (since_check += stream->period) >= 10000000){
-            output_check(stream->output);
-            since_check = 0;
-        }
+        if(stream->output) output_check();
         NtDelayExecution(FALSE, &delay);
         NtQueryPerformanceCounter(&last, NULL);
 
@@ -1916,6 +1915,8 @@ static NTSTATUS unix_get_position(void *args)
 
     os_unfair_lock_unlock(&stream->lock);
 
+    if(stream->output) output_check();
+
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -2092,8 +2093,9 @@ static NTSTATUS unix_set_event_handle(void *args)
 
 static const char virtual_device_id[] = "paneport";
 
-/* The device period: 20 ms, twice Wine's smallest, since translation loads the CPU. A title's
- * environment can change it with PANEPORT_AUDIO_PERIOD_MS, from 10 to 100. */
+/* The device period: 20 ms, twice Wine's smallest, since translation loads the CPU. The session's
+ * environment can change it with PANEPORT_AUDIO_PERIOD_MS: 1 to 9 becomes 10, above 100 becomes
+ * 100, and anything else that is no positive number gives 20. */
 static REFERENCE_TIME virtual_period(void)
 {
     const char *value = getenv("PANEPORT_AUDIO_PERIOD_MS");

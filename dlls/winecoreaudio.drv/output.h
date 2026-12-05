@@ -25,7 +25,8 @@
  * which pulls the stream's frames with its render callback until it is stopped: the RemoteIO unit
  * on iOS (output_ios.c), and on macOS a thread that writes the frames to a file
  * (output_capture.c). The layer (output.c) stops the devices while the host reports the audio
- * inactive, and makes them anew when it is active again.
+ * inactive, and makes them anew when it is active again. While it is active, the layer also makes
+ * anew a device that stopped by itself or did not start.
  *
  * The layer's functions run on threads of Wine and, for a change of the audio's state, on the
  * host's main thread, which is no thread of Wine: neither the layer nor a back end uses Wine's
@@ -62,7 +63,7 @@ struct output
     AURenderCallback render;
     void *user;
     unsigned int id;     /* counts the outputs of the process from 1 */
-    void *device;        /* the back end's, or NULL while the audio is inactive */
+    void *device;        /* the back end's, or NULL while the audio is inactive or after a failed start */
     int failed;          /* whether the last start failed */
     struct output *prev, *next;
 };
@@ -71,13 +72,17 @@ struct output
  * only macOS does, the driver drives the Mac's devices as upstream does. */
 extern int output_available(void);
 
-/* Opens an output and, while the audio is active, starts its device. */
+/* Opens an output and, while the audio is active, starts its device. A device that does not start
+ * does not fail the call, which fails only for want of memory: the output stays, without sound,
+ * until a later check or change of the audio's state starts it. */
 extern OSStatus output_open( const AudioStreamBasicDescription *desc, UInt32 channel_mask,
                              UInt32 period_frames, AURenderCallback render, void *user,
                              struct output **ret );
 extern void output_close( struct output *output );
 
-/* Makes the device anew when it stopped by itself, as a change of the audio route can do. */
-extern void output_check( struct output *output );
+/* While the audio is active, makes anew every device that stopped by itself, as a change of the
+ * audio route can do, or that did not start. Looks at most once a second, so that a driver can
+ * call it often, and from any of its threads that holds no stream's lock. */
+extern void output_check(void);
 
 #endif /* __WINE_COREAUDIO_OUTPUT_H */
