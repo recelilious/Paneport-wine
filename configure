@@ -16,6 +16,7 @@
 # Changed for Paneport on 2026-11-27: links the macOS loader with the SDK that builds it, since nothing takes the TEB from x18 any more, and builds the thread-local variables of ARM64 and ARM64EC PE code with emulated TLS; edited by hand, not regenerated.
 # Changed for Paneport on 2026-11-30: configures for the iPhoneOS SDK, which has no IOKit registry, CoreServices, DiskArbitration, ApplicationServices or AppKit; edited by hand, not regenerated.
 # Changed for Paneport on 2026-12-03: builds the display driver of single-process mode, wineios.drv, for macOS and iOS; edited by hand, not regenerated.
+# Changed for Paneport on 2026-12-05: builds winecoreaudio.drv on iOS too, with the frameworks that iOS has; edited by hand, not regenerated.
 ## -------------------- ##
 ## M4sh Initialization. ##
 ## -------------------- ##
@@ -12472,7 +12473,6 @@ printf '%s\n' "$wine_cv_ios" >&6; }
         DISKARBITRATION_LIBS=""
         APPKIT_LIBS=""
         enable_winemac_drv=no
-        with_coreaudio=${with_coreaudio:-no}
     fi
 
     WINELOADER_LDFLAGS="-Wl,-segalign,0x1000,-pagezero_size,0x1000,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist"
@@ -12565,7 +12565,14 @@ fi
 
     if test "x$with_coreaudio" != "xno";
     then
-        COREAUDIO_LIBS="-framework CoreFoundation -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework CoreMIDI"
+        if test "$wine_cv_ios" = yes
+        then
+            COREAUDIO_LIBS="-framework CoreFoundation -framework AudioToolbox"
+
+        else
+            COREAUDIO_LIBS="-framework CoreFoundation -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework CoreMIDI"
+
+        fi
 
         enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-yes}
     fi
