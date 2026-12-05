@@ -1,6 +1,11 @@
+# Changed for Paneport on 2026-12-05: adds the output layer of the virtual device and the MIDI stubs of iOS.
 UNIXLIB   = winecoreaudio.so
-UNIX_LIBS = $(COREAUDIO_LIBS)
+UNIX_LIBS = $(COREAUDIO_LIBS) $(PTHREAD_LIBS)
 
 SOURCES = \
 	coreaudio.c \
-	coremidi.c
+	coremidi.c \
+	coremidi_ios.c \
+	output.c \
+	output_capture.c \
+	output_ios.c
