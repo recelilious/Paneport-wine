@@ -262,6 +262,10 @@ static BOOL read_jit_pool(void)
  * limit. Read once, so that the memory manager never calls the host for it. */
 ULONG64 paneport_physical_memory;
 
+/* The part of it that the host last reported as available, which a failed read gives again.
+ * Any thread reads and writes it, atomically. */
+static ULONG64 last_available_memory;
+
 C_ASSERT( PANEPORT_TIER_MIN_BYTES == PP_WINE_TIER_MIN_COMMIT_BYTES );
 
 /* The counters of the memory tier, which one line of the host's log gives when the process
@@ -291,6 +295,7 @@ static BOOL read_memory(void)
         return FALSE;
     }
     paneport_physical_memory = memory.physical_memory_bytes;
+    last_available_memory = memory.available_physical_bytes;
     if (!paneport_physical_memory)
         paneport_log( PP_WINE_LOG_WARNING, "memory report: the host knows no memory limit, so Windows sees the machine's memory" );
     else
@@ -310,19 +315,28 @@ static BOOL read_memory(void)
  * bridge at each call, which only the performance information of NtQuerySystemInformation
  * makes. The host's governor takes a lock there that its main thread takes too, so the call runs
  * with the signals of thread control blocked: no suspension or termination may leave the lock
- * held.
+ * held. A read that fails gives the last value that one gave, the session's start included,
+ * rather than none.
  */
 ULONG64 paneport_available_memory(void)
 {
     static LONG logged;
     pp_wine_memory_t memory = { sizeof(memory) };
-    ULONG64 available = 0;
+    ULONG64 available;
     sigset_t old_set;
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
-    if (!bridge->get_memory( &memory )) available = memory.available_physical_bytes;
-    else if (!InterlockedExchange( &logged, 1 ))
-        paneport_log( PP_WINE_LOG_WARNING, "memory report: the host's available memory could not be read" );
+    if (!bridge->get_memory( &memory ))
+    {
+        available = memory.available_physical_bytes;
+        __atomic_store_n( &last_available_memory, available, __ATOMIC_RELAXED );
+    }
+    else
+    {
+        available = __atomic_load_n( &last_available_memory, __ATOMIC_RELAXED );
+        if (!InterlockedExchange( &logged, 1 ))
+            paneport_log( PP_WINE_LOG_WARNING, "memory report: the host's available memory could not be read; the last value stays" );
+    }
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     return available;
 }
