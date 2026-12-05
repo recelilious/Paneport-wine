@@ -6,6 +6,7 @@
  *
  * Changed for Paneport on 2026-12-05: plays through one virtual device on iOS, with RemoteIO, and on request on macOS, into a file.
  * Changed for Paneport on 2026-12-05: the render callback of the virtual device takes no lock.
+ * Changed for Paneport on 2026-12-05: an event-driven stream of the virtual device has at least 100 ms of buffer.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2084,6 +2085,11 @@ static NTSTATUS unix_set_event_handle(void *args)
 #define VIRTUAL_RATE 48000
 #define VIRTUAL_CHANNELS 2
 
+/* The least buffer of an event-driven stream in shared mode, 100 ms: five periods. mmdevapi
+ * gives such a client three periods when it asks for less, as FAudio does for XAudio2, and that
+ * ran dry while translation loaded the machine. */
+#define VIRTUAL_LEAST_EVENT_BUFFER 1000000
+
 static const char virtual_device_id[] = "paneport";
 
 /* The device period: 20 ms, twice Wine's smallest, since translation loads the CPU. A title's
@@ -2169,6 +2175,9 @@ static NTSTATUS virtual_create_stream(void *args)
     stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
+    else if(params->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK)
+        stream->bufsize_frames = max(stream->bufsize_frames,
+                muldiv(VIRTUAL_LEAST_EVENT_BUFFER, stream->fmt->nSamplesPerSec, 10000000));
 
     if(FAILED(params->result = ca_get_audiodesc(&stream->dev_desc, stream->fmt)))
         goto end;
