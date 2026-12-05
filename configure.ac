@@ -6,6 +6,7 @@ dnl Changed for Paneport on 2026-11-23: links and installs the wineserver.so lib
 dnl Changed for Paneport on 2026-11-27: links the macOS loader with the SDK that builds it, since nothing takes the TEB from x18 any more, and builds the thread-local variables of ARM64 and ARM64EC PE code with emulated TLS.
 dnl Changed for Paneport on 2026-11-30: configures for the iPhoneOS SDK, which has no IOKit registry, CoreServices, DiskArbitration, ApplicationServices or AppKit.
 dnl Changed for Paneport on 2026-12-03: builds the display driver of single-process mode, wineios.drv, for macOS and iOS.
+dnl Changed for Paneport on 2026-12-05: builds winecoreaudio.drv on iOS too, with the frameworks that iOS has.
 
 m4_define(WINE_VERSION,regexp(m4_include(VERSION),[version \([-.0-9A-Za-z]+\)],[\1]))
 
@@ -1029,8 +1030,8 @@ case $host_os in
 
     dnl Paneport builds the Unix side for iOS with the host triple of macOS and the target in the
     dnl compiler's flags. The iPhoneOS SDK lacks the frameworks of the registry, of the Mac's
-    dnl services and of AppKit, so no library names them there, and the Mac's driver and
-    dnl CoreAudio are not built.
+    dnl services and of AppKit, so no library names them there, and the Mac's driver is not
+    dnl built.
     AC_CACHE_CHECK([whether the target is iOS],[wine_cv_ios],
         [AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <TargetConditionals.h>]],
 [[#if !TARGET_OS_IPHONE
@@ -1044,7 +1045,6 @@ case $host_os in
         DISKARBITRATION_LIBS=""
         APPKIT_LIBS=""
         enable_winemac_drv=no
-        with_coreaudio=${with_coreaudio:-no}
     fi
 
     WINELOADER_LDFLAGS="-Wl,-segalign,0x1000,-pagezero_size,0x1000,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist"
@@ -1094,7 +1094,13 @@ case $host_os in
 
     if test "x$with_coreaudio" != "xno";
     then
-        AC_SUBST(COREAUDIO_LIBS,"-framework CoreFoundation -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework CoreMIDI")
+        dnl iOS has no HAL and no MIDI synthesizer: the driver plays through the RemoteIO unit.
+        if test "$wine_cv_ios" = yes
+        then
+            AC_SUBST(COREAUDIO_LIBS,"-framework CoreFoundation -framework AudioToolbox")
+        else
+            AC_SUBST(COREAUDIO_LIBS,"-framework CoreFoundation -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework CoreMIDI")
+        fi
         enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-yes}
     fi
     if test "$ac_cv_header_OpenCL_opencl_h" = "yes"

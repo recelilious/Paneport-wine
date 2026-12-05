@@ -7,6 +7,8 @@
  * Copyright 2005, 2006 Emmanuel Maillard
  * Copyright 2021       Huw Davies
  *
+ * Changed for Paneport on 2026-12-05: builds on macOS only; coremidi_ios.c is its form on iOS.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -26,6 +28,10 @@
 #endif
 
 #include "config.h"
+
+#include <TargetConditionals.h>
+
+#if !TARGET_OS_IPHONE
 
 #define ULONG __carbon_ULONG
 #define E_INVALIDARG __carbon_E_INVALIDARG
@@ -1629,3 +1635,5 @@ NTSTATUS unix_wow64_midi_notify_wait(void *args)
 }
 
 #endif /* _WIN64 */
+
+#endif /* !TARGET_OS_IPHONE */

@@ -4,6 +4,11 @@
  * Copyright 2011 Andrew Eikum for CodeWeavers
  * Copyright 2021 Huw Davies
  *
+ * Changed for Paneport on 2026-12-05: plays through one virtual device on iOS, with RemoteIO, and on request on macOS, into a file.
+ * Changed for Paneport on 2026-12-05: the render callback of the virtual device takes no lock.
+ * Changed for Paneport on 2026-12-05: an event-driven stream of the virtual device has at least 100 ms of buffer.
+ * Changed for Paneport on 2026-12-05: the outputs of the virtual device are checked for polling streams too.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -41,9 +46,16 @@
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include <fenv.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <CoreAudio/CoreAudioTypes.h>
+#else
 #include <CoreAudio/CoreAudio.h>
+#endif
 #include <AudioToolbox/AudioFormat.h>
 #include <AudioToolbox/AudioConverter.h>
 #include <AudioUnit/AudioUnit.h>
@@ -69,8 +81,9 @@
 #include "wine/unixlib.h"
 
 #include "unixlib.h"
+#include "output.h"
 
-#if !defined(MAC_OS_VERSION_12_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_12_0
+#if !TARGET_OS_IPHONE && (!defined(MAC_OS_VERSION_12_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_12_0)
 #define kAudioObjectPropertyElementMain kAudioObjectPropertyElementMaster
 #endif
 
@@ -82,7 +95,12 @@ struct coreaudio_stream
     AudioComponentInstance unit;
     AudioConverterRef converter;
     AudioStreamBasicDescription dev_desc; /* audio unit format, not necessarily the same as fmt */
+#if !TARGET_OS_IPHONE
     AudioDeviceID dev_id;
+#endif
+    struct output *output; /* of a stream of the virtual device, which has no unit above */
+    _Atomic float *volumes; /* of its channels, which the render callback applies */
+    atomic_int pulling;    /* set while a pull of the virtual device may read the buffer */
 
     EDataFlow flow;
     DWORD flags;
@@ -90,11 +108,13 @@ struct coreaudio_stream
     HANDLE event;
     HANDLE timer_thread;
 
-    BOOL playing, please_quit;
+    _Atomic BOOL playing;  /* the pull of the virtual device reads it without the lock */
+    BOOL please_quit;
     REFERENCE_TIME period;
     UINT32 period_frames;
     UINT32 bufsize_frames, resamp_bufsize_frames;
-    UINT32 lcl_offs_frames, held_frames, wri_offs_frames, tmp_buffer_frames;
+    UINT32 lcl_offs_frames, wri_offs_frames, tmp_buffer_frames;
+    _Atomic UINT32 held_frames; /* the same: the pull takes from it, the client adds to it */
     UINT32 cap_bufsize_frames, cap_offs_frames, cap_held_frames;
     UINT32 wrap_bufsize_frames;
     UINT64 written_frames;
@@ -115,10 +135,14 @@ static HRESULT osstatus_to_hresult(OSStatus sc)
     switch(sc){
     case kAudioFormatUnsupportedDataFormatError:
     case kAudioFormatUnknownFormatError:
+#if !TARGET_OS_IPHONE
     case kAudioDeviceUnsupportedFormatError:
+#endif
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
+#if !TARGET_OS_IPHONE
     case kAudioHardwareBadDeviceError:
         return AUDCLNT_E_DEVICE_INVALIDATED;
+#endif
     }
     return E_FAIL;
 }
@@ -151,6 +175,8 @@ static int muldiv( int a, int b, int c )
     if (ret > 2147483647 || ret < -2147483647) return -1;
     return ret;
 }
+
+#if !TARGET_OS_IPHONE
 
 static AudioObjectPropertyScope get_scope(EDataFlow flow)
 {
@@ -198,7 +224,7 @@ static BOOL device_has_channels(AudioDeviceID device, EDataFlow flow)
     return ret;
 }
 
-static NTSTATUS unix_get_endpoint_ids(void *args)
+static NTSTATUS hal_get_endpoint_ids(void *args)
 {
     struct get_endpoint_ids_params *params = args;
     unsigned int num_devices, i, needed, offset;
@@ -332,6 +358,8 @@ static NTSTATUS unix_get_endpoint_ids(void *args)
     return STATUS_SUCCESS;
 }
 
+#endif /* !TARGET_OS_IPHONE */
+
 static WAVEFORMATEX *clone_format(const WAVEFORMATEX *fmt)
 {
     WAVEFORMATEX *ret;
@@ -365,39 +393,121 @@ static void silence_buffer(struct coreaudio_stream *stream, BYTE *buffer, UINT32
         memset(buffer, 0, frames * stream->fmt->nBlockAlign);
 }
 
+/* The volumes of a stream of the virtual device, which has no device to set them on. A format
+ * other than PCM and float plays as it is. */
+static void apply_volumes(struct coreaudio_stream *stream, BYTE *buffer, UINT32 frames)
+{
+    UINT32 channels = stream->fmt->nChannels, bits = stream->fmt->wBitsPerSample, i, c;
+    BOOL is_float = (stream->dev_desc.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+
+    if(stream->dev_desc.mFormatID != kAudioFormatLinearPCM) return;
+
+    for(c = 0; c < channels; ++c){
+        float vol = stream->volumes[c];
+
+        if(vol == 1.0f) continue;
+
+        for(i = c; i < frames * channels; i += channels){
+            if(is_float && bits == 32)
+                ((float *)buffer)[i] *= vol;
+            else if(is_float)
+                return;
+            else if(bits == 32)
+                ((INT32 *)buffer)[i] = ((INT32 *)buffer)[i] * (double)vol;
+            else if(bits == 24){
+                BYTE *sample = buffer + i * 3;
+                INT32 value = (INT32)((UINT32)sample[0] << 8 | (UINT32)sample[1] << 16 | (UINT32)sample[2] << 24) >> 8;
+
+                value *= vol;
+                sample[0] = value;
+                sample[1] = value >> 8;
+                sample[2] = value >> 16;
+            }else if(bits == 16)
+                ((INT16 *)buffer)[i] *= vol;
+            else if(bits == 8)
+                buffer[i] = 128 + (int)((buffer[i] - 128) * vol);
+        }
+    }
+}
+
+/* Moves up to nframes of the held frames into dst, and returns how many. */
+static UINT32 take_frames(struct coreaudio_stream *stream, BYTE *dst, UINT32 nframes)
+{
+    UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, lcl_offs_bytes;
+    /* read once: the client of the virtual device adds to it while the pull runs */
+    const UINT32 held = stream->held_frames;
+
+    lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
+    to_copy_frames = min(nframes, held);
+    to_copy_bytes = to_copy_frames * stream->fmt->nBlockAlign;
+
+    chunk_bytes = (stream->bufsize_frames - stream->lcl_offs_frames) * stream->fmt->nBlockAlign;
+
+    if(to_copy_bytes > chunk_bytes){
+        memcpy(dst, stream->local_buffer + lcl_offs_bytes, chunk_bytes);
+        memcpy(dst + chunk_bytes, stream->local_buffer, to_copy_bytes - chunk_bytes);
+    }else
+        memcpy(dst, stream->local_buffer + lcl_offs_bytes, to_copy_bytes);
+
+    stream->lcl_offs_frames += to_copy_frames;
+    stream->lcl_offs_frames %= stream->bufsize_frames;
+    /* last: from here on the client may write over what was read */
+    stream->held_frames -= to_copy_frames;
+
+    return to_copy_frames;
+}
+
+#if !TARGET_OS_IPHONE
+
 /* CA is pulling data from us */
 static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
         const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
         AudioBufferList *data)
 {
     struct coreaudio_stream *stream = user;
-    UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, lcl_offs_bytes;
+    UINT32 copied = 0;
 
     os_unfair_lock_lock(&stream->lock);
 
-    if(stream->playing){
-        lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
-        to_copy_frames = min(nframes, stream->held_frames);
-        to_copy_bytes = to_copy_frames * stream->fmt->nBlockAlign;
+    if(stream->playing)
+        copied = take_frames(stream, data->mBuffers[0].mData, nframes);
 
-        chunk_bytes = (stream->bufsize_frames - stream->lcl_offs_frames) * stream->fmt->nBlockAlign;
-
-        if(to_copy_bytes > chunk_bytes){
-            memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, chunk_bytes);
-            memcpy(((BYTE *)data->mBuffers[0].mData) + chunk_bytes, stream->local_buffer, to_copy_bytes - chunk_bytes);
-        }else
-            memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, to_copy_bytes);
-
-        stream->lcl_offs_frames += to_copy_frames;
-        stream->lcl_offs_frames %= stream->bufsize_frames;
-        stream->held_frames -= to_copy_frames;
-    }else
-        to_copy_bytes = to_copy_frames = 0;
-
-    if(nframes > to_copy_frames)
-        silence_buffer(stream, ((BYTE *)data->mBuffers[0].mData) + to_copy_bytes, nframes - to_copy_frames);
+    if(nframes > copied)
+        silence_buffer(stream, ((BYTE *)data->mBuffers[0].mData) + copied * stream->fmt->nBlockAlign,
+                       nframes - copied);
 
     os_unfair_lock_unlock(&stream->lock);
+
+    return noErr;
+}
+
+#endif /* !TARGET_OS_IPHONE */
+
+/* The pull of a stream of the virtual device. It runs on a thread that must never wait, the
+ * system's audio thread on iOS, and takes no lock. The stream's buffer is a ring with one reader,
+ * this function, which alone moves lcl_offs_frames while the stream plays, and one writer, the
+ * client's side, which keeps the lock among its own threads, writes only outside the held frames
+ * and then adds to held_frames. unix_stop waits for a pull that may still read, so that
+ * unix_reset can move the offsets. */
+static OSStatus virtual_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+        const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
+        AudioBufferList *data)
+{
+    struct coreaudio_stream *stream = user;
+    UINT32 copied = 0;
+
+    /* in this order, and unix_stop the other way round: either the pull sees the stream
+     * stopped, or the stop sees the pull */
+    atomic_store(&stream->pulling, 1);
+    if(stream->playing){
+        copied = take_frames(stream, data->mBuffers[0].mData, nframes);
+        apply_volumes(stream, data->mBuffers[0].mData, copied);
+    }
+    atomic_store(&stream->pulling, 0);
+
+    if(nframes > copied)
+        silence_buffer(stream, ((BYTE *)data->mBuffers[0].mData) + copied * stream->fmt->nBlockAlign,
+                       nframes - copied);
 
     return noErr;
 }
@@ -475,6 +585,8 @@ static OSStatus ca_capture_cb(void *user, AudioUnitRenderActionFlags *flags,
     return noErr;
 }
 
+#if !TARGET_OS_IPHONE
+
 static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid)
 {
     AudioComponentInstance unit;
@@ -531,6 +643,8 @@ static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID ad
     return unit;
 }
 
+#endif /* !TARGET_OS_IPHONE */
+
 static void dump_adesc(const char *aux, AudioStreamBasicDescription *desc)
 {
     TRACE("%s: mSampleRate: %f\n", aux, desc->mSampleRate);
@@ -580,6 +694,8 @@ static HRESULT ca_get_audiodesc(AudioStreamBasicDescription *desc,
 
     return S_OK;
 }
+
+#if !TARGET_OS_IPHONE
 
 static HRESULT ca_setup_audiounit(EDataFlow dataflow, AudioComponentInstance unit,
                                   const WAVEFORMATEX *fmt, AudioStreamBasicDescription *dev_desc,
@@ -786,7 +902,7 @@ static HRESULT get_device_sample_rate(AudioDeviceID dev_id, EDataFlow flow,
     return S_OK;
 }
 
-static NTSTATUS unix_create_stream(void *args)
+static NTSTATUS hal_create_stream(void *args)
 {
     struct create_stream_params *params = args;
     unsigned int min_period_frames, max_period_frames;
@@ -902,6 +1018,8 @@ end:
     return STATUS_SUCCESS;
 }
 
+#endif /* !TARGET_OS_IPHONE */
+
 static NTSTATUS unix_release_stream( void *args )
 {
     struct release_stream_params *params = args;
@@ -913,6 +1031,9 @@ static NTSTATUS unix_release_stream( void *args )
         NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
         NtClose(stream->timer_thread);
     }
+
+    if(stream->output) output_close(stream->output);
+    free(stream->volumes);
 
     if(stream->unit){
         AudioOutputUnitStop(stream->unit);
@@ -938,6 +1059,8 @@ static NTSTATUS unix_release_stream( void *args )
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
+
+#if !TARGET_OS_IPHONE
 
 static UINT ca_channel_layout_to_channel_mask(const AudioChannelLayout *layout)
 {
@@ -1083,7 +1206,7 @@ static DWORD get_channel_mask(unsigned int channels)
     return 0;
 }
 
-static NTSTATUS unix_get_mix_format(void *args)
+static NTSTATUS hal_get_mix_format(void *args)
 {
     struct get_mix_format_params *params = args;
     AudioObjectPropertyAddress addr;
@@ -1178,7 +1301,7 @@ static NTSTATUS unix_get_mix_format(void *args)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS unix_is_format_supported(void *args)
+static NTSTATUS hal_is_format_supported(void *args)
 {
     struct is_format_supported_params *params = args;
     AudioStreamBasicDescription dev_desc;
@@ -1196,7 +1319,7 @@ static NTSTATUS unix_is_format_supported(void *args)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS unix_get_device_period(void *args)
+static NTSTATUS hal_get_device_period(void *args)
 {
     struct get_device_period_params *params = args;
     unsigned int n_samples_per_sec;
@@ -1231,6 +1354,8 @@ static NTSTATUS unix_get_device_period(void *args)
 
     return STATUS_SUCCESS;
 }
+
+#endif /* !TARGET_OS_IPHONE */
 
 static UINT buf_ptr_diff(UINT left, UINT right, UINT bufsize)
 {
@@ -1344,6 +1469,8 @@ static NTSTATUS unix_get_buffer_size(void *args)
     return STATUS_SUCCESS;
 }
 
+#if !TARGET_OS_IPHONE
+
 static HRESULT ca_get_max_stream_latency(struct coreaudio_stream *stream, UInt32 *max)
 {
     AudioObjectPropertyAddress addr;
@@ -1396,7 +1523,7 @@ static HRESULT ca_get_max_stream_latency(struct coreaudio_stream *stream, UInt32
     return S_OK;
 }
 
-static NTSTATUS unix_get_latency(void *args)
+static NTSTATUS hal_get_latency(void *args)
 {
     struct get_latency_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
@@ -1435,6 +1562,8 @@ static NTSTATUS unix_get_latency(void *args)
     return STATUS_SUCCESS;
 }
 
+#endif /* !TARGET_OS_IPHONE */
+
 static UINT32 get_current_padding_nolock(struct coreaudio_stream *stream)
 {
     if(stream->flow == eCapture) capture_resample(stream);
@@ -1449,6 +1578,8 @@ static NTSTATUS unix_get_current_padding(void *args)
     os_unfair_lock_lock(&stream->lock);
     *params->padding = get_current_padding_nolock(stream);
     os_unfair_lock_unlock(&stream->lock);
+    /* a stream that is not event-driven has no timer thread, which would check its output */
+    if(stream->output) output_check();
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -1465,6 +1596,7 @@ static void unix_timer_loop(void *args)
 
     while(!stream->please_quit){
         NtSetEvent(stream->event, NULL);
+        if(stream->output) output_check();
         NtDelayExecution(FALSE, &delay);
         NtQueryPerformanceCounter(&last, NULL);
 
@@ -1513,6 +1645,9 @@ static NTSTATUS unix_stop(void *args)
         params->result = S_FALSE;
     else{
         stream->playing = FALSE;
+        /* a pull of the virtual device that saw the stream playing may still read it; it
+         * takes no lock and ends at once */
+        while(atomic_load(&stream->pulling)) sched_yield();
         params->result = S_OK;
     }
 
@@ -1780,6 +1915,8 @@ static NTSTATUS unix_get_position(void *args)
 
     os_unfair_lock_unlock(&stream->lock);
 
+    if(stream->output) output_check();
+
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -1810,6 +1947,8 @@ static NTSTATUS unix_is_started(void *args)
 
     return STATUS_SUCCESS;
 }
+
+#if !TARGET_OS_IPHONE
 
 static NTSTATUS get_device_vid_pid(const char *device, DWORD *vid, DWORD *pid)
 {
@@ -1849,7 +1988,7 @@ static NTSTATUS get_device_vid_pid(const char *device, DWORD *vid, DWORD *pid)
     return STATUS_UNSUCCESSFUL;
 }
 
-static NTSTATUS unix_get_prop_value(void *args)
+static NTSTATUS hal_get_prop_value(void *args)
 {
     struct get_prop_value_params *params = args;
     const PROPERTYKEY *prop = params->prop;
@@ -1884,7 +2023,7 @@ static NTSTATUS unix_get_prop_value(void *args)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS unix_set_volumes(void *args)
+static NTSTATUS hal_set_volumes(void *args)
 {
     struct set_volumes_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
@@ -1917,6 +2056,8 @@ static NTSTATUS unix_set_volumes(void *args)
     return STATUS_SUCCESS;
 }
 
+#endif /* !TARGET_OS_IPHONE */
+
 static NTSTATUS unix_set_event_handle(void *args)
 {
     struct set_event_handle_params *params = args;
@@ -1924,7 +2065,7 @@ static NTSTATUS unix_set_event_handle(void *args)
     HRESULT hr = S_OK;
 
     os_unfair_lock_lock(&stream->lock);
-    if(!stream->unit)
+    if(!stream->unit && !stream->output)
         hr = AUDCLNT_E_DEVICE_INVALIDATED;
     else if(!(stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK))
         hr = AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
@@ -1936,6 +2077,289 @@ static NTSTATUS unix_set_event_handle(void *args)
 
     params->result = hr;
     return STATUS_SUCCESS;
+}
+
+/* The virtual device of Paneport: the one render endpoint of iOS, and of macOS while a capture
+ * is on (output.h). It has a fixed format, so a change of the route never changes the endpoint,
+ * and no capture endpoint. */
+
+#define VIRTUAL_RATE 48000
+#define VIRTUAL_CHANNELS 2
+
+/* The least buffer of an event-driven stream in shared mode, 100 ms: five periods. mmdevapi
+ * gives such a client three periods when it asks for less, as FAudio does for XAudio2, and that
+ * ran dry while translation loaded the machine. */
+#define VIRTUAL_LEAST_EVENT_BUFFER 1000000
+
+static const char virtual_device_id[] = "paneport";
+
+/* The device period: 20 ms, twice Wine's smallest, since translation loads the CPU. The session's
+ * environment can change it with PANEPORT_AUDIO_PERIOD_MS: 1 to 9 becomes 10, above 100 becomes
+ * 100, and anything else that is no positive number gives 20. */
+static REFERENCE_TIME virtual_period(void)
+{
+    const char *value = getenv("PANEPORT_AUDIO_PERIOD_MS");
+    long ms = value ? strtol(value, NULL, 10) : 0;
+
+    if(ms <= 0) ms = 20;
+    return (REFERENCE_TIME)max(10, min(ms, 100)) * 10000;
+}
+
+static NTSTATUS virtual_get_endpoint_ids(void *args)
+{
+    static const WCHAR name[] = {'P','a','n','e','p','o','r','t',' ','A','u','d','i','o',0};
+    struct get_endpoint_ids_params *params = args;
+    unsigned int needed;
+
+    params->default_idx = 0;
+    if(params->flow != eRender && params->flow != eCapture){
+        params->num = 0;
+        params->result = E_INVALIDARG;
+        return STATUS_SUCCESS;
+    }
+    params->num = params->flow == eRender ? 1 : 0;
+
+    needed = params->num * (sizeof(struct endpoint) + sizeof(name) + ((sizeof(virtual_device_id) + 1) & ~1));
+    if(needed > params->size){
+        params->size = needed;
+        params->result = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        return STATUS_SUCCESS;
+    }
+
+    if(params->num){
+        struct endpoint *endpoint = params->endpoints;
+
+        endpoint->name = sizeof(*endpoint);
+        memcpy((char *)params->endpoints + endpoint->name, name, sizeof(name));
+        endpoint->device = endpoint->name + sizeof(name);
+        memcpy((char *)params->endpoints + endpoint->device, virtual_device_id, sizeof(virtual_device_id));
+    }
+    params->result = S_OK;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS virtual_create_stream(void *args)
+{
+    struct create_stream_params *params = args;
+    struct coreaudio_stream *stream;
+    DWORD mask = KSAUDIO_SPEAKER_STEREO;
+    UINT32 i;
+    SIZE_T size;
+
+    params->result = S_OK;
+
+    if(params->flow != eRender){
+        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+        return STATUS_SUCCESS;
+    }
+
+    if(!(stream = calloc(1, sizeof(*stream)))){
+        params->result = E_OUTOFMEMORY;
+        return STATUS_SUCCESS;
+    }
+
+    stream->flow = params->flow;
+    stream->flags = params->flags;
+    stream->share = params->share;
+
+    if(!(stream->fmt = clone_format(params->fmt))){
+        params->result = E_OUTOFMEMORY;
+        goto end;
+    }
+
+    stream->period_frames = muldiv(params->period, stream->fmt->nSamplesPerSec, 10000000);
+    if(stream->period_frames == 0){
+        params->result = E_INVALIDARG;
+        goto end;
+    }
+    stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
+
+    stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
+    if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
+        stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
+    else if(params->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK)
+        stream->bufsize_frames = max(stream->bufsize_frames,
+                muldiv(VIRTUAL_LEAST_EVENT_BUFFER, stream->fmt->nSamplesPerSec, 10000000));
+
+    if(FAILED(params->result = ca_get_audiodesc(&stream->dev_desc, stream->fmt)))
+        goto end;
+
+    if(!(stream->volumes = malloc(stream->fmt->nChannels * sizeof(*stream->volumes)))){
+        params->result = E_OUTOFMEMORY;
+        goto end;
+    }
+    for(i = 0; i < stream->fmt->nChannels; ++i)
+        stream->volumes[i] = 1.0f;
+
+    size = stream->bufsize_frames * stream->fmt->nBlockAlign;
+    if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
+                               &size, MEM_COMMIT, PAGE_READWRITE)){
+        params->result = E_OUTOFMEMORY;
+        goto end;
+    }
+    silence_buffer(stream, stream->local_buffer, stream->bufsize_frames);
+
+    if(stream->fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE)
+        mask = ((WAVEFORMATEXTENSIBLE *)stream->fmt)->dwChannelMask;
+
+    /* as with a device, the output runs from here on and plays silence until the stream starts */
+    if(output_open(&stream->dev_desc, mask, stream->period_frames, virtual_render_cb, stream,
+                   &stream->output) != noErr){
+        WARN("Couldn't open the output\n");
+        params->result = AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+    }
+
+end:
+    if(FAILED(params->result)){
+        if(stream->local_buffer){
+            size = 0;
+            NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, &size, MEM_RELEASE);
+        }
+        free(stream->volumes);
+        free(stream->fmt);
+        free(stream);
+    }else{
+        *params->channel_count = params->fmt->nChannels;
+        *params->stream = (stream_handle)(UINT_PTR)stream;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS virtual_get_mix_format(void *args)
+{
+    struct get_mix_format_params *params = args;
+    WAVEFORMATEXTENSIBLE *fmt = params->fmt;
+
+    fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    fmt->Format.nChannels = VIRTUAL_CHANNELS;
+    fmt->Format.nSamplesPerSec = VIRTUAL_RATE;
+    fmt->Format.wBitsPerSample = 32;
+    fmt->Format.nBlockAlign = VIRTUAL_CHANNELS * 4;
+    fmt->Format.nAvgBytesPerSec = VIRTUAL_RATE * VIRTUAL_CHANNELS * 4;
+    fmt->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    fmt->Samples.wValidBitsPerSample = 32;
+    fmt->dwChannelMask = KSAUDIO_SPEAKER_STEREO;
+    fmt->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    params->result = S_OK;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS virtual_is_format_supported(void *args)
+{
+    struct is_format_supported_params *params = args;
+    AudioStreamBasicDescription desc;
+
+    params->result = ca_get_audiodesc(&desc, params->fmt_in);
+    if(SUCCEEDED(params->result) && (params->flow != eRender || !output_backend.supports(&desc)))
+        params->result = AUDCLNT_E_UNSUPPORTED_FORMAT;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS virtual_get_device_period(void *args)
+{
+    struct get_device_period_params *params = args;
+
+    if(params->def_period)
+        *params->def_period = virtual_period();
+    if(params->min_period)
+        *params->min_period = 100000;
+    params->result = S_OK;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS virtual_get_latency(void *args)
+{
+    struct get_latency_params *params = args;
+    struct coreaudio_stream *stream = handle_get_stream(params->stream);
+
+    /* the frames of one pull */
+    *params->latency = stream->period;
+    params->result = S_OK;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS virtual_set_volumes(void *args)
+{
+    struct set_volumes_params *params = args;
+    struct coreaudio_stream *stream = handle_get_stream(params->stream);
+    UINT32 i;
+
+    os_unfair_lock_lock(&stream->lock);
+    for(i = 0; i < stream->fmt->nChannels; ++i)
+        stream->volumes[i] = params->master_volume * params->session_volumes[i] * params->volumes[i];
+    os_unfair_lock_unlock(&stream->lock);
+
+    return STATUS_SUCCESS;
+}
+
+/* The entry points of the driver whose Mac forms drive the Mac's devices. */
+
+static NTSTATUS unix_get_endpoint_ids(void *args)
+{
+#if !TARGET_OS_IPHONE
+    if(!output_available()) return hal_get_endpoint_ids(args);
+#endif
+    return virtual_get_endpoint_ids(args);
+}
+
+static NTSTATUS unix_create_stream(void *args)
+{
+#if !TARGET_OS_IPHONE
+    if(!output_available()) return hal_create_stream(args);
+#endif
+    return virtual_create_stream(args);
+}
+
+static NTSTATUS unix_get_mix_format(void *args)
+{
+#if !TARGET_OS_IPHONE
+    if(!output_available()) return hal_get_mix_format(args);
+#endif
+    return virtual_get_mix_format(args);
+}
+
+static NTSTATUS unix_is_format_supported(void *args)
+{
+#if !TARGET_OS_IPHONE
+    if(!output_available()) return hal_is_format_supported(args);
+#endif
+    return virtual_is_format_supported(args);
+}
+
+static NTSTATUS unix_get_device_period(void *args)
+{
+#if !TARGET_OS_IPHONE
+    if(!output_available()) return hal_get_device_period(args);
+#endif
+    return virtual_get_device_period(args);
+}
+
+static NTSTATUS unix_get_latency(void *args)
+{
+#if !TARGET_OS_IPHONE
+    if(!output_available()) return hal_get_latency(args);
+#endif
+    return virtual_get_latency(args);
+}
+
+static NTSTATUS unix_get_prop_value(void *args)
+{
+    struct get_prop_value_params *params = args;
+
+#if !TARGET_OS_IPHONE
+    if(!output_available()) return hal_get_prop_value(args);
+#endif
+    params->result = E_NOTIMPL;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS unix_set_volumes(void *args)
+{
+#if !TARGET_OS_IPHONE
+    if(!output_available()) return hal_set_volumes(args);
+#endif
+    return virtual_set_volumes(args);
 }
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
