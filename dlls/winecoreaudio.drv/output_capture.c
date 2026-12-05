@@ -143,11 +143,12 @@ static void *capture_thread( void *arg )
         output->render( output->user, &flags, &stamp, 0, output->period_frames, &list );
         write_record( &record, frames, size );
 
-        /* Like a device, which does not pull twice as fast after a stall: at most one pull
-         * makes up for lost time. */
+        /* Like a device, which does not pull faster to make up for a stall: a pull that came
+         * a little late is followed sooner, but after one that came a period or more late the
+         * next is a whole period away. */
         next += period;
         now = now_ns();
-        if (next + period < now) next = now - period;
+        if (next < now) next = now + period;
         if (next > now)
         {
             delay.tv_sec = (next - now) / 1000000000;
