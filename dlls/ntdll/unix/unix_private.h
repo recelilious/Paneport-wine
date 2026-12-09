@@ -8,6 +8,7 @@
  * Changed for Paneport on 2026-11-28: declares the JIT code pool's hand-over and counters, and the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
  * Changed for Paneport on 2026-11-30 and 2026-12-04: paneport_init_paths takes the session, for the framework layout, counts the images in the JIT code pool, declares the reservation of a session's addresses and its counters, and declares paneport_enter_slowpath, paneport_take_slowpath, paneport_fault_at_entry and paneport_check_fault_stack.
  * Changed for Paneport on 2026-12-04: declares the physical memory that single-process mode reports, and the calls of the host's memory tier.
+ * Changed for Paneport on 2026-12-09: declares paneport_log_error, and counts the pages that the JIT code pool changed in place and the calls on its memory that the system refused.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -329,6 +330,7 @@ extern void paneport_tier_unmap( void *base, size_t size );
 extern int paneport_server_socket;
 extern unsigned int paneport_umask;
 extern void DECLSPEC_NORETURN paneport_fatal( const char *text );
+extern void paneport_log_error( const char *format, ... ) __attribute__((format(printf,1,2)));
 extern void paneport_init_thread( struct thread_data *data, int unix_tid );
 extern void paneport_exit_thread( struct thread_data *data );
 extern struct paneport_save_area *paneport_take_area( struct thread_data *data, ULONG64 *pc, ULONG64 *sp,
@@ -384,7 +386,15 @@ struct wine_jit_pool_stats
     ULONG64 image_slots;            /* spans that the pool keeps for image files, mapped or not */
     ULONG64 image_slot_bytes;       /* and their size */
     ULONG64 image_reuses;           /* images that took the span that their file had left */
-    ULONG64 image_spill_bytes;      /* spans outside the part that is kept for images */
+    ULONG64 image_spill_bytes;      /* spans outside the part that is kept for images: always 0,
+                                     * since an image lies in the last region and nowhere else */
+    ULONG64 image_data_pages;       /* host pages of image data that were reprotected in place, in
+                                     * all */
+    ULONG64 image_maxima_lowered;   /* host pages of an image whose maximum protection was lowered:
+                                     * to read and execute for native code, to read and write for
+                                     * data; in all */
+    ULONG64 call_failures;          /* calls on the pool's memory that the system refused: each is
+                                     * in the host's log, at error level */
 };
 
 /* what a session of single-process mode reserved of the address space */

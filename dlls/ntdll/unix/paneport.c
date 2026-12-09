@@ -114,7 +114,7 @@ static char *program_path;               /* its program, as a Windows path */
 static void paneport_log( int level, const char *format, ... ) __attribute__((format(printf,2,3)));
 static void paneport_log( int level, const char *format, ... )
 {
-    char buffer[512];
+    char buffer[1024];  /* the JIT code pool's counter line is longer than 512 bytes with large values */
     va_list args;
 
     if (!bridge) return;
@@ -122,6 +122,28 @@ static void paneport_log( int level, const char *format, ... )
     vsnprintf( buffer, sizeof(buffer), format, args );
     va_end( args );
     bridge->log( level, buffer );
+}
+
+
+/***********************************************************************
+ *           paneport_log_error
+ *
+ * Hands an error line to the host's log, for the memory manager: its ERR output goes to
+ * descriptor 2, which the host never reads, and a refused call on the JIT code pool's memory has
+ * to reach the host's log. Never in a signal handler. Leaves errno as it was.
+ */
+void paneport_log_error( const char *format, ... )
+{
+    char buffer[512];
+    va_list args;
+    int saved_errno = errno;
+
+    if (!bridge) return;
+    va_start( args, format );
+    vsnprintf( buffer, sizeof(buffer), format, args );
+    va_end( args );
+    bridge->log( PP_WINE_LOG_ERROR, buffer );
+    errno = saved_errno;
 }
 
 
@@ -478,7 +500,8 @@ static void log_jit_pool(void)
                   "pool_fex_bytes %llu pool_fex_peak_bytes %llu pool_pe_bytes %llu allocations %llu "
                   "frees %llu refusals %llu exec_pages_outside_pool %llu exec_pages_denied %llu "
                   "image_exec_pages_outside_pool %llu pool_pe_code_bytes %llu pool_pe_images %llu "
-                  "pool_pe_slot_bytes %llu pool_pe_reuses %llu pool_pe_spill_bytes %llu",
+                  "pool_pe_slot_bytes %llu pool_pe_reuses %llu pool_pe_spill_bytes %llu "
+                  "pool_pe_data_pages %llu pool_pe_maxima_lowered %llu pool_call_failures %llu",
                   (unsigned long long)stats.regions, (unsigned long long)stats.pool_bytes,
                   (unsigned long long)stats.code_limit, (unsigned long long)stats.code_bytes,
                   (unsigned long long)stats.code_peak_bytes, (unsigned long long)stats.image_peak_bytes,
@@ -488,7 +511,10 @@ static void log_jit_pool(void)
                   (unsigned long long)stats.image_exec_pages_outside,
                   (unsigned long long)stats.image_code_peak_bytes, (unsigned long long)stats.image_slots,
                   (unsigned long long)stats.image_slot_bytes, (unsigned long long)stats.image_reuses,
-                  (unsigned long long)stats.image_spill_bytes );
+                  (unsigned long long)stats.image_spill_bytes,
+                  (unsigned long long)stats.image_data_pages,
+                  (unsigned long long)stats.image_maxima_lowered,
+                  (unsigned long long)stats.call_failures );
 }
 
 
