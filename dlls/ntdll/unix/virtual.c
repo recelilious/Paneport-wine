@@ -7,7 +7,7 @@
  * Changed for Paneport on 2026-11-28: serves ARM64EC code from the host's JIT code pool, gives no other memory execute permission but the images of the native machine, and adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
  * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no mach_vm.h and no pthread_jit_write_protect_np, places the images of the native machine in the JIT code pool, so that nothing outside it is executable, reads the host's address limit from the system, and in single-process mode reserves a bounded window of addresses instead of every free range.
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
- * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last region, and counts and logs every call on the pool's memory that the system refuses.
+ * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1423,25 +1423,29 @@ static void virtual_release_address_space(void)
  * protection, in place, and only within the maximum protection that its view has. The host
  * lists the regions through the bridge's get_jit_pool, and the allocator below hands their
  * memory out: to the translator, whose requests for ARM64EC code map_jit_view serves from it,
- * and to the images of the native machine (ARM64, ARM64EC, ARM64X), for which the last region,
- * the image region, is kept. Code is written here only, and only through the alias.
+ * and to the images of the native machine (ARM64, ARM64EC, ARM64X), for which the last
+ * regions, the image regions, are kept: the ones whose view still has the maximum protection
+ * that the debugger gave it, which is how the host marks them and which the memory manager
+ * reads once, when it takes the pool over. Code is written here only, and only through the
+ * alias.
  *
  * A view of generated code lies at the execute address and carries VPROT_JIT. Its protections
  * are bookkeeping only: nothing here changes the protection of its pages. Whoever writes code
  * asks __wine_jit_get_write_address for the alias of a range and writes there.
  *
- * An image of the native machine gets its whole span from the image region, at the execute
+ * An image of the native machine gets its whole span from one image region, at the execute
  * address, because its code reaches its data at fixed distances, and carries VPROT_POOL_IMAGE.
- * The host leaves the maximum protection of that region's view as the debugger gave it, so
- * that pages of data can be made writable where they lie. The host pages of the image's native
- * code stay as they are, readable and executable, and the loader writes them through the
- * alias; their maximum protection is lowered to read and execute. Every other host page of the
- * span, the header included, is data: it is made readable and writable at most, in place, with
- * its maximum protection lowered to match, so that it is never executable again, and it is
- * protected as the memory of any image from then on. The alias of such a page is left as it is,
- * and nothing writes through it. The span stays with its file when the image is unmapped, as a
- * slot that the same file takes again when it is mapped again, its pages of data inaccessible
- * until then.
+ * Spans are taken from the end of the last image region downwards, and from the end of the one
+ * before it once that is full. The host leaves the maximum protection of these regions' views as
+ * the debugger gave it, so that pages of data can be made writable where they lie. The host
+ * pages of the image's native code stay as they are, readable and executable, and the loader
+ * writes them through the alias; their maximum protection is lowered to read and execute.
+ * Every other host page of the span, the header included, is data: it is made readable and
+ * writable at most, in place, with its maximum protection lowered to match, so that it is
+ * never executable again, and it is protected as the memory of any image from then on. The
+ * alias of such a page is left as it is, and nothing writes through it. The span stays with
+ * its file when the image is unmapped, as a slot that the same file takes again when it is
+ * mapped again, its pages of data inaccessible until then.
  *
  * With a pool, nothing outside it is given PROT_EXEC: the code of the guest's own images and
  * the memory that it allocates as executable is read by the translator, never run.
@@ -1503,7 +1507,9 @@ struct jit_image_slot
 static struct jit_pool_region jit_pool[JIT_POOL_MAX_REGIONS];
 static unsigned int jit_pool_count;          /* number of regions; 0 without a pool */
 static unsigned int jit_pool_code_regions;   /* the first regions, which serve generated code;
-                                              * the rest is kept for the images */
+                                              * the rest, the image regions, is kept for the images */
+static unsigned int jit_pool_image_regions;  /* the number of the image regions: 0 for a pool of one
+                                              * region, which serves generated code only */
 static struct jit_image_slot *jit_image_slots;
 static unsigned int jit_image_slot_count;
 static unsigned int jit_image_slot_capacity;
@@ -1511,16 +1517,62 @@ static struct wine_jit_pool_stats jit_pool_stats;
 
 
 /***********************************************************************
+ *           jit_pool_view_keeps_maximum
+ *
+ * Whether the maximum protection of the executable view of a region still allows writing, as
+ * the debugger gave it. The host leaves it so on the views of the image regions and lowers it
+ * on every other view, so this is how the memory manager learns which regions are for images.
+ * Mach says what the maximum protection of a mapping is. Elsewhere a mapping has none, and the
+ * last region is the only image region.
+ */
+static BOOL jit_pool_view_keeps_maximum( const void *exec, BOOL last )
+{
+#ifdef __APPLE__
+    vm_address_t address = (vm_address_t)exec;
+    vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+
+    (void)last;
+    if (vm_region_64( mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+                      (vm_region_info_t)&info, &info_count, &object ) || address > (vm_address_t)exec)
+        return FALSE;
+    return (info.max_protection & VM_PROT_WRITE) != 0;
+#else
+    (void)exec;
+    return last;
+#endif
+}
+
+
+/***********************************************************************
  *           virtual_set_jit_pool
  *
  * Take over the regions of the host's JIT code pool, once, before the session's first process
  * starts. Returns FALSE when a region cannot be used; the session must not start then.
+ *
+ * The image regions are the last ones whose view keeps its maximum protection, counted from the
+ * last region and up to the first that does not, so that a region of generated code whose
+ * maximum the host failed to lower changes nothing. A pool of more than one region needs at
+ * least one region of each kind, and a pool of one serves generated code only.
  */
 BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned int count )
 {
-    unsigned int i;
+    unsigned int i, images = 0;
 
     if (jit_pool_count || count > JIT_POOL_MAX_REGIONS) return FALSE;
+    if (count > 1)
+    {
+        while (images < count && jit_pool_view_keeps_maximum( regions[count - 1 - images].exec, !images ))
+            images++;
+        if (!images || images == count)
+        {
+            paneport_pool_log( TRUE, "jit pool: %u regions, %u for images, and a pool of more than one region "
+                               "needs regions of both kinds", count, images );
+            return FALSE;
+        }
+    }
     for (i = 0; i < count; i++)
     {
         /* granules start on multiples of the allocation granularity of the execute address */
@@ -1541,11 +1593,13 @@ BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned 
         jit_pool[i].write = (char *)regions[i].write + (start - (UINT_PTR)regions[i].exec);
         jit_pool_stats.pool_bytes += end - start;
     }
-    /* the last region is kept for images, unless it is the only one */
-    jit_pool_code_regions = count > 1 ? count - 1 : count;
+    /* the first regions serve generated code, and the image regions that follow serve images */
+    jit_pool_image_regions = images;
+    jit_pool_code_regions = count - images;
     for (i = 0; i < jit_pool_code_regions; i++)
         jit_pool_stats.code_limit += jit_pool[i].granules << JIT_POOL_GRANULE_SHIFT;
     jit_pool_stats.regions = count;
+    jit_pool_stats.image_regions = images;
     jit_pool_count = count;
     return TRUE;
 }
@@ -1864,25 +1918,27 @@ static struct jit_image_slot *find_jit_image_slot( const void *base )
  *           jit_pool_alloc_image
  *
  * Take the span of an image out of the pool: the slot that the same file left when it was
- * unmapped, or a new range, from the end of the image region, which is the last one. Only
- * that region's view keeps the maximum protection that lets pages of data be made writable,
- * so an image never spills into the regions of generated code, and the call returns NULL when
- * the image region has no room. A pool of one region has no image region, since its only
- * region serves generated code, and the host lowers the maximum of its view.
+ * unmapped, or a new range, from the end of the last image region, and from the end of the
+ * one before it once that is full. Only the views of the image regions keep the maximum
+ * protection that lets pages of data be made writable, so an image never spills into the
+ * regions of generated code, and the call returns NULL when no image region has room. A span
+ * lies in one region. A pool of one region has no image region, since its only region serves
+ * generated code, and the host lowers the maximum of its view.
  * virtual_mutex must be held by caller.
  */
 static struct jit_image_slot *jit_pool_alloc_image( size_t size, const struct stat *st )
 {
     ssize_t count = (size + JIT_POOL_GRANULE_SIZE - 1) >> JIT_POOL_GRANULE_SHIFT;
-    struct jit_pool_region *region;
     struct jit_image_slot *slot;
     unsigned int n;
     ssize_t i, j;
+    int r;
 
     if (count <= 0 || !jit_pool_count) return NULL;
-    if (jit_pool_count < 2)
+    if (!jit_pool_image_regions)
     {
         jit_pool_stats.refusals++;
+        jit_pool_stats.image_refusals++;
         return NULL;
     }
     for (n = 0; n < jit_image_slot_count; n++)
@@ -1903,37 +1959,42 @@ static struct jit_image_slot *jit_pool_alloc_image( size_t size, const struct st
         jit_image_slots = slots;
         jit_image_slot_capacity = capacity;
     }
-    region = &jit_pool[jit_pool_count - 1];
-    for (i = (ssize_t)region->granules - count; i >= 0; i--)
+    for (r = jit_pool_count - 1; r >= (int)jit_pool_code_regions; r--)
     {
-        char *ptr = region->exec + ((size_t)i << JIT_POOL_GRANULE_SHIFT);
+        struct jit_pool_region *region = &jit_pool[r];
 
-        for (j = count - 1; j >= 0; j--) if (region->state[i + j] & JIT_GRANULE_USED) break;
-        if (j >= 0)
+        for (i = (ssize_t)region->granules - count; i >= 0; i--)
         {
-            i -= count - 1 - j;  /* the next range that ends below the granule in use */
-            continue;
+            char *ptr = region->exec + ((size_t)i << JIT_POOL_GRANULE_SHIFT);
+
+            for (j = count - 1; j >= 0; j--) if (region->state[i + j] & JIT_GRANULE_USED) break;
+            if (j >= 0)
+            {
+                i -= count - 1 - j;  /* the next range that ends below the granule in use */
+                continue;
+            }
+            if (mem_area_state( find_mem_area( ptr )) != AREA_FREE)
+            {
+                ERR( "the JIT code pool at %p lies in an area that Wine reserved\n", ptr );
+                paneport_pool_log( TRUE, "jit pool: the image region at %p lies in an area that Wine reserved", ptr );
+                return NULL;
+            }
+            for (j = 0; j < count; j++)
+                region->state[i + j] = JIT_GRANULE_USED | JIT_GRANULE_DIRTY | JIT_GRANULE_IMAGE;
+            slot = &jit_image_slots[jit_image_slot_count++];
+            slot->dev       = st->st_dev;
+            slot->ino       = st->st_ino;
+            slot->file_size = st->st_size;
+            slot->mtime     = st->st_mtime;
+            slot->base      = ptr;
+            slot->size      = size;
+            jit_pool_stats.image_slots++;
+            jit_pool_stats.image_slot_bytes += (size_t)count << JIT_POOL_GRANULE_SHIFT;
+            goto found;
         }
-        if (mem_area_state( find_mem_area( ptr )) != AREA_FREE)
-        {
-            ERR( "the JIT code pool at %p lies in an area that Wine reserved\n", ptr );
-            paneport_pool_log( TRUE, "jit pool: the image region at %p lies in an area that Wine reserved", ptr );
-            return NULL;
-        }
-        for (j = 0; j < count; j++)
-            region->state[i + j] = JIT_GRANULE_USED | JIT_GRANULE_DIRTY | JIT_GRANULE_IMAGE;
-        slot = &jit_image_slots[jit_image_slot_count++];
-        slot->dev       = st->st_dev;
-        slot->ino       = st->st_ino;
-        slot->file_size = st->st_size;
-        slot->mtime     = st->st_mtime;
-        slot->base      = ptr;
-        slot->size      = size;
-        jit_pool_stats.image_slots++;
-        jit_pool_stats.image_slot_bytes += (size_t)count << JIT_POOL_GRANULE_SHIFT;
-        goto found;
     }
     jit_pool_stats.refusals++;
+    jit_pool_stats.image_refusals++;
     return NULL;
 
 found:
@@ -4435,9 +4496,10 @@ static NTSTATUS map_pool_image_view( struct file_view **view_ret, SIZE_T size, i
         ERR( "the JIT code pool has no room for an image of %p bytes (%s bytes of images, %s of generated code)\n",
              (void *)size, wine_dbgstr_longlong( jit_pool_stats.image_slot_bytes ),
              wine_dbgstr_longlong( jit_pool_stats.code_bytes ));
-        paneport_pool_log( TRUE, "jit pool: no room in the image region for an image of %llu bytes "
+        paneport_pool_log( TRUE, "jit pool: no room in the %u image regions for an image of %llu bytes "
                            "(%llu bytes of image slots, %llu of generated code, %u regions)",
-                           (unsigned long long)size, (unsigned long long)jit_pool_stats.image_slot_bytes,
+                           jit_pool_image_regions, (unsigned long long)size,
+                           (unsigned long long)jit_pool_stats.image_slot_bytes,
                            (unsigned long long)jit_pool_stats.code_bytes, jit_pool_count );
         return STATUS_NO_MEMORY;
     }

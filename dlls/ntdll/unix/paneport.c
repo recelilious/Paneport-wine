@@ -265,6 +265,7 @@ static BOOL read_jit_pool(void)
 {
     pp_wine_jit_region_t regions[16];
     struct wine_jit_pool_region pool[ARRAY_SIZE(regions)];
+    struct wine_jit_pool_stats stats;
     uint32_t i, count = 0;
 
     if (bridge->get_jit_pool( regions, ARRAY_SIZE(regions), &count ) || count > ARRAY_SIZE(regions))
@@ -292,6 +293,8 @@ static BOOL read_jit_pool(void)
         paneport_log( PP_WINE_LOG_ERROR, "the host's JIT code pool of %u regions cannot be used", count );
         return FALSE;
     }
+    virtual_get_jit_pool_stats( &stats );
+    paneport_log( PP_WINE_LOG_INFO, "jit pool: %u regions, %u for images", count, (unsigned int)stats.image_regions );
     return TRUE;
 }
 
@@ -517,9 +520,9 @@ static void log_jit_pool(void)
                   "pool_fex_bytes %llu pool_fex_peak_bytes %llu pool_pe_bytes %llu allocations %llu "
                   "frees %llu refusals %llu exec_pages_outside_pool %llu exec_pages_denied %llu "
                   "image_exec_pages_outside_pool %llu pool_pe_code_bytes %llu pool_pe_images %llu "
-                  "pool_pe_slot_bytes %llu pool_pe_reuses %llu pool_pe_spill_bytes %llu "
-                  "pool_pe_data_pages %llu pool_pe_maxima_lowered %llu pool_vm_calls %llu "
-                  "pool_vm_failures %llu",
+                  "pool_pe_slot_bytes %llu pool_pe_reuses %llu pool_pe_regions %llu "
+                  "pool_pe_refusals %llu pool_pe_data_pages %llu pool_pe_maxima_lowered %llu "
+                  "pool_vm_calls %llu pool_vm_failures %llu",
                   (unsigned long long)stats.regions, (unsigned long long)stats.pool_bytes,
                   (unsigned long long)stats.code_limit, (unsigned long long)stats.code_bytes,
                   (unsigned long long)stats.code_peak_bytes, (unsigned long long)stats.image_peak_bytes,
@@ -529,7 +532,7 @@ static void log_jit_pool(void)
                   (unsigned long long)stats.image_exec_pages_outside,
                   (unsigned long long)stats.image_code_peak_bytes, (unsigned long long)stats.image_slots,
                   (unsigned long long)stats.image_slot_bytes, (unsigned long long)stats.image_reuses,
-                  (unsigned long long)stats.image_spill_bytes,
+                  (unsigned long long)stats.image_regions, (unsigned long long)stats.image_refusals,
                   (unsigned long long)stats.image_data_pages,
                   (unsigned long long)stats.image_maxima_lowered,
                   (unsigned long long)stats.vm_calls, (unsigned long long)stats.vm_failures );

@@ -8,7 +8,7 @@
  * Changed for Paneport on 2026-11-28: declares the JIT code pool's hand-over and counters, and the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
  * Changed for Paneport on 2026-11-30 and 2026-12-04: paneport_init_paths takes the session, for the framework layout, counts the images in the JIT code pool, declares the reservation of a session's addresses and its counters, and declares paneport_enter_slowpath, paneport_take_slowpath, paneport_fault_at_entry and paneport_check_fault_stack.
  * Changed for Paneport on 2026-12-04: declares the physical memory that single-process mode reports, and the calls of the host's memory tier.
- * Changed for Paneport on 2026-12-09: declares paneport_pool_log and the pool's failure text, and counts the pages that the JIT code pool changed in place and the calls on its memory that the system refused.
+ * Changed for Paneport on 2026-12-09: declares paneport_pool_log and the pool's failure text, and counts the pages that the JIT code pool changed in place, the calls on its memory that the system refused, its image regions and the images that they had no room for.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -359,8 +359,8 @@ extern void paneport_close_process_fds(void);
 struct wine_jit_pool_region
 {
     void   *exec;   /* the executable view: readable and executable when the host hands it over, and
-                     * never writable at the same time; the maximum protection of the last region's
-                     * view, the image region, still allows writing */
+                     * never writable at the same time; the maximum protection of the views of the
+                     * last regions, the image regions, still allows writing */
     void   *write;  /* the writable alias: readable and writable, never executable */
     SIZE_T  size;   /* in bytes */
 };
@@ -388,8 +388,10 @@ struct wine_jit_pool_stats
     ULONG64 image_slots;            /* spans that the pool keeps for image files, mapped or not */
     ULONG64 image_slot_bytes;       /* and their size */
     ULONG64 image_reuses;           /* images that took the span that their file had left */
-    ULONG64 image_spill_bytes;      /* spans outside the part that is kept for images: always 0,
-                                     * since an image lies in the last region and nowhere else */
+    ULONG64 image_regions;          /* the regions kept for images: the last ones, whose views
+                                     * keep the debugger's maximum protection; 0 for one region */
+    ULONG64 image_refusals;         /* images that no image region had room for, or that a pool
+                                     * without one was asked for */
     ULONG64 image_data_pages;       /* host pages of image data that were reprotected in place, in
                                      * all */
     ULONG64 image_maxima_lowered;   /* host pages of an image whose maximum protection was lowered:
