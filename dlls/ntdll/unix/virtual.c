@@ -7,7 +7,7 @@
  * Changed for Paneport on 2026-11-28: serves ARM64EC code from the host's JIT code pool, gives no other memory execute permission but the images of the native machine, and adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
  * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no mach_vm.h and no pthread_jit_write_protect_np, places the images of the native machine in the JIT code pool, so that nothing outside it is executable, reads the host's address limit from the system, and in single-process mode reserves a bounded window of addresses instead of every free range.
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
- * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, keeps the images in the last region, and counts and logs every call on the pool's memory that the system refuses.
+ * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last region, and counts and logs every call on the pool's memory that the system refuses.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1416,37 +1416,42 @@ static void virtual_release_address_space(void)
  *
  * On iOS an app cannot make memory executable. A debugger prepares a fixed set of regions
  * before the session starts, and the host maps each of them twice: readable and executable at
- * one address, readable and writable at another. No page is ever writable and executable at
- * once, and neither view can be given the other's permission. The system refuses to replace,
- * unmap or remap any page of a prepared region, so nothing here ever does: a page of the pool
- * changes only its protection, in place, and only within the maximum that its view has. The
- * host lists the regions through the bridge's get_jit_pool, and the allocator below hands
- * their memory out: to the translator, whose requests for ARM64EC code map_jit_view serves
- * from it, and to the images of the native machine (ARM64, ARM64EC, ARM64X), for which the
- * last region is kept.
+ * one address, the executable view, and readable and writable at another, the alias. The
+ * current protection of a mapping never allows both writing and execution, and neither view
+ * can be given the other's permission. The system refuses to replace, unmap or remap any page
+ * of a prepared region, so nothing here ever does: a page of the pool changes only its
+ * protection, in place, and only within the maximum protection that its view has. The host
+ * lists the regions through the bridge's get_jit_pool, and the allocator below hands their
+ * memory out: to the translator, whose requests for ARM64EC code map_jit_view serves from it,
+ * and to the images of the native machine (ARM64, ARM64EC, ARM64X), for which the last region,
+ * the image region, is kept. Code is written here only, and only through the alias.
  *
  * A view of generated code lies at the execute address and carries VPROT_JIT. Its protections
  * are bookkeeping only: nothing here changes the protection of its pages. Whoever writes code
  * asks __wine_jit_get_write_address for the alias of a range and writes there.
  *
- * An image of the native machine gets its whole span from the pool, at the execute address,
- * because its code reaches its data at fixed distances, and carries VPROT_POOL_IMAGE. Its
- * span lies in the last region, whose view the host leaves with the maximum protection that
- * the debugger gave it, so that the pages of data below can be made writable. The host pages
- * of the image's native code stay as they are, readable and executable, with that as their
- * maximum too, and the loader writes them through the alias. Every other host page of the
- * span, the header included, becomes data: it is made readable and writable in place, its
- * maximum is lowered to that at once, so that it can never run code again, and it behaves as
- * the memory of any image from then on; the same range of the alias is made inaccessible. The
- * span stays with its file when the image is unmapped, as a slot that the same file takes
- * again when it is mapped again, its pages of data inaccessible until then.
+ * An image of the native machine gets its whole span from the image region, at the execute
+ * address, because its code reaches its data at fixed distances, and carries VPROT_POOL_IMAGE.
+ * The host leaves the maximum protection of that region's view as the debugger gave it, so
+ * that pages of data can be made writable where they lie. The host pages of the image's native
+ * code stay as they are, readable and executable, and the loader writes them through the
+ * alias; their maximum protection is lowered to read and execute. Every other host page of the
+ * span, the header included, is data: it is made readable and writable at most, in place, with
+ * its maximum protection lowered to match, so that it is never executable again, and it is
+ * protected as the memory of any image from then on. The alias of such a page is left as it is,
+ * and nothing writes through it. The span stays with its file when the image is unmapped, as a
+ * slot that the same file takes again when it is mapped again, its pages of data inaccessible
+ * until then.
  *
  * With a pool, nothing outside it is given PROT_EXEC: the code of the guest's own images and
  * the memory that it allocates as executable is read by the translator, never run.
  *
- * Every call on the pool's memory is checked. A refusal is counted in call_failures and goes
- * to the host's log at error level, since the memory manager's own messages go to a
- * descriptor that the host never reads.
+ * Every call that changes the protection of pool memory is counted, and one that the system
+ * refuses is counted again and goes to the host's log, since the memory manager's own messages
+ * go to a descriptor that the host never reads. A refusal to make a page of data readable and
+ * writable fails the load of the image. A refusal to lower a maximum protection is logged and
+ * the load goes on, because the current protection is what keeps a page from being writable and
+ * executable at once. A fault handler counts such a call and never logs it.
  *
  * The pool is cut into granules of the allocation granularity, each with a state byte. A freed
  * range keeps its contents until it is handed out again, and is cleared through the alias
@@ -1461,15 +1466,25 @@ static void virtual_release_address_space(void)
 #define JIT_GRANULE_DIRTY  0x02  /* was part of a view before: cleared when handed out again */
 #define JIT_GRANULE_IMAGE  0x04  /* part of an image's slot, which keeps it */
 
+/* what an image made of a page of the pool, for good */
+#define POOL_PAGE_NONE  0  /* nothing yet: read and execute, with the debugger's maximum */
+#define POOL_PAGE_DATA  1  /* data: read and write at most, never executable again */
+#define POOL_PAGE_CODE  2  /* native code: read and execute at most, written through the alias */
+
+/* the calls that change the protection of pool memory, for the counters and the log */
+#define JIT_POOL_CALL_CURRENT  1  /* a page of data: the current protection, to read and write */
+#define JIT_POOL_CALL_MAX_DATA 2  /* a page of data: the maximum protection, to read and write */
+#define JIT_POOL_CALL_MAX_CODE 3  /* a page of code: the maximum protection, to read and execute */
+#define JIT_POOL_CALL_RELEASE  4  /* a page of data of an image that went away: inaccessible */
+#define JIT_POOL_CALL_PROTECT  5  /* a page of data: what Windows code asked for */
+
 struct jit_pool_region
 {
     char   *exec;        /* first granule of the executable view */
     char   *write;       /* the same memory in the writable alias */
     size_t  granules;    /* number of granules */
     BYTE   *state;       /* JIT_GRANULE_ flags of each granule */
-    BYTE   *image_data;  /* for each Windows page, whether it is a page of data of an image: it is
-                          * still pool memory, but it is read-write, never runs code again and
-                          * is protected as other memory is */
+    BYTE   *image_kind;  /* for each Windows page, what an image made of it: POOL_PAGE_ */
 };
 
 /* the span of an image in the pool, which stays with the image's file */
@@ -1511,17 +1526,17 @@ BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned 
         /* granules start on multiples of the allocation granularity of the execute address */
         UINT_PTR start = ((UINT_PTR)regions[i].exec + JIT_POOL_GRANULE_SIZE - 1) & ~(JIT_POOL_GRANULE_SIZE - 1);
         UINT_PTR end = ((UINT_PTR)regions[i].exec + regions[i].size) & ~(JIT_POOL_GRANULE_SIZE - 1);
-        void *state, *image_data;
+        void *state, *image_kind;
 
         if (!regions[i].exec || !regions[i].write || end <= start) return FALSE;
         if (end > (UINT_PTR)user_space_limit) return FALSE;
         jit_pool[i].granules = (end - start) >> JIT_POOL_GRANULE_SHIFT;
         state = mmap( NULL, jit_pool[i].granules, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
         if (state == MAP_FAILED) return FALSE;
-        image_data = mmap( NULL, (end - start) >> page_shift, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
-        if (image_data == MAP_FAILED) return FALSE;
+        image_kind = mmap( NULL, (end - start) >> page_shift, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
+        if (image_kind == MAP_FAILED) return FALSE;
         jit_pool[i].state = state;
-        jit_pool[i].image_data = image_data;
+        jit_pool[i].image_kind = image_kind;
         jit_pool[i].exec  = (char *)start;
         jit_pool[i].write = (char *)regions[i].write + (start - (UINT_PTR)regions[i].exec);
         jit_pool_stats.pool_bytes += end - start;
@@ -1548,18 +1563,45 @@ void virtual_get_jit_pool_stats( struct wine_jit_pool_stats *stats )
 }
 
 
-/***********************************************************************
- *           jit_pool_call_failed
- *
- * Count a call on pool memory that the system refused, and hand it to the host's log, since
- * the memory manager's own messages go to a descriptor that the host never reads. Leaves
- * errno as it was. No call on pool memory is made in a signal handler, so this is not either.
- */
-static void jit_pool_call_failed( const char *call, const void *start, size_t size, const char *kind, int code )
+/* the calls that change the protection of pool memory, as the host's log names them */
+static const char *const jit_pool_call_texts[] =
 {
-    jit_pool_stats.call_failures++;
-    paneport_log_error( "jit pool: %s of %p-%p failed (%s %d)", call, start, (const char *)start + size,
-                        kind, code );
+    "a call on the pool",
+    "vm_protect to read and write",
+    "vm_protect of the maximum to read and write",
+    "vm_protect of the maximum to read and execute",
+    "vm_protect to inaccessible",
+    "vm_protect for Windows code",
+};
+
+/* and as the end of a fatal error's text names them, which must stay short */
+static const char *const jit_pool_call_names[] = { "?", "cur-rw", "max-rw", "max-rx", "none", "prot" };
+
+/* what the error of such a call is: the system's code of Mach, or errno */
+#ifdef __APPLE__
+#define JIT_POOL_ERROR_NAME "kern"
+#else
+#define JIT_POOL_ERROR_NAME "errno"
+#endif
+
+
+/***********************************************************************
+ *           virtual_get_jit_pool_failure
+ *
+ * Write a short text that names the newest call on pool memory that the system refused, or an
+ * empty one when it refused none. It goes to the end of the text of a fatal error: the host's
+ * crash record keeps the end of the last line that was logged at error level, and the pool's
+ * own lines come before the loader's. Without a lock, as the counters are copied.
+ */
+void virtual_get_jit_pool_failure( char *buffer, size_t size )
+{
+    ULONG64 call = jit_pool_stats.last_failure_call;
+
+    buffer[0] = 0;
+    if (!jit_pool_stats.vm_failures) return;
+    if (call >= ARRAY_SIZE(jit_pool_call_names)) call = 0;
+    snprintf( buffer, size, "; pool %s " JIT_POOL_ERROR_NAME " %u", jit_pool_call_names[call],
+              (unsigned int)jit_pool_stats.last_failure_code );
 }
 
 
@@ -1567,30 +1609,81 @@ static void jit_pool_call_failed( const char *call, const void *start, size_t si
  *           jit_pool_protect
  *
  * Change the protection of a range of pool memory in place, which is all that the system lets
- * anyone do to it. The current protection has to stay within the maximum, and the maximum can
- * only be lowered. Mach's vm_protect sets either; elsewhere the memory is ordinary, where
- * mprotect sets the current protection and no maximum is below what mprotect can set. A call
- * that the system refuses is counted and logged, and returns FALSE.
+ * anyone do to it: the current protection has to stay within the maximum, and the maximum can
+ * only be lowered. Mach's vm_protect sets either. Elsewhere the memory is ordinary: mprotect
+ * sets the current protection, and no maximum is lower than what mprotect can set.
+ *
+ * Counts the call and, when the system refuses it, the failure, with the call and its error.
+ * Returns 0, or that error: a kern_return_t, or an errno. It never logs, since a fault handler
+ * gets here through mprotect_exec; the callers that cannot be in one pass a failure to
+ * jit_pool_report.
  */
-static BOOL jit_pool_protect( void *addr, size_t size, int prot, BOOL maximum )
+static int jit_pool_protect( int call, void *addr, size_t size, int prot, BOOL maximum )
 {
+    int ret = 0;
+
 #ifdef __APPLE__
     vm_prot_t vm_prot = VM_PROT_NONE;
-    kern_return_t ret;
 
     if (prot & PROT_READ) vm_prot |= VM_PROT_READ;
     if (prot & PROT_WRITE) vm_prot |= VM_PROT_WRITE;
     if (prot & PROT_EXEC) vm_prot |= VM_PROT_EXECUTE;
     ret = vm_protect( mach_task_self(), (vm_address_t)addr, size, maximum, vm_prot );
-    if (ret == KERN_SUCCESS) return TRUE;
-    jit_pool_call_failed( maximum ? "vm_protect of the maximum" : "vm_protect", addr, size, "kern", ret );
-    return FALSE;
 #else
-    if (maximum) return TRUE;
-    if (!mprotect( addr, size, prot )) return TRUE;
-    jit_pool_call_failed( "mprotect", addr, size, "errno", errno );
-    return FALSE;
+    if (maximum) return 0;
+    if (mprotect( addr, size, prot )) ret = errno;
 #endif
+    jit_pool_stats.vm_calls++;
+    if (ret)
+    {
+        jit_pool_stats.vm_failures++;
+        jit_pool_stats.last_failure_call = call;
+        jit_pool_stats.last_failure_code = ret;
+    }
+    return ret;
+}
+
+
+/***********************************************************************
+ *           jit_pool_report
+ *
+ * Hand a call on pool memory that the system refused to the host's log, since the memory
+ * manager's own messages go to a descriptor that the host never reads: as an error when the
+ * call fails the load or the request, and as a warning when the session goes on. Never in a
+ * signal handler. Leaves errno as it was.
+ */
+static void jit_pool_report( BOOL error, int call, const void *addr, size_t size, int code )
+{
+    if ((unsigned int)call >= ARRAY_SIZE(jit_pool_call_texts)) call = 0;
+    paneport_pool_log( error, "jit pool: %s failed at %p+%#lx (" JIT_POOL_ERROR_NAME " %d)",
+                       jit_pool_call_texts[call], addr, (unsigned long)size, code );
+}
+
+
+/***********************************************************************
+ *           jit_pool_errno
+ *
+ * The errno that mprotect would have given for an error of jit_pool_protect: the memory
+ * manager's callers know nothing else.
+ */
+static int jit_pool_errno( int code )
+{
+#ifdef __APPLE__
+    return code == KERN_PROTECTION_FAILURE ? EACCES : ENOMEM;
+#else
+    return code;
+#endif
+}
+
+
+/***********************************************************************
+ *           jit_pool_page_kind
+ *
+ * What an image made of the Windows page at an address of a region, for good: POOL_PAGE_.
+ */
+static inline BYTE jit_pool_page_kind( const struct jit_pool_region *region, const void *addr )
+{
+    return region->image_kind[((const char *)addr - region->exec) >> page_shift];
 }
 
 
@@ -1721,15 +1814,16 @@ static void jit_pool_free( void *addr, size_t size )
 /***********************************************************************
  *           is_jit_pool_page
  *
- * Whether an address lies in pool memory that holds code, whose protection never changes: in
- * a region, and not in a page of data of an image, which is protected as other memory is.
+ * Whether an address lies in pool memory whose protection never changes: in a region, and not
+ * in a page of data of an image, which is protected as other memory is, within the maximum
+ * that it has. The pages of generated code and of an image's native code keep theirs.
  */
 static BOOL is_jit_pool_page( const void *addr )
 {
     struct jit_pool_region *region;
 
     if (!jit_pool_count || !(region = find_jit_pool_region( addr, 0 ))) return FALSE;
-    return !region->image_data[((const char *)addr - region->exec) >> page_shift];
+    return jit_pool_page_kind( region, addr ) != POOL_PAGE_DATA;
 }
 
 
@@ -1737,16 +1831,17 @@ static BOOL is_jit_pool_page( const void *addr )
  *           image_write_ptr
  *
  * The address at which the loader writes to an address of an image: the alias for the native
- * code of an image in the JIT code pool, and the address itself for everything else.
+ * code of an image in the JIT code pool, which is only ever written there, and the address
+ * itself for everything else, among it the pages of data in the pool, which are writable where
+ * they lie.
  */
 static void *image_write_ptr( void *addr )
 {
     struct jit_pool_region *region;
-    size_t offset;
 
     if (!jit_pool_count || !(region = find_jit_pool_region( addr, 0 ))) return addr;
-    offset = (char *)addr - region->exec;
-    return region->image_data[offset >> page_shift] ? addr : region->write + offset;
+    if (jit_pool_page_kind( region, addr ) == POOL_PAGE_DATA) return addr;
+    return region->write + ((char *)addr - region->exec);
 }
 
 
@@ -1769,9 +1864,11 @@ static struct jit_image_slot *find_jit_image_slot( const void *base )
  *           jit_pool_alloc_image
  *
  * Take the span of an image out of the pool: the slot that the same file left when it was
- * unmapped, or a new range, from the end of the last region. Only that region lets pages of
- * data be made writable, so an image never spills into the regions of generated code, and
- * the call returns NULL when the last region has no room.
+ * unmapped, or a new range, from the end of the image region, which is the last one. Only
+ * that region's view keeps the maximum protection that lets pages of data be made writable,
+ * so an image never spills into the regions of generated code, and the call returns NULL when
+ * the image region has no room. A pool of one region has no image region, since its only
+ * region serves generated code, and the host lowers the maximum of its view.
  * virtual_mutex must be held by caller.
  */
 static struct jit_image_slot *jit_pool_alloc_image( size_t size, const struct stat *st )
@@ -1783,6 +1880,11 @@ static struct jit_image_slot *jit_pool_alloc_image( size_t size, const struct st
     ssize_t i, j;
 
     if (count <= 0 || !jit_pool_count) return NULL;
+    if (jit_pool_count < 2)
+    {
+        jit_pool_stats.refusals++;
+        return NULL;
+    }
     for (n = 0; n < jit_image_slot_count; n++)
     {
         slot = &jit_image_slots[n];
@@ -1815,6 +1917,7 @@ static struct jit_image_slot *jit_pool_alloc_image( size_t size, const struct st
         if (mem_area_state( find_mem_area( ptr )) != AREA_FREE)
         {
             ERR( "the JIT code pool at %p lies in an area that Wine reserved\n", ptr );
+            paneport_pool_log( TRUE, "jit pool: the image region at %p lies in an area that Wine reserved", ptr );
             return NULL;
         }
         for (j = 0; j < count; j++)
@@ -1849,7 +1952,8 @@ found:
  * Leave the span of an image in the pool to its slot, when its view goes away. The pages of
  * data become inaccessible in place, and their contents stay until the slot is taken again,
  * which clears them; the pages of the native code stay as they are, for the same file to take
- * them again. Nothing is unmapped or replaced.
+ * them again. Nothing is unmapped or replaced. A page that stays accessible is only a loss of
+ * the privacy of its contents, so a refusal is counted and logged as a warning.
  * virtual_mutex must be held by caller.
  */
 static void jit_pool_release_image( void *base, size_t size )
@@ -1858,19 +1962,21 @@ static void jit_pool_release_image( void *base, size_t size )
     struct jit_image_slot *slot = find_jit_image_slot( base );
     size_t count = (size + JIT_POOL_GRANULE_SIZE - 1) >> JIT_POOL_GRANULE_SHIFT;
     char *addr = base, *end = (char *)base + ROUND_SIZE( 0, size, host_page_mask );
+    int code;
 
     if (!region || !slot) return;
     while (addr < end)
     {
         char *start = addr;
 
-        if (!region->image_data[(addr - region->exec) >> page_shift])
+        if (jit_pool_page_kind( region, addr ) != POOL_PAGE_DATA)
         {
             addr += host_page_size;
             continue;
         }
-        while (addr < end && region->image_data[(addr - region->exec) >> page_shift]) addr += host_page_size;
-        jit_pool_protect( start, addr - start, PROT_NONE, FALSE );
+        while (addr < end && jit_pool_page_kind( region, addr ) == POOL_PAGE_DATA) addr += host_page_size;
+        if ((code = jit_pool_protect( JIT_POOL_CALL_RELEASE, start, addr - start, PROT_NONE, FALSE )))
+            jit_pool_report( FALSE, JIT_POOL_CALL_RELEASE, start, addr - start, code );
     }
     jit_pool_stats.image_bytes -= min( jit_pool_stats.image_bytes, count << JIT_POOL_GRANULE_SHIFT );
     jit_pool_stats.image_code_bytes -= min( jit_pool_stats.image_code_bytes, slot->code_size );
@@ -2161,12 +2267,11 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
 /***********************************************************************
  *           mprotect_exec
  *
- * Wrapper for mprotect, adds PROT_EXEC if forced by force_exec_prot
+ * Wrapper for mprotect, adds PROT_EXEC if forced by force_exec_prot. With the host's JIT code
+ * pool it protects the pool's pages of data in place, with vm_protect, and never adds PROT_EXEC.
  */
 static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 {
-    int ret;
-
     if (jit_pool_count)
     {
         /* with the host's JIT code pool, the host executes no memory outside it: the images of
@@ -2184,16 +2289,24 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
             }
             else
             {
-                /* the ordinary memory of an image in the pool holds no native code */
+                /* the pages of an image's data in the pool hold no native code */
                 if (!view || !(view->protect & VPROT_POOL_IMAGE))
                     jit_pool_stats.exec_pages_denied += size / host_page_size;
                 unix_prot &= ~PROT_EXEC;
             }
         }
-        ret = mprotect( base, size, unix_prot );
-        /* the pages of an image's data in the pool are protected here, within their maximum */
-        if (ret && is_jit_pool_address( base )) jit_pool_call_failed( "mprotect", base, size, "errno", errno );
-        return ret;
+        /* the pages of an image's data in the pool are the only pool memory that gets here: they
+         * are protected in place, within the maximum that they have, and never executable. A
+         * fault handler can get here, so a refusal is counted and not logged. */
+        if (is_jit_pool_address( base ))
+        {
+            int code = jit_pool_protect( JIT_POOL_CALL_PROTECT, base, size, unix_prot & ~PROT_EXEC, FALSE );
+
+            if (!code) return 0;
+            errno = jit_pool_errno( code );
+            return -1;
+        }
+        return mprotect( base, size, unix_prot );
     }
     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
     {
@@ -3876,11 +3989,6 @@ done:
 
 #ifdef __aarch64__
 
-/* what a host page of an image in the JIT code pool holds */
-#define POOL_PAGE_NONE  0  /* nothing yet */
-#define POOL_PAGE_DATA  1  /* data: pool memory that is made read-write in place, for good */
-#define POOL_PAGE_CODE  2  /* native code, in the pool's memory, read-execute for good */
-
 /* The maximum protection that a page of data keeps. It is read-write, and not read-only for the
  * pages of read-only sections, because the loader makes such a page writable for a moment, to
  * patch the import table or a relocation in it, and a maximum that is lower would refuse that. */
@@ -3889,16 +3997,23 @@ done:
 /***********************************************************************
  *           set_pool_image_pages
  *
- * Give the host pages of a range of an image in the JIT code pool their kind, in place; no
- * page is replaced. A page of data is made readable and writable and cleared, its maximum
- * protection is lowered to that so that it can never run code again, and the same page of
- * the alias is made inaccessible. A page of code is cleared through the alias, and its
- * maximum protection is lowered to read-execute. A failure to lower a maximum is counted and
- * logged, and the image still loads, since the protection that counts is the current one.
- * Fails with STATUS_INVALID_IMAGE_FORMAT when a page already has the other kind: native code
- * cannot share a host page with anything else, since a page of data can never run code, and
- * with STATUS_INVALID_PAGE_PROTECTION when the system will not make a page of data writable.
- * virtual_mutex must be held by caller.
+ * Give the host pages of a range of an image in the JIT code pool their kind, in place: no
+ * page is replaced or unmapped. Every page is cleared first, through the alias, since the pool's
+ * pages may hold what an earlier use left: the host's check wrote into some, and an image of the
+ * same file that was unmapped has left its own. A page of data is then made readable and
+ * writable where it lies, and its maximum protection is lowered to that, so that it is never
+ * executable again. A page of native code keeps its protection, read and execute, and its
+ * maximum is lowered to that: the loader writes it through the alias.
+ *
+ * The call that makes a page of data writable decides the load, since nothing could write the
+ * page without it: a refusal is logged as an error, and the status is
+ * STATUS_INVALID_PAGE_PROTECTION. A refusal to lower a maximum is counted and logged as a
+ * warning, and the image still loads, since the protection that counts is the current one. The
+ * maximum is asked for again every time a slot is taken again, so that a refusal is retried.
+ *
+ * Fails with STATUS_INVALID_IMAGE_FORMAT when a page already has the other kind, in this image
+ * or in an earlier use of the slot: native code cannot share a host page with data, which can
+ * never run code. virtual_mutex must be held by caller.
  */
 static NTSTATUS set_pool_image_pages( struct file_view *view, BYTE *kinds, size_t start, size_t size, BYTE kind )
 {
@@ -3908,17 +4023,17 @@ static NTSTATUS set_pool_image_pages( struct file_view *view, BYTE *kinds, size_
     size_t last = (start + size + host_page_mask) / host_page_size;
     size_t limit = (view->size + host_page_mask) / host_page_size;
     size_t i, run;
+    int code;
 
     if (!region || first >= limit) return STATUS_INVALID_IMAGE_FORMAT;
     if (last > limit) last = limit;
 
     for (i = first; i < last; i++)
     {
-        if (kinds[i] == kind) continue;
-        if (kinds[i] != POOL_PAGE_NONE) return STATUS_INVALID_IMAGE_FORMAT;
-        /* a page that was data for an earlier image of this slot cannot run code again */
-        if (kind == POOL_PAGE_CODE && region->image_data[(base + i * host_page_size - region->exec) >> page_shift])
-            return STATUS_INVALID_IMAGE_FORMAT;
+        BYTE before = jit_pool_page_kind( region, base + i * host_page_size );
+
+        if (kinds[i] != POOL_PAGE_NONE && kinds[i] != kind) return STATUS_INVALID_IMAGE_FORMAT;
+        if (before != POOL_PAGE_NONE && before != kind) return STATUS_INVALID_IMAGE_FORMAT;
     }
     for (i = first; i < last; i = run)
     {
@@ -3933,29 +4048,30 @@ static NTSTATUS set_pool_image_pages( struct file_view *view, BYTE *kinds, size_
         }
         for (run = i; run < last && kinds[run] == POOL_PAGE_NONE; run++) kinds[run] = kind;
         len = (run - i) * host_page_size;
+        memset( region->write + offset, 0, len );
+
         if (kind == POOL_PAGE_CODE)
         {
-            memset( region->write + offset, 0, len );
-            if (jit_pool_protect( addr, len, PROT_READ | PROT_EXEC, TRUE ))
-                jit_pool_stats.image_maxima_lowered += run - i;
-            continue;
+            code = jit_pool_protect( JIT_POOL_CALL_MAX_CODE, addr, len, PROT_READ | PROT_EXEC, TRUE );
+            if (code) jit_pool_report( FALSE, JIT_POOL_CALL_MAX_CODE, addr, len, code );
+            else jit_pool_stats.image_maxima_lowered += run - i;
         }
-        /* the current protection first, which the maximum that the page has now allows, and
-         * only then the maximum, which can never be raised again */
-        if (!jit_pool_protect( addr, len, PROT_READ | PROT_WRITE, FALSE ))
+        else
         {
-            ERR( "the JIT code pool cannot make %p-%p writable for an image\n", addr, addr + len );
-            return STATUS_INVALID_PAGE_PROTECTION;
+            /* the current protection first, which the maximum that the page has now allows, and
+             * only then the maximum, which can never be raised again */
+            code = jit_pool_protect( JIT_POOL_CALL_CURRENT, addr, len, PROT_READ | PROT_WRITE, FALSE );
+            if (code)
+            {
+                jit_pool_report( TRUE, JIT_POOL_CALL_CURRENT, addr, len, code );
+                return STATUS_INVALID_PAGE_PROTECTION;
+            }
+            code = jit_pool_protect( JIT_POOL_CALL_MAX_DATA, addr, len, POOL_DATA_MAX_PROT, TRUE );
+            if (code) jit_pool_report( FALSE, JIT_POOL_CALL_MAX_DATA, addr, len, code );
+            else jit_pool_stats.image_maxima_lowered += run - i;
+            jit_pool_stats.image_data_pages += run - i;
         }
-        if (jit_pool_protect( addr, len, POOL_DATA_MAX_PROT, TRUE ))
-            jit_pool_stats.image_maxima_lowered += run - i;
-        memset( addr, 0, len );
-        memset( region->image_data + (offset >> page_shift), 1, len >> page_shift );
-        jit_pool_stats.image_data_pages += run - i;
-        /* nothing is written through the alias of this range any more: it is made inaccessible
-         * (an earlier image of the slot has done so already) */
-        if (anon_mmap_fixed( region->write + offset, len, PROT_NONE, 0 ) == MAP_FAILED)
-            jit_pool_call_failed( "mmap", region->write + offset, len, "errno", errno );
+        memset( region->image_kind + (offset >> page_shift), kind, len >> page_shift );
     }
     return STATUS_SUCCESS;
 }
@@ -4080,8 +4196,16 @@ static NTSTATUS map_image_into_pool_view( struct file_view *view, const UNICODE_
 
     /* a file that is mapped flat has no section of its own for its code */
     if (image_info->image_flags & IMAGE_FLAGS_ImageMappedFlat) return status;
-    if (!slot || !alias || fstat( fd, &st )) return status;
-    if (!(kinds = calloc( host_pages, 1 ))) return STATUS_NO_MEMORY;
+    if (!slot || !alias || fstat( fd, &st ))
+    {
+        paneport_pool_log( TRUE, "jit pool: no slot, alias or file status for the image at %p", ptr );
+        return status;
+    }
+    if (!(kinds = calloc( host_pages, 1 )))
+    {
+        paneport_pool_log( TRUE, "jit pool: no memory for the host pages of the image at %p", ptr );
+        return STATUS_NO_MEMORY;
+    }
 
     /* the header */
 
@@ -4100,6 +4224,7 @@ static NTSTATUS map_image_into_pool_view( struct file_view *view, const UNICODE_
     if ((char *)(IMAGE_FIRST_SECTION( nt ) + nt->FileHeader.NumberOfSections) > header_end) goto done;
     if (!(sec = malloc( sizeof(*sec) * (nt->FileHeader.NumberOfSections + 1) )))
     {
+        paneport_pool_log( TRUE, "jit pool: no memory for the sections of the image at %p", ptr );
         status = STATUS_NO_MEMORY;
         goto done;
     }
@@ -4251,8 +4376,14 @@ static NTSTATUS map_image_into_pool_view( struct file_view *view, const UNICODE_
 
         set_vprot_track( view, ptr + sec[i].VirtualAddress, size, vprot );
     }
+    /* a page of data that stays read-write is no breach of anything, so the load goes on */
     if (mprotect_range( ptr, total_size, 0, 0 ))
+    {
+        int err = errno;
+
         ERR( "failed to set the protections of %s in the JIT code pool\n", debugstr_us(nt_name) );
+        paneport_pool_log( FALSE, "jit pool: the protections of an image could not be set (errno %d)", err );
+    }
 
     /* the code that was written through the alias runs from here on */
 
@@ -4304,14 +4435,16 @@ static NTSTATUS map_pool_image_view( struct file_view **view_ret, SIZE_T size, i
         ERR( "the JIT code pool has no room for an image of %p bytes (%s bytes of images, %s of generated code)\n",
              (void *)size, wine_dbgstr_longlong( jit_pool_stats.image_slot_bytes ),
              wine_dbgstr_longlong( jit_pool_stats.code_bytes ));
-        paneport_log_error( "jit pool: no room in the image region for an image of %llu bytes "
-                            "(%llu bytes of image slots, %llu of generated code)",
-                            (unsigned long long)size, (unsigned long long)jit_pool_stats.image_slot_bytes,
-                            (unsigned long long)jit_pool_stats.code_bytes );
+        paneport_pool_log( TRUE, "jit pool: no room in the image region for an image of %llu bytes "
+                           "(%llu bytes of image slots, %llu of generated code, %u regions)",
+                           (unsigned long long)size, (unsigned long long)jit_pool_stats.image_slot_bytes,
+                           (unsigned long long)jit_pool_stats.code_bytes, jit_pool_count );
         return STATUS_NO_MEMORY;
     }
     if ((status = create_view( view_ret, slot->base, size, vprot | VPROT_POOL_IMAGE )))
     {
+        paneport_pool_log( TRUE, "jit pool: the view of an image at %p could not be created (status %x)",
+                           slot->base, (unsigned int)status );
         jit_pool_release_image( slot->base, size );
         return status;
     }
@@ -5837,8 +5970,8 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
     char *page = ROUND_ADDR( addr, host_page_mask );
     BYTE vprot;
 
-    /* the protections of pool memory never change, so a fault on it cannot be resolved here:
-     * it is a write to an execute address */
+    /* the protections of the pool's pages of code never change, so a fault on one cannot be
+     * resolved here: it is a write to an execute address */
     if (is_jit_pool_page( addr )) return STATUS_ACCESS_VIOLATION;
 
     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
@@ -5961,7 +6094,7 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
         if (vprot & VPROT_WRITEWATCH) *has_write_watch = TRUE;
         if (!(get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE))
             return STATUS_INVALID_USER_BUFFER;
-        /* pool memory is never writable where it is, whatever its view records */
+        /* the pool's pages of code are never writable where they are, whatever their view records */
         if (is_jit_pool_page( addr + i )) return STATUS_INVALID_USER_BUFFER;
     }
     if (*has_write_watch)

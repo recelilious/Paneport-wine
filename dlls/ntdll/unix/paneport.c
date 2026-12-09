@@ -126,13 +126,14 @@ static void paneport_log( int level, const char *format, ... )
 
 
 /***********************************************************************
- *           paneport_log_error
+ *           paneport_pool_log
  *
- * Hands an error line to the host's log, for the memory manager: its ERR output goes to
- * descriptor 2, which the host never reads, and a refused call on the JIT code pool's memory has
- * to reach the host's log. Never in a signal handler. Leaves errno as it was.
+ * Hands a line about the JIT code pool to the host's log, for the memory manager: its ERR output
+ * goes to descriptor 2, which the host never reads, and a call on the pool's memory that the
+ * system refused has to reach the host's log, as an error when it fails a load or a request,
+ * and as a warning otherwise. Never in a signal handler. Leaves errno as it was.
  */
-void paneport_log_error( const char *format, ... )
+void paneport_pool_log( BOOL error, const char *format, ... )
 {
     char buffer[512];
     va_list args;
@@ -142,7 +143,7 @@ void paneport_log_error( const char *format, ... )
     va_start( args, format );
     vsnprintf( buffer, sizeof(buffer), format, args );
     va_end( args );
-    bridge->log( PP_WINE_LOG_ERROR, buffer );
+    bridge->log( error ? PP_WINE_LOG_ERROR : PP_WINE_LOG_WARNING, buffer );
     errno = saved_errno;
 }
 
@@ -155,9 +156,25 @@ void paneport_log_error( const char *format, ... )
  * standard error, as upstream's fatal errors do, because the abort may come before the host
  * delivers its log line. The thread stops being a guest thread first, so that the dispatcher
  * does not hand the abort to Wine's own handler, which would make it an exception of the guest.
+ *
+ * When the JIT code pool had a call refused, the text ends with a short note that names the
+ * newest one, since the crash record keeps only the end of the last line that was logged as an
+ * error, and the pool's own line comes before this one. The note goes before the line's end:
+ * the host's log splits at the end of a line, and a note after it would be a line of its own,
+ * and the record's text. The loader's text ends with one.
  */
 void paneport_fatal( const char *text )
 {
+    char failure[48], line[1100];
+    size_t length = strlen( text ), tail;
+
+    virtual_get_jit_pool_failure( failure, sizeof(failure) );
+    if (failure[0])
+    {
+        for (tail = length; tail && text[tail - 1] == '\n'; tail--) /* nothing */;
+        snprintf( line, sizeof(line), "%.*s%s%s", (int)tail, text, failure, text + tail );
+        text = line;
+    }
     fprintf( stderr, "wine: %s\n", text );
     if (bridge)
     {
@@ -501,7 +518,8 @@ static void log_jit_pool(void)
                   "frees %llu refusals %llu exec_pages_outside_pool %llu exec_pages_denied %llu "
                   "image_exec_pages_outside_pool %llu pool_pe_code_bytes %llu pool_pe_images %llu "
                   "pool_pe_slot_bytes %llu pool_pe_reuses %llu pool_pe_spill_bytes %llu "
-                  "pool_pe_data_pages %llu pool_pe_maxima_lowered %llu pool_call_failures %llu",
+                  "pool_pe_data_pages %llu pool_pe_maxima_lowered %llu pool_vm_calls %llu "
+                  "pool_vm_failures %llu",
                   (unsigned long long)stats.regions, (unsigned long long)stats.pool_bytes,
                   (unsigned long long)stats.code_limit, (unsigned long long)stats.code_bytes,
                   (unsigned long long)stats.code_peak_bytes, (unsigned long long)stats.image_peak_bytes,
@@ -514,7 +532,7 @@ static void log_jit_pool(void)
                   (unsigned long long)stats.image_spill_bytes,
                   (unsigned long long)stats.image_data_pages,
                   (unsigned long long)stats.image_maxima_lowered,
-                  (unsigned long long)stats.call_failures );
+                  (unsigned long long)stats.vm_calls, (unsigned long long)stats.vm_failures );
 }
 
 
