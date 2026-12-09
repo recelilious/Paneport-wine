@@ -1443,9 +1443,10 @@ static void virtual_release_address_space(void)
  * Every other host page of the span, the header included, is data: it is made readable and
  * writable at most, in place, with its maximum protection lowered to match, so that it is
  * never executable again, and it is protected as the memory of any image from then on. The
- * alias of such a page is left as it is, and nothing writes through it. The span stays with
- * its file when the image is unmapped, as a slot that the same file takes again when it is
- * mapped again, its pages of data inaccessible until then.
+ * alias of such a page stays as the host mapped it: the page is cleared through it each time
+ * it is typed, and nothing else writes through it. The span stays with its file when the image
+ * is unmapped, as a slot that the same file takes again when it is mapped again, its pages of
+ * data inaccessible until then.
  *
  * With a pool, nothing outside it is given PROT_EXEC: the code of the guest's own images and
  * the memory that it allocates as executable is read by the translator, never run.
@@ -1554,8 +1555,10 @@ static BOOL jit_pool_view_keeps_maximum( const void *exec, BOOL last )
  *
  * The image regions are the last ones whose view keeps its maximum protection, counted from the
  * last region and up to the first that does not, so that a region of generated code whose
- * maximum the host failed to lower changes nothing. A pool of more than one region needs at
- * least one region of each kind, and a pool of one serves generated code only.
+ * maximum the host failed to lower changes nothing, unless it lies right before the image
+ * regions: it is counted as one more image region then, and the pool is refused when no region
+ * of generated code is left. A pool of more than one region needs at least one region of each
+ * kind, and a pool of one serves generated code only.
  */
 BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned int count )
 {

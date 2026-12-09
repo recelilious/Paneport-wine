@@ -114,7 +114,7 @@ static char *program_path;               /* its program, as a Windows path */
 static void paneport_log( int level, const char *format, ... ) __attribute__((format(printf,2,3)));
 static void paneport_log( int level, const char *format, ... )
 {
-    char buffer[1024];  /* the JIT code pool's counter line is longer than 512 bytes with large values */
+    char buffer[1024];  /* longer than the 512 bytes at which the host cuts a line, which the pool's counter line can pass */
     va_list args;
 
     if (!bridge) return;
