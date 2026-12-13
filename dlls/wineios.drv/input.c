@@ -254,7 +254,9 @@ static void flush_motion( BOOL *moved )
     *moved = FALSE;
 }
 
-/* Takes what the host has until it has nothing, with input_mutex and the signals blocked */
+/* Takes what the host has until it has nothing, with input_mutex and the signals blocked. The host
+ * reports lost events once everything that was queued before them is out, so letting go of all keys
+ * after this call's events is right. A loss can come without events and with more behind it. */
 static void drain_input(void)
 {
     pp_wine_input_event_t events[64];
@@ -291,7 +293,7 @@ static void drain_input(void)
             WARN( "the host dropped %u events\n", (unsigned int)lost );
             release_all();
         }
-        if (!count) break;
+        if (!count && !lost) break;
     }
 
     flush_motion( &moved );
@@ -351,7 +353,9 @@ BOOL iosdrv_init_input(void)
 
     if (!(bridge = __wine_paneport_get_bridge())) return FALSE;
 
-    /* the host takes a lock that its main thread takes too, so no thread ends inside the call */
+    /* The host takes a lock that its main thread takes too, so no thread ends inside the call. The
+     * host holds that lock while the handler takes the lock of the pipe list, so this thread must
+     * not hold the list's lock here. */
     iosdrv_block_signals( &old_set );
     ret = bridge->set_input_handler( input_handler, NULL );
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
