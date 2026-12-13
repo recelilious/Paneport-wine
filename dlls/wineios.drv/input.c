@@ -39,10 +39,10 @@ WINE_DECLARE_DEBUG_CHANNEL(key);
  *
  * Locks: input_mutex is taken first, and iosdrv_mutex (through the cursor and the monitor's size)
  * and the pipes' lock of event.c under it. The input handler takes only the last one: it runs on
- * the host's main thread, which must not wait for a present that holds iosdrv_mutex. */
+ * the app's thread that submits the input, mostly its main thread, which must not wait for a
+ * present that holds iosdrv_mutex. */
 static const pp_wine_bridge_t *bridge;
 static pthread_mutex_t input_mutex = PTHREAD_MUTEX_INITIALIZER;
-static sigset_t input_set;   /* the mask of the thread that holds input_mutex, guarded by it */
 static int drain_wanted;     /* a thread wants the queue looked at again, atomic */
 
 /* held down now, guarded by input_mutex: the driver releases them when events were lost */
@@ -120,10 +120,12 @@ static const struct key_info key_table[0xe8] =
 
 static void send_key( UINT usage, BOOL down )
 {
-    const struct key_info *info = key_table + usage;
+    const struct key_info *info;
     INPUT input = { .type = INPUT_KEYBOARD };
 
-    if (usage >= ARRAY_SIZE(key_table) || !info->vkey) return;
+    if (usage >= ARRAY_SIZE(key_table)) return;
+    info = &key_table[usage];
+    if (!info->vkey) return;
 
     TRACE_(key)( "usage %#x vkey %#x scan %#x %s\n", usage, info->vkey, info->scan, down ? "down" : "up" );
 
@@ -256,8 +258,9 @@ static void flush_motion( BOOL *moved )
 
 /* Takes what the host has until it has nothing, with input_mutex and the signals blocked. The host
  * reports lost events once everything that was queued before them is out, so letting go of all keys
- * after this call's events is right. A loss can come without events and with more behind it. */
-static void drain_input(void)
+ * after this call's events is right. A loss can come without events and with more behind it. Returns
+ * whether the mouse did anything. */
+static BOOL drain_input(void)
 {
     pp_wine_input_event_t events[64];
     BOOL moved = FALSE, mouse = FALSE;
@@ -297,7 +300,7 @@ static void drain_input(void)
     }
 
     flush_motion( &moved );
-    if (mouse) iosdrv_update_cursor_position();
+    return mouse;
 }
 
 
@@ -308,34 +311,31 @@ static void drain_input(void)
  * during the drain is seen by the next call. Only one thread drains; the others leave a note and
  * go on, since a thread that waited for the mutex could be the one that must run a hook for the
  * drain's own thread, or the same thread again. The owner looks at the note after it unlocked, so
- * that a note left while it ended is never lost.
+ * that a note left while it ended is never lost. It still has the signals blocked then: thread
+ * control ends a thread with a signal, and one that was ended before the look would leave the note
+ * to nobody.
+ *
+ * The cursor's layer follows last and without input_mutex, since a present can hold iosdrv_mutex
+ * for long, and the keys must not wait for that.
  */
 void iosdrv_process_input(void)
 {
+    BOOL mouse = FALSE;
     sigset_t old_set;
 
     if (!bridge) return;
 
     __atomic_store_n( &drain_wanted, 1, __ATOMIC_SEQ_CST );
-    for (;;)
+    iosdrv_block_signals( &old_set );
+    do
     {
-        /* thread control ends a thread with a signal, and nobody else could then drain */
-        iosdrv_block_signals( &old_set );
-        if (pthread_mutex_trylock( &input_mutex ))
-        {
-            pthread_sigmask( SIG_SETMASK, &old_set, NULL );
-            return;
-        }
-        input_set = old_set;
-
-        while (__atomic_exchange_n( &drain_wanted, 0, __ATOMIC_SEQ_CST )) drain_input();
-
-        old_set = input_set;
+        if (pthread_mutex_trylock( &input_mutex )) break;
+        while (__atomic_exchange_n( &drain_wanted, 0, __ATOMIC_SEQ_CST )) mouse |= drain_input();
         pthread_mutex_unlock( &input_mutex );
-        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+    } while (__atomic_load_n( &drain_wanted, __ATOMIC_SEQ_CST ));
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 
-        if (!__atomic_load_n( &drain_wanted, __ATOMIC_SEQ_CST )) return;
-    }
+    if (mouse) iosdrv_update_cursor_position( TRUE );
 }
 
 

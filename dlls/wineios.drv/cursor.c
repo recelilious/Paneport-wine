@@ -53,6 +53,11 @@ struct cursor
 /* guarded by iosdrv_mutex */
 static struct list cursors = LIST_INIT( cursors );
 
+/* A thread reads the cursor's place from the server and then waits for the lock, where a newer place
+ * can overtake it. Each takes a number before it reads, and an older one than the last is dropped. */
+static UINT position_serial;  /* atomic */
+static UINT applied_serial;   /* guarded by iosdrv_mutex */
+
 /* the sizes that Windows has for cursors are far below this */
 #define MAX_CURSOR_SIZE 512
 
@@ -197,22 +202,20 @@ static struct cursor *create_cursor( HCURSOR handle )
 {
     struct cursor *cursor;
     ICONINFO info;
-    DWORD *pixels;
-    BITMAP bm;
+    DWORD *pixels = NULL;
+    BITMAP bm = { 0 };
     HDC hdc;
 
     if (!NtUserGetIconInfo( handle, &info, NULL, NULL, NULL, 0 )) return NULL;
 
-    NtGdiExtGetObjectW( info.hbmMask, sizeof(bm), &bm );
-    if (!info.hbmColor) bm.bmHeight = max( 1, bm.bmHeight / 2 );
+    if (!NtGdiExtGetObjectW( info.hbmMask, sizeof(bm), &bm )) bm.bmWidth = bm.bmHeight = 0;
+    if (!info.hbmColor && bm.bmHeight) bm.bmHeight = max( 1, bm.bmHeight / 2 );
     if (bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidth > MAX_CURSOR_SIZE || bm.bmHeight > MAX_CURSOR_SIZE)
     {
         WARN( "cursor %p has an odd size %dx%d\n", handle, (int)bm.bmWidth, (int)bm.bmHeight );
-        pixels = NULL;
     }
-    else
+    else if ((hdc = NtGdiCreateCompatibleDC( 0 )))
     {
-        hdc = NtGdiCreateCompatibleDC( 0 );
         if (info.hbmColor) pixels = color_pixels( hdc, handle, bm.bmWidth, bm.bmHeight );
         else pixels = monochrome_pixels( hdc, info.hbmMask, bm.bmWidth, bm.bmHeight );
         NtGdiDeleteObjectApp( hdc );
@@ -301,6 +304,18 @@ void iosdrv_SetCursor( HWND hwnd, HCURSOR handle )
 }
 
 
+/* Lock held */
+static void move_cursor( UINT serial, int x, int y )
+{
+    if ((int)(serial - applied_serial) > 0)
+    {
+        applied_serial = serial;
+        iosdrv_cursor_move( x, y );
+    }
+    else iosdrv_cursor_refresh();
+}
+
+
 /***********************************************************************
  *           SetCursorPos   (IOSDRV.@)
  *
@@ -308,21 +323,25 @@ void iosdrv_SetCursor( HWND hwnd, HCURSOR handle )
  */
 BOOL iosdrv_SetCursorPos( INT x, INT y )
 {
+    UINT serial = __atomic_add_fetch( &position_serial, 1, __ATOMIC_SEQ_CST );
+
     iosdrv_lock();
-    iosdrv_cursor_move( x, y );
+    move_cursor( serial, x, y );
     iosdrv_unlock();
     return TRUE;
 }
 
 
-/* The user moved the mouse: the layer goes where the server has put the cursor, and shows from now on */
-void iosdrv_update_cursor_position(void)
+/* The layer goes where the server has put the cursor: after the user moved the mouse, when it also
+ * shows from now on, and after a change of the mode */
+void iosdrv_update_cursor_position( BOOL reveal )
 {
+    UINT serial = __atomic_add_fetch( &position_serial, 1, __ATOMIC_SEQ_CST );
     POINT pt;
 
     if (!NtUserGetCursorPos( &pt )) return;
     iosdrv_lock();
-    iosdrv_cursor_reveal();
-    iosdrv_cursor_move( pt.x, pt.y );
+    if (reveal) iosdrv_cursor_reveal();
+    move_cursor( serial, pt.x, pt.y );
     iosdrv_unlock();
 }

@@ -45,6 +45,10 @@ static BOOL display_changed;   /* no thread has handled the last change yet */
 static UINT current_ratio;     /* the current mode's index in mode_ratios */
 static UINT current_frequency; /* the current mode's refresh rate */
 
+/* the current mode's size, atomic: the width in the upper half. It changes under the lock and is
+ * read without, since a present can hold the lock while a thread needs the size for an input */
+static UINT64 mode_pixels;
+
 
 static void ratio_size( UINT ratio, SIZE *size )
 {
@@ -62,12 +66,20 @@ void iosdrv_get_mode_size( SIZE *size )
 
 SIZE iosdrv_monitor_size(void)
 {
+    UINT64 pixels = __atomic_load_n( &mode_pixels, __ATOMIC_SEQ_CST );
+    SIZE size = { pixels >> 32, (UINT)pixels };
+
+    return size;
+}
+
+/* The mode or the screen's size changed. The cursor scales from the mode's pixels to the layer. Lock held. */
+static void update_mode_size(void)
+{
     SIZE size;
 
-    iosdrv_lock();
     iosdrv_get_mode_size( &size );
-    iosdrv_unlock();
-    return size;
+    __atomic_store_n( &mode_pixels, ((UINT64)size.cx << 32) | (UINT)size.cy, __ATOMIC_SEQ_CST );
+    iosdrv_cursor_set_mode( size.cx, size.cy );
 }
 
 
@@ -75,7 +87,6 @@ SIZE iosdrv_monitor_size(void)
 static void set_display( const pp_wine_display_t *new_display )
 {
     UINT old_frequency = lround( display.refresh_rate );
-    SIZE size;
 
     if (new_display->serial < display.serial) return;
 
@@ -93,9 +104,7 @@ static void set_display( const pp_wine_display_t *new_display )
         display.serial = new_display->serial;
     }
     display.struct_size = sizeof(display);
-    /* the cursor scales from the mode's pixels to the layer */
-    iosdrv_get_mode_size( &size );
-    iosdrv_cursor_set_mode( size.cx, size.cy );
+    update_mode_size();
     iosdrv_layer_set( display.layer );
 }
 
@@ -206,7 +215,7 @@ LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HW
         ratio_size( i, &size );
         if (size.cx != displays->dmPelsWidth || size.cy != displays->dmPelsHeight) continue;
         current_ratio = i;
-        iosdrv_cursor_set_mode( size.cx, size.cy );
+        update_mode_size();
         if (displays->dmFields & DM_DISPLAYFREQUENCY && displays->dmDisplayFrequency > 1)
             current_frequency = displays->dmDisplayFrequency;
         ret = DISP_CHANGE_SUCCESSFUL;
@@ -215,7 +224,11 @@ LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HW
     iosdrv_unlock();
 
     /* in single-process mode, the desktop window has no procedure that would do it */
-    if (ret == DISP_CHANGE_SUCCESSFUL) iosdrv_set_desktop_size( size );
+    if (ret == DISP_CHANGE_SUCCESSFUL)
+    {
+        iosdrv_set_desktop_size( size );
+        iosdrv_look_for_cursor();
+    }
 
     TRACE( "%ux%u -> %d\n", (int)displays->dmPelsWidth, (int)displays->dmPelsHeight, (int)ret );
     return ret;

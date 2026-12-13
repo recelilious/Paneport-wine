@@ -39,17 +39,19 @@
 WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 
 /* Each thread that has a window has a pipe, whose read end is the file descriptor of its message
- * queue on the server. The host's main thread writes a byte to each pipe when the display changes
- * or input arrives, and the threads then run iosdrv_ProcessEvents.
+ * queue on the server. The host writes a byte to each pipe when the display changes, on its main
+ * thread, or when input arrives, on the thread that submits it, and the threads then run
+ * iosdrv_ProcessEvents.
  *
  * The list has a lock of its own and not iosdrv_mutex, which a present can hold for a second while
- * the input handler runs on the host's main thread. Lock order: input_mutex (input.c), then
+ * the input handler runs on a thread of the app. Lock order: input_mutex (input.c), then
  * iosdrv_mutex, then threads_mutex, whose holder takes no other lock. */
 struct thread_data
 {
     struct list entry;
     int         read_fd;
     int         write_fd;
+    BOOL        cursor_moved;  /* the server may have moved the cursor, used by the thread alone */
 };
 
 static struct list threads = LIST_INIT( threads );  /* guarded by threads_mutex */
@@ -129,6 +131,7 @@ BOOL iosdrv_init_thread(void)
     fcntl( fds[1], F_SETNOSIGPIPE, 1 );
     data->read_fd = fds[0];
     data->write_fd = fds[1];
+    data->cursor_moved = FALSE;
 
     if (!set_queue_fd( data->read_fd ))
     {
@@ -183,6 +186,19 @@ void iosdrv_wake_threads(void)
 }
 
 
+/* After a change of the mode the server may have the cursor elsewhere, which it decides only once the
+ * driver has returned. The thread that changed the mode then looks when it next waits for messages.
+ * One without a window has no pipe, and the layer follows with the next movement. */
+void iosdrv_look_for_cursor(void)
+{
+    struct thread_data *data = get_thread_data();
+
+    if (!data) return;
+    data->cursor_moved = TRUE;
+    (void)!write( data->write_fd, "", 1 );
+}
+
+
 /* Puts the windows in order after the display changed, on the one thread that took the change. The
  * desktop window has no thread in single-process mode, so this thread does what its window
  * procedure does elsewhere. */
@@ -198,6 +214,7 @@ static void handle_display_change(void)
         iosdrv_fit_windows( old );
         NtUserMessageCall( HWND_BROADCAST, WM_DISPLAYCHANGE, 32, MAKELPARAM( size.cx, size.cy ),
                            NULL, NtUserSendNotifyMessage, FALSE );
+        iosdrv_update_cursor_position( FALSE );
     }
 
     /* a layer that has just been attached shows nothing yet */
@@ -219,6 +236,12 @@ BOOL iosdrv_ProcessEvents( DWORD mask )
     while (read( data->read_fd, buffer, sizeof(buffer) ) > 0) /* nothing */;
 
     if (iosdrv_take_display_change()) handle_display_change();
+
+    if (data->cursor_moved)
+    {
+        data->cursor_moved = FALSE;
+        iosdrv_update_cursor_position( FALSE );
+    }
 
     /* after the pipe was emptied, so that a wake that comes meanwhile is not lost */
     iosdrv_process_input();

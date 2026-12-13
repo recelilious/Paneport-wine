@@ -76,13 +76,14 @@ extern void iosdrv_report_present(void);
 /* event.c */
 extern BOOL iosdrv_init_thread(void);
 extern void iosdrv_wake_threads(void);  /* on any thread of the host; takes the list's own lock */
+extern void iosdrv_look_for_cursor(void);
 
 /* input.c */
 extern BOOL iosdrv_init_input(void);
 extern void iosdrv_process_input(void);  /* on a thread that has a window, without a lock */
 
 /* cursor.c */
-extern void iosdrv_update_cursor_position(void);
+extern void iosdrv_update_cursor_position( BOOL reveal );  /* without a lock */
 
 /* window.c */
 extern void iosdrv_compose(void);       /* lock held, and given up while it waits for the GPU */
@@ -102,12 +103,14 @@ extern unsigned int iosdrv_layer_changed(void);
 extern void iosdrv_layer_wait(void);
 
 /* cursor_ios.m: the image functions need no lock, the rest has it held; the cursor is a sublayer of
- * the layer, which iosdrv_layer_set hands over on the host's main thread */
+ * the layer, which iosdrv_layer_set hands over on the host's main thread, or at the start on the
+ * thread that loads the driver */
 extern void *iosdrv_cursor_image_create( const void *bgra, UINT width, UINT height );
 extern void iosdrv_cursor_image_release( void *image );
 extern void iosdrv_cursor_set_image( void *image, int hot_x, int hot_y, UINT width, UINT height );
 extern void iosdrv_cursor_move( int x, int y );
 extern void iosdrv_cursor_reveal(void);
+extern void iosdrv_cursor_refresh(void);
 extern void iosdrv_cursor_set_mode( UINT width, UINT height );
 extern void iosdrv_cursor_set_layer( void *layer );
 
