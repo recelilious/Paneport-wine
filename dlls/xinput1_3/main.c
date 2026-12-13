@@ -128,6 +128,23 @@ static BOOL get_current_state(UINT index, XINPUT_STATE *state)
 static LONG bridge_mode;   /* 0 until asked, 1 with the bridge, 2 without it */
 static LONG bridge_enabled = TRUE;
 
+/* Returns whether the session has Paneport's bridge, which serves the gamepads. The state says
+ * whether the slot has a controller; it is zero for an index of 4 or more. Every xinput DLL
+ * compiles this file, and win32u is there with user32, so it is looked up and not imported. */
+static BOOL get_paneport_gamepad(UINT index, struct ntuser_paneport_gamepad *state)
+{
+    static ULONG_PTR (WINAPI *pNtUserCallTwoParam)(ULONG_PTR arg1, ULONG_PTR arg2, ULONG code);
+
+    if (!pNtUserCallTwoParam)
+        pNtUserCallTwoParam = (void *)GetProcAddress(GetModuleHandleW(L"win32u.dll"), "NtUserCallTwoParam");
+    if (!pNtUserCallTwoParam)
+    {
+        memset(state, 0, sizeof(*state));
+        return FALSE;
+    }
+    return pNtUserCallTwoParam(index, (ULONG_PTR)state, NtUserCallTwoParam_GetPaneportGamepad);
+}
+
 static BOOL use_bridge(void)
 {
     struct ntuser_paneport_gamepad pad;
@@ -135,7 +152,7 @@ static BOOL use_bridge(void)
 
     if (!mode)
     {
-        mode = NtUserGetPaneportGamepad(0, &pad) ? 1 : 2;
+        mode = get_paneport_gamepad(0, &pad) ? 1 : 2;
         InterlockedExchange(&bridge_mode, mode);
     }
     return mode == 1;
@@ -148,7 +165,7 @@ static DWORD bridge_slot_status(DWORD index, struct ntuser_paneport_gamepad *pad
 
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
     if (!pad) pad = &slot;
-    NtUserGetPaneportGamepad(index, pad);
+    get_paneport_gamepad(index, pad);
     return pad->connected ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
 }
 

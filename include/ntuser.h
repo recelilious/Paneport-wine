@@ -1305,13 +1305,6 @@ struct ntuser_paneport_gamepad
 };
 C_ASSERT( sizeof(struct ntuser_paneport_gamepad) == 20 );
 
-/* Returns whether the session has Paneport's bridge, which serves the gamepads. The state says
- * whether the slot has a controller; it is zero for an index of 4 or more. */
-static inline BOOL NtUserGetPaneportGamepad( UINT index, struct ntuser_paneport_gamepad *state )
-{
-    return NtUserCallTwoParam( index, (ULONG_PTR)state, NtUserCallTwoParam_GetPaneportGamepad );
-}
-
 /* NtUserCallHwnd codes, not compatible with Windows */
 enum
 {
