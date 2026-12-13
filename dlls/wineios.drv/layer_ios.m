@@ -44,6 +44,7 @@ unsigned int iosdrv_layer_state(void);
 unsigned int iosdrv_layer_changed(void);
 void iosdrv_layer_wait(void);
 void iosdrv_wait_presents(void);
+void iosdrv_cursor_set_layer( void *layer );
 
 static CAMetalLayer *layer;
 static id<MTLCommandQueue> queue;
@@ -64,6 +65,8 @@ void iosdrv_layer_set( void *new_layer )
     if (new_layer == layer) return;
     @autoreleasepool
     {
+        /* the cursor is a sublayer of the layer that the host takes back, so it leaves first */
+        iosdrv_cursor_set_layer( NULL );
         /* no thread takes the old layer while the wait for the swapchain gives the lock up */
         layer = nil;
         state++;
@@ -73,6 +76,7 @@ void iosdrv_layer_set( void *new_layer )
         last_present = nil;
         [old_layer release];
         layer = [(CAMetalLayer *)new_layer retain];
+        iosdrv_cursor_set_layer( layer );
     }
 }
 

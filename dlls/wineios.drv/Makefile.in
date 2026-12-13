@@ -17,9 +17,12 @@ UNIX_LIBS    = \
 VER_FILEDESCRIPTION_STR = "Wine display driver for Paneport"
 
 SOURCES = \
+	cursor.c \
+	cursor_ios.m \
 	display.c \
 	dllmain.c \
 	event.c \
+	input.c \
 	iosdrv_main.c \
 	layer_ios.m \
 	metal_ios.m \

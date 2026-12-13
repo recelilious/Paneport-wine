@@ -75,6 +75,7 @@ SIZE iosdrv_monitor_size(void)
 static void set_display( const pp_wine_display_t *new_display )
 {
     UINT old_frequency = lround( display.refresh_rate );
+    SIZE size;
 
     if (new_display->serial < display.serial) return;
 
@@ -92,6 +93,9 @@ static void set_display( const pp_wine_display_t *new_display )
         display.serial = new_display->serial;
     }
     display.struct_size = sizeof(display);
+    /* the cursor scales from the mode's pixels to the layer */
+    iosdrv_get_mode_size( &size );
+    iosdrv_cursor_set_mode( size.cx, size.cy );
     iosdrv_layer_set( display.layer );
 }
 
@@ -202,6 +206,7 @@ LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HW
         ratio_size( i, &size );
         if (size.cx != displays->dmPelsWidth || size.cy != displays->dmPelsHeight) continue;
         current_ratio = i;
+        iosdrv_cursor_set_mode( size.cx, size.cy );
         if (displays->dmFields & DM_DISPLAYFREQUENCY && displays->dmDisplayFrequency > 1)
             current_frequency = displays->dmDisplayFrequency;
         ret = DISP_CHANGE_SUCCESSFUL;

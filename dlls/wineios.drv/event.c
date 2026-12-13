@@ -39,8 +39,12 @@
 WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 
 /* Each thread that has a window has a pipe, whose read end is the file descriptor of its message
- * queue on the server. The host's main thread writes a byte to each pipe when the display changes,
- * and the threads then run iosdrv_ProcessEvents. Input (M6.1) wakes them the same way. */
+ * queue on the server. The host's main thread writes a byte to each pipe when the display changes
+ * or input arrives, and the threads then run iosdrv_ProcessEvents.
+ *
+ * The list has a lock of its own and not iosdrv_mutex, which a present can hold for a second while
+ * the input handler runs on the host's main thread. Lock order: input_mutex (input.c), then
+ * iosdrv_mutex, then threads_mutex, whose holder takes no other lock. */
 struct thread_data
 {
     struct list entry;
@@ -48,9 +52,30 @@ struct thread_data
     int         write_fd;
 };
 
-static struct list threads = LIST_INIT( threads );  /* guarded by iosdrv_mutex */
+static struct list threads = LIST_INIT( threads );  /* guarded by threads_mutex */
+static pthread_mutex_t threads_mutex = PTHREAD_MUTEX_INITIALIZER;
+static sigset_t threads_set;  /* the mask of the thread that holds the lock, guarded by it */
 static pthread_key_t thread_data_key;
 static pthread_once_t thread_data_once = PTHREAD_ONCE_INIT;
+
+/* Thread control ends and suspends a guest thread with a signal, which must not come while it
+ * holds the lock: the host's main thread takes it too. */
+static void threads_lock(void)
+{
+    sigset_t old_set;
+
+    iosdrv_block_signals( &old_set );
+    pthread_mutex_lock( &threads_mutex );
+    threads_set = old_set;
+}
+
+static void threads_unlock(void)
+{
+    sigset_t old_set = threads_set;
+
+    pthread_mutex_unlock( &threads_mutex );
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+}
 
 static void create_thread_data_key(void)
 {
@@ -83,6 +108,7 @@ static BOOL set_queue_fd( int fd )
 
 BOOL iosdrv_init_thread(void)
 {
+    static LONG repeat_set;
     struct thread_data *data = get_thread_data();
     int i, fds[2];
 
@@ -114,9 +140,16 @@ BOOL iosdrv_init_thread(void)
     }
 
     pthread_setspecific( thread_data_key, data );
-    iosdrv_lock();
+    threads_lock();
     list_add_tail( &threads, &data->entry );
-    iosdrv_unlock();
+    threads_unlock();
+
+    /* the host sends one event per press, so the server makes the repeats of a held key */
+    if (!InterlockedExchange( &repeat_set, 1 ))
+        NtUserCallOneParam( TRUE, NtUserCallOneParam_SetKeyboardAutoRepeat );
+
+    /* the host wakes the threads once per drain, and may have done so while none had a pipe */
+    (void)!write( data->write_fd, "", 1 );
     return TRUE;
 }
 
@@ -129,9 +162,9 @@ void iosdrv_ThreadDetach(void)
     struct thread_data *data = get_thread_data();
 
     if (!data) return;
-    iosdrv_lock();
+    threads_lock();
     list_remove( &data->entry );
-    iosdrv_unlock();
+    threads_unlock();
     close( data->read_fd );
     close( data->write_fd );
     free( data );
@@ -144,7 +177,9 @@ void iosdrv_wake_threads(void)
     struct thread_data *data;
 
     /* a full pipe already wakes its thread */
+    threads_lock();
     LIST_FOR_EACH_ENTRY( data, &threads, struct thread_data, entry ) (void)!write( data->write_fd, "", 1 );
+    threads_unlock();
 }
 
 
@@ -184,6 +219,9 @@ BOOL iosdrv_ProcessEvents( DWORD mask )
     while (read( data->read_fd, buffer, sizeof(buffer) ) > 0) /* nothing */;
 
     if (iosdrv_take_display_change()) handle_display_change();
+
+    /* after the pipe was emptied, so that a wake that comes meanwhile is not lost */
+    iosdrv_process_input();
 
     /* the pipe is empty, so the server may wait for it again */
     return TRUE;

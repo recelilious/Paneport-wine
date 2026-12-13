@@ -4,6 +4,7 @@
  * Copyright 1994 Alexandre Julliard
  * Copyright 2019 Zhiyi Zhang for CodeWeavers
  * Copyright 2021 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-13: has the call that reads a gamepad slot of the host's bridge.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -35,6 +36,7 @@
 #include "d3dkmdt.h"
 #include "wine/wingdi16.h"
 #include "wine/server.h"
+#include "wine/unix_paneport.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(system);
 
@@ -7695,6 +7697,32 @@ ULONG_PTR WINAPI NtUserCallOneParam( ULONG_PTR arg, ULONG code )
     }
 }
 
+/* Paneport's single-process mode serves XInput from the host's bridge, which keeps the newest
+ * state of each player slot and lets any thread read it without a lock or a signal mask. */
+static BOOL get_paneport_gamepad( UINT index, struct ntuser_paneport_gamepad *state )
+{
+    const pp_wine_bridge_t *bridge = __wine_paneport_get_bridge();
+    pp_wine_gamepad_t gamepad = { sizeof(gamepad) };
+
+    if (!bridge) return FALSE;
+    if (!state) return TRUE;
+
+    memset( state, 0, sizeof(*state) );
+    if (index >= PP_WINE_GAMEPAD_SLOTS || bridge->get_gamepad( index, &gamepad ) || !gamepad.connected)
+        return TRUE;
+
+    state->packet        = gamepad.packet;
+    state->connected     = 1;
+    state->buttons       = gamepad.buttons;
+    state->left_trigger  = gamepad.left_trigger;
+    state->right_trigger = gamepad.right_trigger;
+    state->left_x        = gamepad.left_x;
+    state->left_y        = gamepad.left_y;
+    state->right_x       = gamepad.right_x;
+    state->right_y       = gamepad.right_y;
+    return TRUE;
+}
+
 /***********************************************************************
  *	     NtUserCallTwoParam    (win32u.@)
  */
@@ -7732,6 +7760,9 @@ ULONG_PTR WINAPI NtUserCallTwoParam( ULONG_PTR arg1, ULONG_PTR arg2, ULONG code 
     case NtUserCallTwoParam_GetVirtualScreenRect:
         *(RECT *)arg1 = get_virtual_screen_rect( no_dpi, arg2 );
         return 1;
+
+    case NtUserCallTwoParam_GetPaneportGamepad:
+        return get_paneport_gamepad( arg1, (struct ntuser_paneport_gamepad *)arg2 );
 
     /* temporary exports */
     case NtUserAllocWinProc:

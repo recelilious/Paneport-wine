@@ -54,9 +54,9 @@ enum iosdrv_window_messages
     WM_IOSDRV_FIT_MONITOR = WM_WINE_FIRST_DRIVER_MSG,  /* covers the monitor again after a resize */
 };
 
-/* The one lock of the driver. It guards the display, the window list, the thread list and the
- * layer. The host's main thread takes it in the display handler, so no thread waits for the main
- * thread, calls win32u or calls the server while it holds it. */
+/* The main lock of the driver. It guards the display, the window list, the layer and the cursor.
+ * The host's main thread takes it in the display handler, so no thread waits for the main thread,
+ * calls win32u or calls the server while it holds it. */
 extern pthread_mutex_t iosdrv_mutex;
 
 /* Every thread takes the lock with these. Thread control ends and suspends a guest thread through
@@ -75,7 +75,14 @@ extern void iosdrv_report_present(void);
 
 /* event.c */
 extern BOOL iosdrv_init_thread(void);
-extern void iosdrv_wake_threads(void);  /* lock held, on any thread of the host */
+extern void iosdrv_wake_threads(void);  /* on any thread of the host; takes the list's own lock */
+
+/* input.c */
+extern BOOL iosdrv_init_input(void);
+extern void iosdrv_process_input(void);  /* on a thread that has a window, without a lock */
+
+/* cursor.c */
+extern void iosdrv_update_cursor_position(void);
 
 /* window.c */
 extern void iosdrv_compose(void);       /* lock held, and given up while it waits for the GPU */
@@ -94,6 +101,16 @@ extern unsigned int iosdrv_layer_state(void);
 extern unsigned int iosdrv_layer_changed(void);
 extern void iosdrv_layer_wait(void);
 
+/* cursor_ios.m: the image functions need no lock, the rest has it held; the cursor is a sublayer of
+ * the layer, which iosdrv_layer_set hands over on the host's main thread */
+extern void *iosdrv_cursor_image_create( const void *bgra, UINT width, UINT height );
+extern void iosdrv_cursor_image_release( void *image );
+extern void iosdrv_cursor_set_image( void *image, int hot_x, int hot_y, UINT width, UINT height );
+extern void iosdrv_cursor_move( int x, int y );
+extern void iosdrv_cursor_reveal(void);
+extern void iosdrv_cursor_set_mode( UINT width, UINT height );
+extern void iosdrv_cursor_set_layer( void *layer );
+
 /* metal_ios.m, lock held */
 extern BOOL iosdrv_view_has_layer(void);
 extern void iosdrv_wait_presents(void);
@@ -111,6 +128,9 @@ extern void iosdrv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hi
                                      const struct window_rects *new_rects, struct window_surface *surface );
 extern BOOL iosdrv_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect,
                                         struct window_surface **surface );
+extern void iosdrv_SetCursor( HWND hwnd, HCURSOR cursor );
+extern BOOL iosdrv_SetCursorPos( INT x, INT y );
+extern void iosdrv_DestroyCursorIcon( HCURSOR cursor );
 extern void iosdrv_ThreadDetach(void);
 
 #endif /* __WINE_IOSDRV_H */

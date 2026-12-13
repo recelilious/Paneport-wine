@@ -78,8 +78,8 @@ int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline )
 }
 
 
-/* Input (M6.1 of Paneport) adds the keyboard, mouse and cursor entries. win32u's null driver
- * stands in for every entry that is missing. */
+/* win32u's null driver stands in for every entry that is missing: the keyboard has none, since the
+ * US tables of win32u serve it, and input reaches the server through NtUserSendHardwareInput. */
 static const struct user_driver_funcs iosdrv_funcs =
 {
     .dc_funcs.priority = GDI_PRIORITY_GRAPHICS_DRV,
@@ -88,6 +88,9 @@ static const struct user_driver_funcs iosdrv_funcs =
     .pUpdateDisplayDevices = iosdrv_UpdateDisplayDevices,
     .pCreateWindow = iosdrv_CreateWindow,
     .pDestroyWindow = iosdrv_DestroyWindow,
+    .pDestroyCursorIcon = iosdrv_DestroyCursorIcon,
+    .pSetCursor = iosdrv_SetCursor,
+    .pSetCursorPos = iosdrv_SetCursorPos,
     .pProcessEvents = iosdrv_ProcessEvents,
     .pSetDesktopWindow = iosdrv_SetDesktopWindow,
     .pWindowMessage = iosdrv_WindowMessage,
@@ -100,6 +103,8 @@ static const struct user_driver_funcs iosdrv_funcs =
 static NTSTATUS iosdrv_init( void *arg )
 {
     if (!iosdrv_init_display()) return STATUS_DEVICE_NOT_READY;
+    /* a session without input still shows its windows */
+    iosdrv_init_input();
     __wine_set_user_driver( &iosdrv_funcs, WINE_GDI_DRIVER_VERSION );
     return STATUS_SUCCESS;
 }

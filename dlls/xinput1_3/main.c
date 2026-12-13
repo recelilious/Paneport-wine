@@ -3,6 +3,7 @@
  * Copyright 2008 Andrew Fenn
  * Copyright 2018 Aric Stewart
  * Copyright 2021 Rémi Bernon for CodeWeavers
+ * Changed for Paneport on 2026-12-13: in single-process mode, reads the gamepads from the host's bridge instead of HID devices.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -32,6 +33,7 @@
 #include "wingdi.h"
 #include "winnls.h"
 #include "winternl.h"
+#include "ntuser.h"
 
 #include "dbt.h"
 #include "setupapi.h"
@@ -119,6 +121,77 @@ static BOOL get_current_state(UINT index, XINPUT_STATE *state)
     ReleaseSRWLockShared(&state_lock);
 
     return state->dwPacketNumber;
+}
+
+/* Paneport's single-process mode has no HID devices: win32u reads the gamepads from the host's
+ * bridge, and the HID search and its update thread never start. */
+static LONG bridge_mode;   /* 0 until asked, 1 with the bridge, 2 without it */
+static LONG bridge_enabled = TRUE;
+
+static BOOL use_bridge(void)
+{
+    struct ntuser_paneport_gamepad pad;
+    LONG mode = InterlockedCompareExchange(&bridge_mode, 0, 0);
+
+    if (!mode)
+    {
+        mode = NtUserGetPaneportGamepad(0, &pad) ? 1 : 2;
+        InterlockedExchange(&bridge_mode, mode);
+    }
+    return mode == 1;
+}
+
+/* ERROR_SUCCESS for a slot that has a controller */
+static DWORD bridge_slot_status(DWORD index, struct ntuser_paneport_gamepad *pad)
+{
+    struct ntuser_paneport_gamepad slot;
+
+    if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+    if (!pad) pad = &slot;
+    NtUserGetPaneportGamepad(index, pad);
+    return pad->connected ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
+}
+
+static DWORD bridge_get_state(DWORD index, XINPUT_STATE *state)
+{
+    struct ntuser_paneport_gamepad pad;
+    DWORD ret = bridge_slot_status(index, &pad);
+
+    if (ret) return ret;
+
+    memset(state, 0, sizeof(*state));
+    state->dwPacketNumber = pad.packet;
+    /* XInputEnable(FALSE) leaves every controller at rest */
+    if (!bridge_enabled) return ERROR_SUCCESS;
+    state->Gamepad.wButtons = pad.buttons;
+    state->Gamepad.bLeftTrigger = pad.left_trigger;
+    state->Gamepad.bRightTrigger = pad.right_trigger;
+    state->Gamepad.sThumbLX = pad.left_x;
+    state->Gamepad.sThumbLY = pad.left_y;
+    state->Gamepad.sThumbRX = pad.right_x;
+    state->Gamepad.sThumbRY = pad.right_y;
+    return ERROR_SUCCESS;
+}
+
+/* A gamepad with every button and axis, as Windows reports one, and no vibration */
+static DWORD bridge_get_capabilities(DWORD index, XINPUT_CAPABILITIES_EX *caps)
+{
+    DWORD ret = bridge_slot_status(index, NULL);
+
+    if (ret) return ret;
+    if (!caps) return ERROR_BAD_ARGUMENTS;
+
+    memset(caps, 0, sizeof(*caps));
+    caps->Capabilities.Type = XINPUT_DEVTYPE_GAMEPAD;
+    caps->Capabilities.SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
+    caps->Capabilities.Gamepad.wButtons = 0xffff;
+    caps->Capabilities.Gamepad.bLeftTrigger = 0xff;
+    caps->Capabilities.Gamepad.bRightTrigger = 0xff;
+    caps->Capabilities.Gamepad.sThumbLX = (SHORT)0xffc0;
+    caps->Capabilities.Gamepad.sThumbLY = (SHORT)0xffc0;
+    caps->Capabilities.Gamepad.sThumbRX = (SHORT)0xffc0;
+    caps->Capabilities.Gamepad.sThumbRY = (SHORT)0xffc0;
+    return ERROR_SUCCESS;
 }
 
 static void check_value_caps(struct xinput_controller *controller, USHORT usage, HIDP_VALUE_CAPS *caps)
@@ -813,6 +886,12 @@ void WINAPI DECLSPEC_HOTPATCH XInputEnable(BOOL enable)
 
     TRACE("enable %d.\n", enable);
 
+    if (use_bridge())
+    {
+        InterlockedExchange(&bridge_enabled, enable);
+        return;
+    }
+
     /* Setting to false will stop messages from XInputSetState being sent
     to the controllers. Setting to true will send the last vibration
     value (sent to XInputSetState) to the controller and allow messages to
@@ -834,6 +913,8 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputSetState(DWORD index, XINPUT_VIBRATION *vib
     DWORD ret;
 
     TRACE("index %lu, vibration %p.\n", index, vibration);
+
+    if (use_bridge()) return bridge_slot_status(index, NULL);
 
     start_update_thread();
 
@@ -857,6 +938,7 @@ static DWORD xinput_get_state(DWORD index, XINPUT_STATE *state)
     DWORD ret;
 
     if (!state) return ERROR_BAD_ARGUMENTS;
+    if (use_bridge()) return bridge_get_state(index, state);
 
     start_update_thread();
 
@@ -1129,6 +1211,12 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetDSoundAudioDeviceGuids(DWORD index, GUID
 
     if (index >= XUSER_MAX_COUNT || !render_guid || !capture_guid) return ERROR_BAD_ARGUMENTS;
 
+    if (use_bridge())
+    {
+        ret = bridge_slot_status(index, NULL);
+        return ret ? ret : ERROR_NOT_SUPPORTED;
+    }
+
     EnterCriticalSection(&xinput_cs);
     ret = controllers[index].device ? ERROR_NOT_SUPPORTED : ERROR_DEVICE_NOT_CONNECTED;
     LeaveCriticalSection(&xinput_cs);
@@ -1145,6 +1233,12 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetBatteryInformation(DWORD index, BYTE typ
 
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
 
+    if (use_bridge())
+    {
+        ret = bridge_slot_status(index, NULL);
+        return ret ? ret : ERROR_NOT_SUPPORTED;
+    }
+
     EnterCriticalSection(&xinput_cs);
     ret = controllers[index].device ? ERROR_NOT_SUPPORTED : ERROR_DEVICE_NOT_CONNECTED;
     LeaveCriticalSection(&xinput_cs);
@@ -1158,6 +1252,8 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
     DWORD ret = ERROR_SUCCESS;
 
     TRACE("unk %lu, index %lu, flags %#lx, capabilities %p.\n", unk, index, flags, caps);
+
+    if (use_bridge()) return bridge_get_capabilities(index, caps);
 
     start_update_thread();
 

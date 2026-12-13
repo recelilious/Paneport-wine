@@ -1,5 +1,6 @@
+# Changed for Paneport on 2026-12-13: imports win32u, whose call reads the gamepads of the host's bridge.
 MODULE    = xinput1_4.dll
-IMPORTS   = hid setupapi advapi32 user32
+IMPORTS   = hid setupapi advapi32 user32 win32u
 PARENTSRC = ../xinput1_3
 
 VER_FILEDESCRIPTION_STR = "Wine Common Controller API"

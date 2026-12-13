@@ -1,0 +1,366 @@
+/*
+ * iOS driver for Paneport: keyboard and mouse input
+ *
+ * Copyright 2026 recelilious and the Paneport contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ *
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+#if 0
+#pragma makedep unix
+#endif
+
+#include "config.h"
+
+#include <string.h>
+
+#include "iosdrv.h"
+#include "wine/unix_paneport.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
+WINE_DECLARE_DEBUG_CHANNEL(key);
+
+/* The host's queue of keys and mouse events (input.md section 3). Its handler wakes the threads
+ * that have a window, and the first of them drains the queue and sends what it took to the server.
+ *
+ * Locks: input_mutex is taken first, and iosdrv_mutex (through the cursor and the monitor's size)
+ * and the pipes' lock of event.c under it. The input handler takes only the last one: it runs on
+ * the host's main thread, which must not wait for a present that holds iosdrv_mutex. */
+static const pp_wine_bridge_t *bridge;
+static pthread_mutex_t input_mutex = PTHREAD_MUTEX_INITIALIZER;
+static sigset_t input_set;   /* the mask of the thread that holds input_mutex, guarded by it */
+static int drain_wanted;     /* a thread wants the queue looked at again, atomic */
+
+/* held down now, guarded by input_mutex: the driver releases them when events were lost */
+static BYTE keys_down[256];  /* by usage on HID page 7 */
+static BYTE buttons_down;    /* by button 1 to 5, in bits 0 to 4 */
+
+
+/* The keys of HID usage page 7 on a US keyboard. A scan code of Wine's form: the low byte is the
+ * code, bit 8 stands for the 0xe0 prefix and bit 9 for 0xe1, as win32u's tables list them. As on
+ * Windows, NumLock is 0x45 and Pause is the sequence 0xe1 0x1d, whose message carries 0x45 once
+ * win32u mapped it; Print Screen is 0xe0 0x37, and the right shift key is 0x36, which win32u marks
+ * as extended itself. The keypad's keys have the code of the navigation key that they share, and
+ * the server makes numbers of them while NumLock is on. The virtual key is for the trace: the
+ * server gets the scan code, and win32u resolves the virtual key with the thread's layout, as
+ * for a keyboard. A usage that is not here sends nothing. */
+struct key_info
+{
+    USHORT scan;
+    BYTE   vkey;
+};
+
+#define K(usage, scan, vkey) [usage] = { scan, vkey }
+
+static const struct key_info key_table[0xe8] =
+{
+    K( 0x04, 0x01e, 'A' ), K( 0x05, 0x030, 'B' ), K( 0x06, 0x02e, 'C' ), K( 0x07, 0x020, 'D' ),
+    K( 0x08, 0x012, 'E' ), K( 0x09, 0x021, 'F' ), K( 0x0a, 0x022, 'G' ), K( 0x0b, 0x023, 'H' ),
+    K( 0x0c, 0x017, 'I' ), K( 0x0d, 0x024, 'J' ), K( 0x0e, 0x025, 'K' ), K( 0x0f, 0x026, 'L' ),
+    K( 0x10, 0x032, 'M' ), K( 0x11, 0x031, 'N' ), K( 0x12, 0x018, 'O' ), K( 0x13, 0x019, 'P' ),
+    K( 0x14, 0x010, 'Q' ), K( 0x15, 0x013, 'R' ), K( 0x16, 0x01f, 'S' ), K( 0x17, 0x014, 'T' ),
+    K( 0x18, 0x016, 'U' ), K( 0x19, 0x02f, 'V' ), K( 0x1a, 0x011, 'W' ), K( 0x1b, 0x02d, 'X' ),
+    K( 0x1c, 0x015, 'Y' ), K( 0x1d, 0x02c, 'Z' ),
+
+    K( 0x1e, 0x002, '1' ), K( 0x1f, 0x003, '2' ), K( 0x20, 0x004, '3' ), K( 0x21, 0x005, '4' ),
+    K( 0x22, 0x006, '5' ), K( 0x23, 0x007, '6' ), K( 0x24, 0x008, '7' ), K( 0x25, 0x009, '8' ),
+    K( 0x26, 0x00a, '9' ), K( 0x27, 0x00b, '0' ),
+
+    K( 0x28, 0x01c, VK_RETURN ),     K( 0x29, 0x001, VK_ESCAPE ),     K( 0x2a, 0x00e, VK_BACK ),
+    K( 0x2b, 0x00f, VK_TAB ),        K( 0x2c, 0x039, VK_SPACE ),      K( 0x2d, 0x00c, VK_OEM_MINUS ),
+    K( 0x2e, 0x00d, VK_OEM_PLUS ),   K( 0x2f, 0x01a, VK_OEM_4 ),      K( 0x30, 0x01b, VK_OEM_6 ),
+    K( 0x31, 0x02b, VK_OEM_5 ),      K( 0x32, 0x02b, VK_OEM_5 ),      K( 0x33, 0x027, VK_OEM_1 ),
+    K( 0x34, 0x028, VK_OEM_7 ),      K( 0x35, 0x029, VK_OEM_3 ),      K( 0x36, 0x033, VK_OEM_COMMA ),
+    K( 0x37, 0x034, VK_OEM_PERIOD ), K( 0x38, 0x035, VK_OEM_2 ),      K( 0x39, 0x03a, VK_CAPITAL ),
+
+    K( 0x3a, 0x03b, VK_F1 ),  K( 0x3b, 0x03c, VK_F2 ),  K( 0x3c, 0x03d, VK_F3 ),  K( 0x3d, 0x03e, VK_F4 ),
+    K( 0x3e, 0x03f, VK_F5 ),  K( 0x3f, 0x040, VK_F6 ),  K( 0x40, 0x041, VK_F7 ),  K( 0x41, 0x042, VK_F8 ),
+    K( 0x42, 0x043, VK_F9 ),  K( 0x43, 0x044, VK_F10 ), K( 0x44, 0x057, VK_F11 ), K( 0x45, 0x058, VK_F12 ),
+
+    K( 0x46, 0x137, VK_SNAPSHOT ), K( 0x47, 0x046, VK_SCROLL ),    K( 0x48, 0x21d, VK_PAUSE ),
+    K( 0x49, 0x152, VK_INSERT ),   K( 0x4a, 0x147, VK_HOME ),      K( 0x4b, 0x149, VK_PRIOR ),
+    K( 0x4c, 0x153, VK_DELETE ),   K( 0x4d, 0x14f, VK_END ),       K( 0x4e, 0x151, VK_NEXT ),
+    K( 0x4f, 0x14d, VK_RIGHT ),    K( 0x50, 0x14b, VK_LEFT ),      K( 0x51, 0x150, VK_DOWN ),
+    K( 0x52, 0x148, VK_UP ),
+
+    K( 0x53, 0x045, VK_NUMLOCK ),  K( 0x54, 0x135, VK_DIVIDE ),    K( 0x55, 0x037, VK_MULTIPLY ),
+    K( 0x56, 0x04a, VK_SUBTRACT ), K( 0x57, 0x04e, VK_ADD ),       K( 0x58, 0x11c, VK_RETURN ),
+    K( 0x59, 0x04f, VK_END ),      K( 0x5a, 0x050, VK_DOWN ),      K( 0x5b, 0x051, VK_NEXT ),
+    K( 0x5c, 0x04b, VK_LEFT ),     K( 0x5d, 0x04c, VK_CLEAR ),     K( 0x5e, 0x04d, VK_RIGHT ),
+    K( 0x5f, 0x047, VK_HOME ),     K( 0x60, 0x048, VK_UP ),        K( 0x61, 0x049, VK_PRIOR ),
+    K( 0x62, 0x052, VK_INSERT ),   K( 0x63, 0x053, VK_DELETE ),
+
+    K( 0x64, 0x056, VK_OEM_102 ),  K( 0x65, 0x15d, VK_APPS ),
+
+    K( 0x68, 0x064, VK_F13 ), K( 0x69, 0x065, VK_F14 ), K( 0x6a, 0x066, VK_F15 ), K( 0x6b, 0x067, VK_F16 ),
+    K( 0x6c, 0x068, VK_F17 ), K( 0x6d, 0x069, VK_F18 ), K( 0x6e, 0x06a, VK_F19 ), K( 0x6f, 0x06b, VK_F20 ),
+    K( 0x70, 0x06c, VK_F21 ), K( 0x71, 0x06d, VK_F22 ), K( 0x72, 0x06e, VK_F23 ), K( 0x73, 0x076, VK_F24 ),
+
+    K( 0xe0, 0x01d, VK_LCONTROL ), K( 0xe1, 0x02a, VK_LSHIFT ),   K( 0xe2, 0x038, VK_LMENU ),
+    K( 0xe3, 0x15b, VK_LWIN ),     K( 0xe4, 0x11d, VK_RCONTROL ), K( 0xe5, 0x036, VK_RSHIFT ),
+    K( 0xe6, 0x138, VK_RMENU ),    K( 0xe7, 0x15c, VK_RWIN ),
+};
+
+#undef K
+
+
+static void send_key( UINT usage, BOOL down )
+{
+    const struct key_info *info = key_table + usage;
+    INPUT input = { .type = INPUT_KEYBOARD };
+
+    if (usage >= ARRAY_SIZE(key_table) || !info->vkey) return;
+
+    TRACE_(key)( "usage %#x vkey %#x scan %#x %s\n", usage, info->vkey, info->scan, down ? "down" : "up" );
+
+    /* the form that winewayland.drv sends: with the prefix in the high byte, and the extended flag */
+    input.ki.wVk = info->vkey;
+    input.ki.wScan = (info->scan & 0x300) ? info->scan + 0xdf00 : info->scan;
+    input.ki.dwFlags = KEYEVENTF_SCANCODE;
+    if (info->scan & ~0xff) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    if (!down) input.ki.dwFlags |= KEYEVENTF_KEYUP;
+
+    /* no window: the server sends it to the foreground one. A hardware message does not wait for
+     * a low-level hook, so nothing here waits for a thread of the program. */
+    NtUserSendHardwareInput( NULL, 0, &input, 0 );
+}
+
+static void handle_key( const pp_wine_input_event_t *event )
+{
+    UINT usage = event->code;
+    BOOL down = event->state != 0;
+
+    if (usage >= ARRAY_SIZE(keys_down)) return;
+    keys_down[usage] = down;
+    send_key( usage, down );
+}
+
+
+/* Raw input wants the device's own counts, which the server only has when the sender gives them.
+ * The motion is kept by win32u until something else is sent, and sent as one message. */
+static void send_mouse( DWORD flags, int x, int y, DWORD data, const struct raw_mouse *raw )
+{
+    INPUT input = { .type = INPUT_MOUSE };
+
+    input.mi.dx = x;
+    input.mi.dy = y;
+    input.mi.mouseData = data;
+    input.mi.dwFlags = flags;
+    NtUserSendHardwareInput( NULL, SEND_HWMSG_RAWINPUT, &input, (LPARAM)raw );
+}
+
+static void handle_mouse_button( const pp_wine_input_event_t *event )
+{
+    static const DWORD down_flags[] = { MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN,
+                                        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XDOWN };
+    BOOL down = event->state != 0;
+    DWORD flags, data = 0;
+    UINT button = event->code;
+
+    if (!button || button > ARRAY_SIZE(down_flags)) return;
+    flags = down_flags[button - 1];
+    /* every up flag is the down flag shifted by one bit */
+    if (!down) flags <<= 1;
+    if (button >= 4) data = button == 4 ? XBUTTON1 : XBUTTON2;
+
+    if (down) buttons_down |= 1 << (button - 1);
+    else buttons_down &= ~(1 << (button - 1));
+    send_mouse( flags, 0, 0, data, NULL );
+}
+
+/* Returns whether a motion was sent, which has the batch end with a flush */
+static BOOL handle_mouse( const pp_wine_input_event_t *event )
+{
+    switch (event->kind)
+    {
+    case PP_WINE_INPUT_MOUSE_MOVE:
+    {
+        struct raw_mouse raw;
+
+        if (!event->x && !event->y) return FALSE;
+        raw.count = 1;
+        raw.data[0].x = event->x;
+        raw.data[0].y = event->y;
+        send_mouse( MOUSEEVENTF_MOVE, event->x, event->y, 0, &raw );
+        return TRUE;
+    }
+
+    case PP_WINE_INPUT_MOUSE_POSITION:
+    {
+        /* the server takes pixels of the monitor, which the 16-bit range of the events spans, as
+         * NtUserSendInput maps it for MOUSEEVENTF_ABSOLUTE */
+        SIZE size = iosdrv_monitor_size();
+        int x = min( max( event->x, 0 ), PP_WINE_INPUT_POSITION_MAX );
+        int y = min( max( event->y, 0 ), PP_WINE_INPUT_POSITION_MAX );
+
+        send_mouse( MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ((INT64)x * size.cx) >> 16,
+                    ((INT64)y * size.cy) >> 16, 0, NULL );
+        return TRUE;
+    }
+
+    case PP_WINE_INPUT_MOUSE_BUTTON:
+        handle_mouse_button( event );
+        return FALSE;
+
+    case PP_WINE_INPUT_MOUSE_WHEEL:
+        /* 120 per notch, as the program's messages count */
+        if (event->y) send_mouse( MOUSEEVENTF_WHEEL, 0, 0, event->y, NULL );
+        if (event->x) send_mouse( MOUSEEVENTF_HWHEEL, 0, 0, event->x, NULL );
+        return FALSE;
+    }
+    return FALSE;
+}
+
+
+/* The host dropped events, so a release may be among them: nothing may stay held down */
+static void release_all(void)
+{
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(keys_down); i++)
+    {
+        if (!keys_down[i]) continue;
+        keys_down[i] = 0;
+        send_key( i, FALSE );
+    }
+    for (i = 1; i <= 5; i++)
+    {
+        pp_wine_input_event_t event = { .struct_size = sizeof(event), .kind = PP_WINE_INPUT_MOUSE_BUTTON, .code = i };
+
+        if (buttons_down & (1 << (i - 1))) handle_mouse_button( &event );
+    }
+}
+
+/* win32u keeps a motion until something else of the mouse follows. It goes out before a key, so
+ * that the program gets both in their order, and at the end of a drain, before another thread's
+ * drain could add to it. */
+static void flush_motion( BOOL *moved )
+{
+    if (*moved) send_mouse( MOUSEEVENTF_MOVE_NOCOALESCE, 0, 0, 0, NULL );
+    *moved = FALSE;
+}
+
+/* Takes what the host has until it has nothing, with input_mutex and the signals blocked */
+static void drain_input(void)
+{
+    pp_wine_input_event_t events[64];
+    BOOL moved = FALSE, mouse = FALSE;
+    uint32_t count, lost, i;
+
+    for (;;)
+    {
+        count = lost = 0;
+        if (bridge->drain_input( events, ARRAY_SIZE(events), &count, &lost )) break;
+
+        for (i = 0; i < count && i < ARRAY_SIZE(events); i++)
+        {
+            switch (events[i].kind)
+            {
+            case PP_WINE_INPUT_KEY:
+                flush_motion( &moved );
+                handle_key( &events[i] );
+                break;
+            case PP_WINE_INPUT_MOUSE_MOVE:
+            case PP_WINE_INPUT_MOUSE_POSITION:
+                moved |= handle_mouse( &events[i] );
+                mouse = TRUE;
+                break;
+            case PP_WINE_INPUT_MOUSE_BUTTON:
+            case PP_WINE_INPUT_MOUSE_WHEEL:
+                handle_mouse( &events[i] );
+                mouse = TRUE;
+                break;
+            }
+        }
+        if (lost)
+        {
+            WARN( "the host dropped %u events\n", (unsigned int)lost );
+            release_all();
+        }
+        if (!count) break;
+    }
+
+    flush_motion( &moved );
+    if (mouse) iosdrv_update_cursor_position();
+}
+
+
+/***********************************************************************
+ *           iosdrv_process_input
+ *
+ * Runs in iosdrv_ProcessEvents, after the thread's pipe was emptied, so that a wake that comes
+ * during the drain is seen by the next call. Only one thread drains; the others leave a note and
+ * go on, since a thread that waited for the mutex could be the one that must run a hook for the
+ * drain's own thread, or the same thread again. The owner looks at the note after it unlocked, so
+ * that a note left while it ended is never lost.
+ */
+void iosdrv_process_input(void)
+{
+    sigset_t old_set;
+
+    if (!bridge) return;
+
+    __atomic_store_n( &drain_wanted, 1, __ATOMIC_SEQ_CST );
+    for (;;)
+    {
+        /* thread control ends a thread with a signal, and nobody else could then drain */
+        iosdrv_block_signals( &old_set );
+        if (pthread_mutex_trylock( &input_mutex ))
+        {
+            pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+            return;
+        }
+        input_set = old_set;
+
+        while (__atomic_exchange_n( &drain_wanted, 0, __ATOMIC_SEQ_CST )) drain_input();
+
+        old_set = input_set;
+        pthread_mutex_unlock( &input_mutex );
+        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+
+        if (!__atomic_load_n( &drain_wanted, __ATOMIC_SEQ_CST )) return;
+    }
+}
+
+
+/* The bridge's input handler, on whichever thread of the app submits input, which is no thread of
+ * Wine. It writes to the pipes and nothing else. */
+static void input_handler( void *user_data )
+{
+    iosdrv_wake_threads();
+}
+
+BOOL iosdrv_init_input(void)
+{
+    sigset_t old_set;
+    int ret;
+
+    if (!(bridge = __wine_paneport_get_bridge())) return FALSE;
+
+    /* the host takes a lock that its main thread takes too, so no thread ends inside the call */
+    iosdrv_block_signals( &old_set );
+    ret = bridge->set_input_handler( input_handler, NULL );
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+
+    if (ret)
+    {
+        ERR( "could not set the input handler, %d\n", ret );
+        bridge = NULL;
+        return FALSE;
+    }
+    return TRUE;
+}

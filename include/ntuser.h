@@ -1,5 +1,6 @@
 /*
  * Copyright 2021 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-13: has a call that reads a gamepad slot of the host's bridge.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1217,6 +1218,8 @@ enum
     NtUserCallTwoParam_GetVirtualScreenRect,
     /* temporary exports */
     NtUserAllocWinProc,
+    /* Paneport */
+    NtUserCallTwoParam_GetPaneportGamepad,
 };
 
 static inline DLGPROC NtUserGetDialogProc( DLGPROC proc, BOOL ansi )
@@ -1284,6 +1287,29 @@ static inline RECT NtUserGetVirtualScreenRect( MONITOR_DPI_TYPE type )
     RECT virtual;
     NtUserCallTwoParam( (UINT_PTR)&virtual, type, NtUserCallTwoParam_GetVirtualScreenRect );
     return virtual;
+}
+
+/* A gamepad slot of the host's bridge in XInput's units. It holds no pointer and its members are
+ * all of a fixed size, so that a 32-bit program's copy of it needs no conversion in wow64win. */
+struct ntuser_paneport_gamepad
+{
+    UINT   packet;        /* grows with each change of the slot */
+    UINT   connected;     /* 1 when a controller is in the slot; the rest is 0 otherwise */
+    USHORT buttons;       /* XINPUT_GAMEPAD_ masks */
+    BYTE   left_trigger;
+    BYTE   right_trigger;
+    SHORT  left_x;
+    SHORT  left_y;
+    SHORT  right_x;
+    SHORT  right_y;
+};
+C_ASSERT( sizeof(struct ntuser_paneport_gamepad) == 20 );
+
+/* Returns whether the session has Paneport's bridge, which serves the gamepads. The state says
+ * whether the slot has a controller; it is zero for an index of 4 or more. */
+static inline BOOL NtUserGetPaneportGamepad( UINT index, struct ntuser_paneport_gamepad *state )
+{
+    return NtUserCallTwoParam( index, (ULONG_PTR)state, NtUserCallTwoParam_GetPaneportGamepad );
 }
 
 /* NtUserCallHwnd codes, not compatible with Windows */
