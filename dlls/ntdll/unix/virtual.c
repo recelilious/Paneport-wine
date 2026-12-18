@@ -8,6 +8,7 @@
  * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no mach_vm.h and no pthread_jit_write_protect_np, places the images of the native machine in the JIT code pool, so that nothing outside it is executable, reads the host's address limit from the system, and in single-process mode reserves a bounded window of addresses instead of every free range.
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
+ * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1458,6 +1459,10 @@ static void virtual_release_address_space(void)
  * the load goes on, because the current protection is what keeps a page from being writable and
  * executable at once. A fault handler counts such a call and never logs it.
  *
+ * Code that was written through the alias is invalidated in the instruction cache by
+ * NtFlushInstructionCache, on its execute addresses, which is where FEX flushes it and where the
+ * loader flushes the native code of an image (jit_pool_flush_icache).
+ *
  * The pool is cut into granules of the allocation granularity, each with a state byte. A freed
  * range keeps its contents until it is handed out again, and is cleared through the alias
  * then, so memory that was never used stays untouched. virtual_mutex guards the state bytes.
@@ -1515,6 +1520,11 @@ static struct jit_image_slot *jit_image_slots;
 static unsigned int jit_image_slot_count;
 static unsigned int jit_image_slot_capacity;
 static struct wine_jit_pool_stats jit_pool_stats;
+
+/* The flushes of the instruction cache that NtFlushInstructionCache made, and the bytes that
+ * they covered. Any thread may flush at any time without a lock, so they are atomic. */
+static LONGLONG jit_pool_icache_flushes;
+static LONGLONG jit_pool_icache_flush_bytes;
 
 
 /***********************************************************************
@@ -1617,6 +1627,8 @@ BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned 
 void virtual_get_jit_pool_stats( struct wine_jit_pool_stats *stats )
 {
     *stats = jit_pool_stats;
+    stats->icache_flushes = ReadNoFence64( &jit_pool_icache_flushes );
+    stats->icache_flush_bytes = ReadNoFence64( &jit_pool_icache_flush_bytes );
 }
 
 
@@ -1788,6 +1800,170 @@ static void *jit_pool_write_address( const void *addr, size_t size )
     if (!region) return NULL;
     return region->write + ((const char *)addr - region->exec);
 }
+
+
+#if defined(__APPLE__) && defined(__aarch64__)
+
+/***********************************************************************
+ *           jit_pool_exec_address
+ *
+ * The execute address of an address that lies in either view of a pool region, the executable
+ * view or the writable alias, and the region, or NULL when it lies in neither. *room is how
+ * many bytes of the region's views follow the address, so that the caller keeps inside them.
+ * It is the inverse of jit_pool_write_address, and takes no lock: the regions never change
+ * once the pool is taken over, and the caller may be any thread.
+ */
+static char *jit_pool_exec_address( const char *addr, struct jit_pool_region **region, size_t *room )
+{
+    unsigned int i;
+
+    for (i = 0; i < jit_pool_count; i++)
+    {
+        struct jit_pool_region *r = &jit_pool[i];
+        size_t region_size = r->granules << JIT_POOL_GRANULE_SHIFT;
+
+        if (addr >= r->exec && (size_t)(addr - r->exec) < region_size)
+        {
+            *region = r;
+            *room = region_size - (addr - r->exec);
+            return (char *)addr;
+        }
+        if (addr >= r->write && (size_t)(addr - r->write) < region_size)
+        {
+            *region = r;
+            *room = region_size - (addr - r->write);
+            return r->exec + (addr - r->write);
+        }
+    }
+    return NULL;
+}
+
+
+/***********************************************************************
+ *           jit_pool_flush_icache
+ *
+ * Invalidate the instruction cache for the code that a range holds in the JIT code pool, on
+ * the execute addresses: a range given in the writable alias is moved to the executable view
+ * first, since the cache is invalidated by the address that runs the code. Returns how many
+ * bytes it invalidated it for, which is less than the range when the range leaves the pool.
+ *
+ * It must never fault, since Windows code chooses the range. So it touches only memory that the
+ * pool maps, and that is readable at every moment: the views of a region are mapped whole when
+ * the host hands them over, the executable view stays readable and the alias is only translated, never read,
+ * and the one thing that makes pool memory unreadable is the release of an image's data pages,
+ * which are POOL_PAGE_DATA and are skipped, as they never hold code. The kind of a page changes
+ * only from none to data or code, and a page of data is made readable and writable before it
+ * is typed, so a lock-free read of the kind is safe. The regions that serve generated code have
+ * no pages of data.
+ */
+static size_t jit_pool_flush_icache( const char *addr, size_t size )
+{
+    size_t flushed = 0;
+
+    while (size)
+    {
+        struct jit_pool_region *region = NULL;
+        size_t room = 0, len;
+        char *exec = jit_pool_exec_address( addr, &region, &room );
+
+        if (!exec) break;
+        len = min( size, room );
+        if ((unsigned int)(region - jit_pool) < jit_pool_code_regions)
+        {
+            sys_icache_invalidate( exec, len );
+            flushed += len;
+        }
+        else
+        {
+            /* an image region: the host pages of data are left out, the rest is flushed in runs */
+            char *end = exec + len, *run = NULL, *page;
+
+            for (page = ROUND_ADDR( exec, host_page_mask ); page < end; page += host_page_size)
+            {
+                BOOL data = __atomic_load_n( &region->image_kind[(page - region->exec) >> page_shift],
+                                             __ATOMIC_RELAXED ) == POOL_PAGE_DATA;
+
+                if (data && run)
+                {
+                    sys_icache_invalidate( run, page - run );
+                    flushed += page - run;
+                    run = NULL;
+                }
+                else if (!data && !run) run = page < exec ? exec : page;
+            }
+            if (run)
+            {
+                sys_icache_invalidate( run, end - run );
+                flushed += end - run;
+            }
+        }
+        addr += len;
+        size -= len;
+    }
+    return flushed;
+}
+
+
+/***********************************************************************
+ *           flush_icache_views
+ *
+ * Invalidate the instruction cache for a range of a process that has no JIT code pool, where
+ * the code that runs lies in ordinary views: the pages of the range that belong to a view and
+ * are committed, readable and executable, which is the only memory that is both mapped and
+ * known to be readable, so that the call cannot fault. Returns how many bytes it invalidated
+ * it for. The views are read under virtual_mutex, which stays held across the invalidation, so
+ * that no other thread frees a page of the range meanwhile.
+ */
+static size_t flush_icache_views( const char *addr, size_t size )
+{
+    const int run_prot = PROT_READ | PROT_EXEC;
+    const char *limit = addr + size;
+    char *page = ROUND_ADDR( addr, host_page_mask ), *end, *run = NULL;
+    size_t flushed = 0;
+    sigset_t sigset;
+
+    if (size > (size_t)user_space_limit || addr > (const char *)user_space_limit - size) return 0;
+    end = ROUND_ADDR( limit + host_page_mask, host_page_mask );
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for ( ; page < end; page += host_page_size)
+    {
+        BOOL code = find_view( page, 0 ) && (get_unix_prot( get_host_page_vprot( page )) & run_prot) == run_prot;
+
+        if (!code && run)
+        {
+            sys_icache_invalidate( run, page - run );
+            flushed += page - run;
+            run = NULL;
+        }
+        else if (code && !run) run = page < addr ? (char *)addr : page;
+    }
+    if (run)
+    {
+        sys_icache_invalidate( run, limit - run );
+        flushed += limit - run;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return flushed;
+}
+
+
+/***********************************************************************
+ *           virtual_flush_icache
+ *
+ * Invalidate the instruction cache for the code in a range of the current process, on the
+ * addresses that run it, and return how many bytes it did that for. With a JIT code pool, no
+ * code runs outside the pool (the fork gives no other memory execute permission), so only the
+ * pool is looked at, and without a lock: FEX calls this for every block it compiles. Without a
+ * pool, the committed executable views are, under the lock.
+ */
+static size_t virtual_flush_icache( const void *addr, size_t size )
+{
+    if (jit_pool_count) return jit_pool_flush_icache( addr, size );
+    return flush_icache_views( addr, size );
+}
+
+#endif /* __APPLE__ && __aarch64__ */
 
 
 /***********************************************************************
@@ -8384,6 +8560,24 @@ NTSTATUS WINAPI NtFlushInstructionCache( HANDLE handle, const void *addr, SIZE_T
 {
 #if defined(__x86_64__) || defined(__i386__)
     /* no-op */
+#elif defined(__APPLE__) && defined(__aarch64__)
+    /* Not HAVE___CLEAR_CACHE: the iOS build has none, and flushed nothing, so that the code
+     * that FEX generates ran stale on a device. */
+    if (handle == GetCurrentProcess())
+    {
+        size_t flushed = virtual_flush_icache( addr, size );
+
+        if (flushed)
+        {
+            InterlockedIncrement64( &jit_pool_icache_flushes );
+            InterlockedExchangeAdd64( &jit_pool_icache_flush_bytes, flushed );
+        }
+    }
+    else
+    {
+        static int once;
+        if (!once++) FIXME( "%p %p %ld other process not supported\n", handle, addr, size );
+    }
 #elif defined(HAVE___CLEAR_CACHE)
     if (handle == GetCurrentProcess())
     {
@@ -8394,6 +8588,8 @@ NTSTATUS WINAPI NtFlushInstructionCache( HANDLE handle, const void *addr, SIZE_T
         static int once;
         if (!once++) FIXME( "%p %p %ld other process not supported\n", handle, addr, size );
     }
+#elif defined(__aarch64__)
+# error "NtFlushInstructionCache has no way to flush the instruction cache on this aarch64 platform"
 #else
     static int once;
     if (!once++) FIXME( "%p %p %ld\n", handle, addr, size );

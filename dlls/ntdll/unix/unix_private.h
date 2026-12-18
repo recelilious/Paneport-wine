@@ -9,6 +9,7 @@
  * Changed for Paneport on 2026-11-30 and 2026-12-04: paneport_init_paths takes the session, for the framework layout, counts the images in the JIT code pool, declares the reservation of a session's addresses and its counters, and declares paneport_enter_slowpath, paneport_take_slowpath, paneport_fault_at_entry and paneport_check_fault_stack.
  * Changed for Paneport on 2026-12-04: declares the physical memory that single-process mode reports, and the calls of the host's memory tier.
  * Changed for Paneport on 2026-12-09: declares paneport_pool_log and the pool's failure text, and counts the pages that the JIT code pool changed in place, the calls on its memory that the system refused, its image regions and the images that they had no room for.
+ * Changed for Paneport on 2026-12-18: counts the flushes of the instruction cache that NtFlushInstructionCache made and the bytes that they covered.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -401,6 +402,9 @@ struct wine_jit_pool_stats
     ULONG64 vm_failures;            /* and those that the system refused */
     ULONG64 last_failure_call;      /* the newest refused call, as JIT_POOL_CALL_ in virtual.c */
     ULONG64 last_failure_code;      /* and the error that the system gave */
+    ULONG64 icache_flushes;         /* calls of NtFlushInstructionCache that invalidated the
+                                     * instruction cache for some memory */
+    ULONG64 icache_flush_bytes;     /* and the bytes that they invalidated it for */
 };
 
 /* what a session of single-process mode reserved of the address space */

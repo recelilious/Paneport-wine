@@ -507,8 +507,9 @@ static LONG paneport_boundary_timeouts;
 /***********************************************************************
  *           log_jit_pool
  *
- * Hands the counters of the JIT code pool to the host's log in one line, when the process
- * ends. Paneport's harness reads the line.
+ * Hands the counters of the JIT code pool to the host's log in two lines, when the process
+ * ends: the counters of the memory, and the flushes of the instruction cache. Paneport's
+ * harness reads both.
  */
 static void log_jit_pool(void)
 {
@@ -536,6 +537,10 @@ static void log_jit_pool(void)
                   (unsigned long long)stats.image_data_pages,
                   (unsigned long long)stats.image_maxima_lowered,
                   (unsigned long long)stats.vm_calls, (unsigned long long)stats.vm_failures );
+    /* a line of its own: the host cuts a line at 511 bytes, and the one above has no room left
+     * for these, whose names the harness's child reads */
+    paneport_log( PP_WINE_LOG_INFO, "jit pool: icache_flushes %llu icache_flush_bytes %llu",
+                  (unsigned long long)stats.icache_flushes, (unsigned long long)stats.icache_flush_bytes );
 }
 
 
