@@ -59,6 +59,21 @@ void iosdrv_lock(void)
     lock_set = old_set;
 }
 
+/* For the main thread's job, which must not wait for a thread that holds the lock. */
+BOOL iosdrv_trylock(void)
+{
+    sigset_t old_set;
+
+    iosdrv_block_signals( &old_set );
+    if (pthread_mutex_trylock( &iosdrv_mutex ))
+    {
+        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+        return FALSE;
+    }
+    lock_set = old_set;
+    return TRUE;
+}
+
 void iosdrv_unlock(void)
 {
     sigset_t old_set = lock_set;

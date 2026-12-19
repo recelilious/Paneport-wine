@@ -117,6 +117,11 @@ static void set_display( const pp_wine_display_t *new_display )
  * because each present takes the layer under the lock. A drawable that a swapchain got before may
  * be out still: iosdrv_layer_set waits for those, for two seconds at most, since a thread can end
  * while it has one.
+ *
+ * The host holds the lock of its handler meanwhile, and the driver its own, so the handler commits
+ * no transaction of Core Animation, which would lay out the app's views under both. It notes the
+ * change and leaves the layers to the main thread's job (layer_ios.m), except that a detach takes
+ * the cursor out of the layer at once.
  */
 static void display_handler( const pp_wine_display_t *new_display, void *user_data )
 {
@@ -167,6 +172,15 @@ done:
 void iosdrv_report_present(void)
 {
     if (bridge) bridge->report_present();
+}
+
+
+/* Has one thread that has a window present the windows again, as after a change of the display. The
+ * main thread's job calls it when the layer has taken the properties of their image. Lock held. */
+void iosdrv_compose_later(void)
+{
+    display_changed = TRUE;
+    iosdrv_wake_threads();
 }
 
 

@@ -26,6 +26,8 @@
 
 #include "config.h"
 
+#include <pthread.h>
+
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -33,7 +35,12 @@
 /* The cursor is a CALayer in the layer that the host attached, above the game's image, so that it
  * does not depend on the game's frame rate and no present of a swapchain touches it. The program
  * never learns of it. Like layer_ios.m, this file includes no Windows header, and iosdrv_mutex
- * guards everything here except the creation of an image. It uses neither UIKit nor AppKit. */
+ * guards everything here except the creation of an image and what is the main thread's alone. It
+ * uses neither UIKit nor AppKit.
+ *
+ * The threads of a program only note what the cursor shall look like. The layers change on the
+ * process's main thread alone, in the job of layer_ios.m: a transaction that a thread of Wine
+ * commits lays out the views of the app on that thread, and so runs the app's code there. */
 
 void *iosdrv_cursor_image_create( const void *bgra, unsigned int width, unsigned int height );
 void iosdrv_cursor_image_release( void *image );
@@ -43,63 +50,68 @@ void iosdrv_cursor_reveal(void);
 void iosdrv_cursor_refresh(void);
 void iosdrv_cursor_set_mode( unsigned int width, unsigned int height );
 void iosdrv_cursor_set_layer( void *layer );
+int iosdrv_cursor_take(void);
+void iosdrv_cursor_apply(void);
+void iosdrv_layer_post(void);
 
-static CALayer *cursor_layer;  /* made with the first layer */
-static CALayer *parent;        /* the layer that the host attached, or nil */
+static CALayer *parent;        /* the layer that the host attached, or nil; the host keeps it */
 static CGImageRef image;       /* nil hides the cursor */
 static int hot_x, hot_y;       /* in the image's pixels */
 static unsigned int image_width, image_height;
 static int pos_x, pos_y;       /* the cursor's place on the mode's pixels, where the server has it */
 static unsigned int mode_width, mode_height;
 static BOOL revealed;          /* a game that is played with a gamepad or keys shows no cursor */
-static BOOL shown;             /* cursor_layer is not hidden */
-static CGSize shown_size;      /* the size of parent that the layer's bounds were made for */
+static BOOL shown;             /* cursor_layer is not hidden, once the main thread did what it took */
+static BOOL dirty;             /* the main thread has not taken the newest of the above yet */
+static BOOL new_picture;       /* more than the place changed since it last took them */
+
+/* The main thread's alone, without the lock. */
+static CALayer *cursor_layer;  /* made when the cursor first shows */
+static CALayer *cursor_parent; /* the layer that cursor_layer is in, with a reference, or nil */
+static CGSize shown_size;      /* the size of the parent that the layer's bounds were made for */
+
+/* What iosdrv_cursor_take copied for iosdrv_cursor_apply, with references. */
+static struct
+{
+    CALayer     *parent;
+    CGImageRef   image;
+    int          hot_x, hot_y;
+    unsigned int image_width, image_height;
+    int          pos_x, pos_y;
+    unsigned int mode_width, mode_height;
+    BOOL         show;
+    BOOL         new_picture;
+} taken;
 
 
-/* Puts the layer where the cursor is, without the implicit animations that a change of a layer's
- * position or contents would get. The transaction is explicit, so that it takes effect at once on
- * a thread that has no run loop. A cursor that stays hidden takes none: a game that turns its view
- * with the mouse moves a hidden cursor all the time. new_picture says that more than the place
- * changed. Lock held. */
-static void update_layer( BOOL new_picture )
+/* Has the main thread put the layer where the cursor is. A cursor that stays hidden asks for
+ * nothing: a game that turns its view with the mouse moves a hidden cursor all the time. picture
+ * says that more than the place changed. Lock held, on any thread. */
+static void update_layer( BOOL picture )
 {
     BOOL show = image && revealed;
 
-    if (!parent || !cursor_layer || (!show && !shown)) return;
+    if (!parent || (!show && !shown)) return;
+    if (picture) new_picture = YES;
+    dirty = YES;
+    iosdrv_layer_post();
+}
 
-    @autoreleasepool
-    {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        if (show)
-        {
-            CGSize size = parent.bounds.size;
-            /* the layer shows the mode's pixels scaled to its own size, and so does the cursor */
-            CGFloat scale_x = (mode_width && size.width > 0) ? size.width / mode_width : 1;
-            CGFloat scale_y = (mode_height && size.height > 0) ? size.height / mode_height : 1;
-            CGFloat width = image_width * scale_x, height = image_height * scale_y;
-            CGFloat left = (pos_x - hot_x) * scale_x, top = (pos_y - hot_y) * scale_y;
-            /* UIKit's layers have their origin at the top left, AppKit's at the bottom left */
-#if TARGET_OS_IPHONE
-            BOOL y_down = !parent.geometryFlipped;
-#else
-            BOOL y_down = parent.geometryFlipped;
-#endif
 
-            if (new_picture || !shown || !CGSizeEqualToSize( size, shown_size ))
-            {
-                cursor_layer.contents = (id)image;
-                cursor_layer.contentsScale = parent.contentsScale;
-                cursor_layer.bounds = CGRectMake( 0, 0, width, height );
-                cursor_layer.hidden = NO;
-                shown_size = size;
-            }
-            cursor_layer.position = CGPointMake( left, y_down ? top : size.height - top - height );
-        }
-        else cursor_layer.hidden = YES;
-        [CATransaction commit];
-    }
-    shown = show;
+/* Takes the cursor out of the layer that it is in. On the main thread, inside the transaction that
+ * the thread has: none is committed here, since the display handler calls this with the lock held,
+ * and a commit would lay out the app's views there. */
+static void leave_parent(void)
+{
+    BOOL disabled;
+
+    if (!cursor_parent) return;
+    disabled = [CATransaction disableActions];
+    [CATransaction setDisableActions:YES];
+    [cursor_layer removeFromSuperlayer];
+    [CATransaction setDisableActions:disabled];
+    [cursor_parent release];
+    cursor_parent = nil;
 }
 
 
@@ -109,36 +121,113 @@ static void update_layer( BOOL new_picture )
  * Takes the layer that the host attached, or nil: iosdrv_layer_set calls it with nil before it gives
  * the layer up, and with the new layer once it has it. It runs on the host's main thread inside the
  * display handler, and at the start on the thread of Wine that loads the driver, when the host has
- * attached its layer before. So it only changes layers, in explicit transactions, calls nothing of
- * UIKit and waits for no thread of a program.
+ * attached its layer before. So it changes no layer but one: the host has the layer back when a
+ * detach returns, so the cursor leaves it here, on the main thread. The driver has no reference to
+ * the layer in parent, which the host keeps until then.
  */
 void iosdrv_cursor_set_layer( void *new_layer )
 {
     if (new_layer == parent) return;
 
-    @autoreleasepool
+    parent = new_layer;
+    if (parent) update_layer( YES );
+    else if (pthread_main_np()) leave_parent();
+    else
     {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        [cursor_layer removeFromSuperlayer];
-        [parent release];
-        parent = [(CALayer *)new_layer retain];
-        if (parent)
-        {
-            if (!cursor_layer)
-            {
-                cursor_layer = [[CALayer alloc] init];
-                cursor_layer.anchorPoint = CGPointMake( 0, 0 );
-                cursor_layer.contentsGravity = kCAGravityResize;
-                cursor_layer.opaque = NO;
-                cursor_layer.zPosition = 1000000;
-                cursor_layer.hidden = YES;
-            }
-            [parent addSublayer:cursor_layer];
-        }
-        [CATransaction commit];
+        /* a host of a test whose main thread is not the process's: the job takes the cursor out */
+        dirty = YES;
+        iosdrv_layer_post();
     }
-    update_layer( YES );
+}
+
+
+/***********************************************************************
+ *           iosdrv_cursor_take
+ *
+ * Copies what the cursor shall look like for iosdrv_cursor_apply, which follows without the lock.
+ * Returns 0 when nothing changed. Lock held, on the main thread.
+ */
+int iosdrv_cursor_take(void)
+{
+    if (!dirty) return 0;
+    dirty = NO;
+
+    taken.parent = [parent retain];
+    taken.image = CGImageRetain( image );
+    taken.hot_x = hot_x;
+    taken.hot_y = hot_y;
+    taken.image_width = image_width;
+    taken.image_height = image_height;
+    taken.pos_x = pos_x;
+    taken.pos_y = pos_y;
+    taken.mode_width = mode_width;
+    taken.mode_height = mode_height;
+    taken.show = parent && image && revealed;
+    taken.new_picture = new_picture || !shown;
+    new_picture = NO;
+    /* a change that comes from now on finds the cursor as this one leaves it */
+    if (parent) shown = taken.show;
+    return 1;
+}
+
+
+/***********************************************************************
+ *           iosdrv_cursor_apply
+ *
+ * Puts the layer where the cursor is. On the main thread, without the lock, inside the job's
+ * transaction, which has the implicit animations off that a change of a layer's position or
+ * contents would get.
+ */
+void iosdrv_cursor_apply(void)
+{
+    if (cursor_parent != taken.parent) leave_parent();
+
+    if (taken.show)
+    {
+        CGSize size = taken.parent.bounds.size;
+        /* the layer shows the mode's pixels scaled to its own size, and so does the cursor */
+        CGFloat scale_x = (taken.mode_width && size.width > 0) ? size.width / taken.mode_width : 1;
+        CGFloat scale_y = (taken.mode_height && size.height > 0) ? size.height / taken.mode_height : 1;
+        CGFloat width = taken.image_width * scale_x, height = taken.image_height * scale_y;
+        CGFloat left = (taken.pos_x - taken.hot_x) * scale_x, top = (taken.pos_y - taken.hot_y) * scale_y;
+        /* UIKit's layers have their origin at the top left, AppKit's at the bottom left */
+#if TARGET_OS_IPHONE
+        BOOL y_down = !taken.parent.geometryFlipped;
+#else
+        BOOL y_down = taken.parent.geometryFlipped;
+#endif
+
+        if (!cursor_layer)
+        {
+            cursor_layer = [[CALayer alloc] init];
+            cursor_layer.anchorPoint = CGPointMake( 0, 0 );
+            cursor_layer.contentsGravity = kCAGravityResize;
+            cursor_layer.opaque = NO;
+            cursor_layer.zPosition = 1000000;
+            cursor_layer.hidden = YES;
+        }
+        if (!cursor_parent)
+        {
+            [taken.parent addSublayer:cursor_layer];
+            cursor_parent = [taken.parent retain];
+            taken.new_picture = YES;
+        }
+        if (taken.new_picture || !CGSizeEqualToSize( size, shown_size ))
+        {
+            cursor_layer.contents = (id)taken.image;
+            cursor_layer.contentsScale = taken.parent.contentsScale;
+            cursor_layer.bounds = CGRectMake( 0, 0, width, height );
+            cursor_layer.hidden = NO;
+            shown_size = size;
+        }
+        cursor_layer.position = CGPointMake( left, y_down ? top : size.height - top - height );
+    }
+    else cursor_layer.hidden = YES;
+
+    [taken.parent release];
+    taken.parent = nil;
+    CGImageRelease( taken.image );
+    taken.image = NULL;
 }
 
 
@@ -211,7 +300,7 @@ void iosdrv_cursor_reveal(void)
 }
 
 
-/* Brings the layer up to date with what the functions above noted */
+/* Has the main thread bring the layer up to date with what the functions above noted */
 void iosdrv_cursor_refresh(void)
 {
     update_layer( NO );

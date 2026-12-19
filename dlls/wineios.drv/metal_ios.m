@@ -51,13 +51,16 @@ void iosdrv_report_present(void);
 int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
 void iosdrv_compose(void);
 void *iosdrv_layer_get(void);
-unsigned int iosdrv_layer_state(void);
-unsigned int iosdrv_layer_changed(void);
 void iosdrv_layer_wait(void);
+unsigned int iosdrv_layer_request( unsigned int request, void *view, void *device, unsigned long pixel_format,
+                                   void *colorspace, double width, double height );
+int iosdrv_layer_has( unsigned int request );
 int iosdrv_window_visible( void *hwnd );
 void *iosdrv_toplevel_window( void *hwnd );
 int iosdrv_view_has_layer(void);
+int iosdrv_view_owns_layer( const void *view );
 void iosdrv_wait_presents(void);
+int iosdrv_presents_pending(void);
 
 /* A swapchain's claim on the layer. It exists only once everything that it needs does, and lasts
  * until release_view. The newest view whose top-level window is visible has the layer, so that a
@@ -70,7 +73,7 @@ struct view
     MTLPixelFormat pixel_format;
     CGSize         size;
     CGColorSpaceRef colorspace;   /* NULL for sRGB */
-    unsigned int   state;         /* the layer's when the view last set its properties */
+    unsigned int   request;       /* what it last asked of the layer, 0 when its properties changed since */
 };
 
 static struct view *views;        /* the newest first */
@@ -96,6 +99,12 @@ static struct view *layer_owner(void)
 int iosdrv_view_has_layer(void)
 {
     return layer_owner() != NULL;
+}
+
+/* The view may be gone, so it is only compared. */
+int iosdrv_view_owns_layer( const void *view )
+{
+    return view && layer_owner() == view;
 }
 
 
@@ -125,6 +134,12 @@ void iosdrv_wait_presents(void)
     }
 }
 
+/* For the main thread, which sets the layer's properties only while no swapchain has a drawable. */
+int iosdrv_presents_pending(void)
+{
+    return pending_presents != 0;
+}
+
 
 static void *create_view( void *hwnd )
 {
@@ -136,7 +151,6 @@ static void *create_view( void *hwnd )
     view->pixel_format = MTLPixelFormatBGRA8Unorm;
 
     iosdrv_lock();
-    view->state = iosdrv_layer_state() - 1;  /* sets the properties first */
     view->older = views;
     views = view;
     iosdrv_unlock();
@@ -172,7 +186,7 @@ static void set_properties( void *handle, void *device, unsigned long pixel_form
     view->device = [(id<MTLDevice>)device retain];
     view->pixel_format = (MTLPixelFormat)pixel_format;
     view->size = CGSizeMake( width, height );
-    view->state = iosdrv_layer_state() - 1;
+    view->request = 0;
     iosdrv_unlock();
     [old release];
 }
@@ -185,36 +199,21 @@ static void set_colorspace( void *handle, void *colorspace )
     iosdrv_lock();
     old = view->colorspace;
     view->colorspace = CGColorSpaceRetain( (CGColorSpaceRef)colorspace );
-    view->state = iosdrv_layer_state() - 1;
+    view->request = 0;
     iosdrv_unlock();
     CGColorSpaceRelease( old );
 }
 
-
-/* Sets the layer's properties for the view. Lock held, and the GPU is done with the layer. */
-static void set_layer_properties( CAMetalLayer *layer, struct view *view )
-{
-    CGColorSpaceRef colorspace = view->colorspace ? CGColorSpaceRetain( view->colorspace )
-                                                  : CGColorSpaceCreateWithName( kCGColorSpaceSRGB );
-
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    layer.device = view->device;
-    layer.pixelFormat = view->pixel_format;
-    layer.colorspace = colorspace;
-    layer.framebufferOnly = NO;
-    layer.opaque = YES;
-    layer.drawableSize = view->size;
-    [CATransaction commit];
-    CGColorSpaceRelease( colorspace );
-    view->state = iosdrv_layer_changed();
-}
 
 /***********************************************************************
  *           next_drawable
  *
  * The layer is retained under the lock and stays until its drawable exists, and the drawable keeps
  * what it needs of it. The lock is not held while the layer makes the thread wait for a drawable.
+ *
+ * Only the main thread sets the layer's properties (layer_ios.m). A view whose properties the
+ * layer does not have waits here until the GPU is done with the layer, as the main thread never
+ * waits, asks for them and gets no drawable until the layer has them.
  */
 static void *next_drawable( void *handle )
 {
@@ -228,19 +227,17 @@ static void *next_drawable( void *handle )
     iosdrv_block_signals( &old_set );
     iosdrv_lock();
     layer = iosdrv_layer_get();
-    /* the wait gives the lock up, and another thread of the view may get a drawable meanwhile */
-    while (layer && view->device && layer_owner() == view && view->state != iosdrv_layer_state())
+    if (!layer || !view->device || layer_owner() != view) layer = nil;
+    else if (!iosdrv_layer_has( view->request ))
     {
-        if (pending_presents)
-        {
-            iosdrv_wait_presents();
-            layer = iosdrv_layer_get();
-            continue;
-        }
+        /* the wait gives the lock up, and another thread of the view may ask meanwhile */
+        iosdrv_wait_presents();
         iosdrv_layer_wait();
-        set_layer_properties( layer, view );
+        if (iosdrv_layer_get() && view->device && layer_owner() == view && !iosdrv_layer_has( view->request ))
+            view->request = iosdrv_layer_request( view->request, view, view->device, view->pixel_format,
+                                                  view->colorspace, view->size.width, view->size.height );
+        layer = nil;
     }
-    if (!layer || !view->device || layer_owner() != view || view->state != iosdrv_layer_state()) layer = nil;
     [layer retain];
     if (layer) pending_presents++;
     present_generation = generation;
@@ -248,7 +245,11 @@ static void *next_drawable( void *handle )
 
     if (layer)
     {
-        if ((drawable = [layer nextDrawable]))
+        drawable = [layer nextDrawable];
+        /* before the present is counted down: a detach waits for that, on the main thread, and the
+         * host may free the layer afterwards, which a thread of a program must not do */
+        [layer release];
+        if (drawable)
         {
             /* a Wine thread may have no autorelease pool, so nothing here is autoreleased */
             NSNumber *number = [[NSNumber alloc] initWithUnsignedInt:present_generation];
@@ -262,7 +263,6 @@ static void *next_drawable( void *handle )
             finish_present( present_generation );
             iosdrv_unlock();
         }
-        [layer release];
     }
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 
