@@ -183,10 +183,14 @@ static void set_properties( void *handle, void *device, unsigned long pixel_form
 
     iosdrv_lock();
     old = view->device;
+    /* a program may set at every frame what the view has: only a change makes the view ask again,
+     * which costs it an image */
+    if (old != (id<MTLDevice>)device || view->pixel_format != (MTLPixelFormat)pixel_format ||
+        view->size.width != width || view->size.height != height)
+        view->request = 0;
     view->device = [(id<MTLDevice>)device retain];
     view->pixel_format = (MTLPixelFormat)pixel_format;
     view->size = CGSizeMake( width, height );
-    view->request = 0;
     iosdrv_unlock();
     [old release];
 }
@@ -198,8 +202,10 @@ static void set_colorspace( void *handle, void *colorspace )
 
     iosdrv_lock();
     old = view->colorspace;
+    /* as in set_properties: an equal color space is no change */
+    if (old != (CGColorSpaceRef)colorspace && (!old || !colorspace || !CFEqual( old, colorspace )))
+        view->request = 0;
     view->colorspace = CGColorSpaceRetain( (CGColorSpaceRef)colorspace );
-    view->request = 0;
     iosdrv_unlock();
     CGColorSpaceRelease( old );
 }
