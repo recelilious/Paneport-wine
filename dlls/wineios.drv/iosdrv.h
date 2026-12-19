@@ -56,12 +56,18 @@ enum iosdrv_window_messages
 
 /* The main lock of the driver. It guards the display, the window list, the layer and the cursor.
  * The host's main thread takes it in the display handler, so no thread waits for the main thread,
- * calls win32u or calls the server while it holds it. */
+ * calls win32u or calls the server while it holds it.
+ *
+ * Only the process's main thread changes a layer, in the job of layer_ios.m on the main dispatch
+ * queue, which the host's main thread serves while a display is attached. The job never waits for
+ * the lock and does not hold it while it commits its transaction: the commit lays out the app's
+ * views, which may call the host's display functions and so the display handler. */
 extern pthread_mutex_t iosdrv_mutex;
 
 /* Every thread takes the lock with these. Thread control ends and suspends a guest thread through
  * a signal, which they block while the thread holds the lock: the host's main thread waits for it. */
 extern void iosdrv_lock(void);
+extern BOOL iosdrv_trylock(void);
 extern void iosdrv_unlock(void);
 extern void iosdrv_block_signals( sigset_t *old_set );
 extern int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
@@ -69,6 +75,7 @@ extern int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
 /* display.c */
 extern BOOL iosdrv_init_display(void);
 extern BOOL iosdrv_take_display_change(void);
+extern void iosdrv_compose_later(void);  /* lock held */
 extern void iosdrv_get_mode_size( SIZE *size );  /* lock held */
 extern SIZE iosdrv_monitor_size(void);
 extern void iosdrv_report_present(void);
@@ -98,13 +105,16 @@ extern void iosdrv_layer_set( void *layer );
 extern BOOL iosdrv_layer_present( const void *bits, UINT width, UINT height, UINT stride );
 extern void *iosdrv_layer_get(void);
 extern void iosdrv_layer_device_name( char *name, size_t size );
-extern unsigned int iosdrv_layer_state(void);
-extern unsigned int iosdrv_layer_changed(void);
 extern void iosdrv_layer_wait(void);
+extern void iosdrv_layer_post(void);
+extern unsigned int iosdrv_layer_request( unsigned int request, void *view, void *device, unsigned long pixel_format,
+                                          void *colorspace, double width, double height );
+extern BOOL iosdrv_layer_has( unsigned int request );
 
 /* cursor_ios.m: the image functions need no lock, the rest has it held; the cursor is a sublayer of
  * the layer, which iosdrv_layer_set hands over on the host's main thread, or at the start on the
- * thread that loads the driver */
+ * thread that loads the driver. These only note what the cursor shall look like, and the main
+ * thread's job changes the layers */
 extern void *iosdrv_cursor_image_create( const void *bgra, UINT width, UINT height );
 extern void iosdrv_cursor_image_release( void *image );
 extern void iosdrv_cursor_set_image( void *image, int hot_x, int hot_y, UINT width, UINT height );
@@ -113,10 +123,14 @@ extern void iosdrv_cursor_reveal(void);
 extern void iosdrv_cursor_refresh(void);
 extern void iosdrv_cursor_set_mode( UINT width, UINT height );
 extern void iosdrv_cursor_set_layer( void *layer );
+extern BOOL iosdrv_cursor_take(void);   /* on the main thread */
+extern void iosdrv_cursor_apply(void);  /* on the main thread, without the lock */
 
 /* metal_ios.m, lock held */
 extern BOOL iosdrv_view_has_layer(void);
+extern BOOL iosdrv_view_owns_layer( const void *view );
 extern void iosdrv_wait_presents(void);
+extern BOOL iosdrv_presents_pending(void);
 
 extern LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd,
                                           DWORD flags, LPVOID lparam );
