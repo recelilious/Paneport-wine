@@ -272,8 +272,9 @@ static void *next_drawable( void *handle )
     }
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 
-    /* nothing else paces a program whose images go nowhere */
-    if (!layer) usleep( 16000 );
+    /* nothing else paces a program whose images go nowhere: without a layer, without the layer's
+     * properties, or when the layer gives no drawable, as it does while the phone turns */
+    if (!drawable) usleep( 16000 );
     return drawable;
 }
 
