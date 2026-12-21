@@ -52,6 +52,7 @@
 enum iosdrv_window_messages
 {
     WM_IOSDRV_FIT_MONITOR = WM_WINE_FIRST_DRIVER_MSG,  /* covers the monitor again after a resize */
+    WM_IOSDRV_ACTIVATE,  /* wparam: TRUE gives the program focus again, FALSE takes it */
 };
 
 /* The main lock of the driver. It guards the display, the window list, the layer and the cursor.
@@ -61,7 +62,11 @@ enum iosdrv_window_messages
  * Only the process's main thread changes a layer, in the job of layer_ios.m on the main dispatch
  * queue, which the host's main thread serves while a display is attached. The job never waits for
  * the lock and does not hold it while it commits its transaction: the commit lays out the app's
- * views, which may call the host's display functions and so the display handler. */
+ * views, which may call the host's display functions and so the display handler.
+ *
+ * So the display handler only notes that the program gains or loses focus with the display. A
+ * thread that has a window posts the change, and the window's own thread makes the calls of win32u
+ * that tell the program, never the main thread. */
 extern pthread_mutex_t iosdrv_mutex;
 
 /* Every thread takes the lock with these. Thread control ends and suspends a guest thread through
@@ -74,7 +79,8 @@ extern int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
 
 /* display.c */
 extern BOOL iosdrv_init_display(void);
-extern BOOL iosdrv_take_display_change(void);
+extern BOOL iosdrv_take_display_change( int *activation );
+extern BOOL iosdrv_active_wanted(void);
 extern void iosdrv_compose_later(void);  /* lock held */
 extern void iosdrv_get_mode_size( SIZE *size );  /* lock held */
 extern SIZE iosdrv_monitor_size(void);
@@ -99,6 +105,7 @@ extern HWND iosdrv_toplevel_window( HWND hwnd );
 extern SIZE iosdrv_desktop_size(void);
 extern void iosdrv_set_desktop_size( SIZE size );
 extern void iosdrv_fit_windows( SIZE old_size );
+extern void iosdrv_post_activation( BOOL active );  /* without a lock */
 
 /* layer_ios.m, lock held */
 extern void iosdrv_layer_set( void *layer );

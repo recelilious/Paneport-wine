@@ -41,7 +41,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 /* Each thread that has a window has a pipe, whose read end is the file descriptor of its message
  * queue on the server. The host writes a byte to each pipe when the display changes, on its main
  * thread, or when input arrives, on the thread that submits it, and the threads then run
- * iosdrv_ProcessEvents.
+ * iosdrv_ProcessEvents. The first of them to run after a layer came or went also posts the change
+ * of the program's focus to its window (window.c).
  *
  * The list has a lock of its own and not iosdrv_mutex, which a present can hold for a second while
  * the input handler runs on a thread of the app. Lock order: input_mutex (input.c), then
@@ -231,11 +232,14 @@ BOOL iosdrv_ProcessEvents( DWORD mask )
 {
     struct thread_data *data = get_thread_data();
     char buffer[64];
+    int activation;
 
     if (!data) return FALSE;
     while (read( data->read_fd, buffer, sizeof(buffer) ) > 0) /* nothing */;
 
-    if (iosdrv_take_display_change()) handle_display_change();
+    if (iosdrv_take_display_change( &activation )) handle_display_change();
+    /* after the windows were fitted to the monitor, whose posts thus come first */
+    if (activation >= 0) iosdrv_post_activation( activation );
 
     if (data->cursor_moved)
     {

@@ -5,6 +5,8 @@
  * Copyright 2011, 2012, 2013 Ken Thomases for CodeWeavers Inc.
  *
  * iosdrv_set_desktop_size is adapted from macdrv_SetDesktopWindow of dlls/winemac.drv/window.c.
+ * deactivate_app and activate_app follow macdrv_app_deactivated, macdrv_window_lost_focus,
+ * macdrv_window_got_focus and macdrv_window_did_unminimize of the same file.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -54,6 +56,7 @@ struct window
 static struct list windows = LIST_INIT( windows );
 static DWORD *screen;
 static SIZE screen_size;
+static HWND inactive_window;  /* the window that the driver took focus from, or 0 */
 
 
 static struct window *find_window( HWND hwnd )
@@ -309,6 +312,114 @@ void iosdrv_fit_windows( SIZE old_size )
 
 
 /***********************************************************************
+ *           iosdrv_post_activation
+ *
+ * Tells the program that it lost focus when the layer went, as when another app comes to the
+ * front, or that it has focus again when the layer came back, on the thread that took the change.
+ * The active window and the focus belong to the input of the window's thread, so the driver posts
+ * to the window concerned, and that thread makes the change.
+ */
+void iosdrv_post_activation( BOOL active )
+{
+    HWND hwnd;
+
+    TRACE( "active %d\n", active );
+
+    if (!active)
+    {
+        if ((hwnd = NtUserGetForegroundWindow())) NtUserPostMessage( hwnd, WM_IOSDRV_ACTIVATE, FALSE, 0 );
+        return;
+    }
+
+    iosdrv_lock();
+    hwnd = inactive_window;
+    iosdrv_unlock();
+    if (hwnd && !NtUserPostMessage( hwnd, WM_IOSDRV_ACTIVATE, TRUE, 0 ))
+    {
+        /* the window is gone */
+        iosdrv_lock();
+        if (inactive_window == hwnd) inactive_window = 0;
+        iosdrv_unlock();
+    }
+}
+
+
+/* Takes focus from the program, on the thread of the window that had it when the layer went. */
+static void deactivate_app( HWND hwnd )
+{
+    HWND foreground = NtUserGetForegroundWindow();
+
+    if (!foreground) return;
+    if (NtUserGetWindowThread( foreground, NULL ) != NtUserGetWindowThread( hwnd, NULL ))
+    {
+        /* focus went to another thread meanwhile, which takes it there */
+        NtUserPostMessage( foreground, WM_IOSDRV_ACTIVATE, FALSE, 0 );
+        return;
+    }
+
+    iosdrv_lock();
+    inactive_window = foreground;
+    iosdrv_unlock();
+
+    /* no menu, capture or clip of the cursor stays */
+    NtUserMessageCall( foreground, WM_CANCELMODE, 0, 0, NULL, NtUserSendMessage, FALSE );
+    NtUserReleaseCapture();
+    NtUserClipCursor( NULL );
+    /* WM_NCACTIVATE, WM_ACTIVATE, WM_ACTIVATEAPP and WM_KILLFOCUS, and no window is active then: the
+     * desktop window has no thread here, so it cannot take the foreground as in winemac.drv */
+    NtUserSetActiveWindow( 0 );
+}
+
+
+/* Gives focus back to the window that the driver took it from, on that window's thread, when the
+ * layer came back. */
+static void activate_app( HWND hwnd )
+{
+    HWND saved;
+    DWORD style;
+
+    iosdrv_lock();
+    saved = inactive_window;
+    iosdrv_unlock();
+    if (!saved) return;
+
+    if (saved != hwnd)
+    {
+        if (NtUserIsWindow( saved )) NtUserPostMessage( saved, WM_IOSDRV_ACTIVATE, TRUE, 0 );
+        else
+        {
+            iosdrv_lock();
+            if (inactive_window == saved) inactive_window = 0;
+            iosdrv_unlock();
+        }
+        return;
+    }
+
+    iosdrv_lock();
+    if (inactive_window == hwnd) inactive_window = 0;
+    iosdrv_unlock();
+
+    style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+    if (!(style & WS_VISIBLE) || (style & WS_DISABLED)) return;
+
+    if (style & WS_MINIMIZE)
+    {
+        /* the program minimised it when it lost focus, and no taskbar restores it on the phone */
+        if (!NtUserGetForegroundWindow()) NtUserSetForegroundWindowInternal( hwnd );
+        NtUserMessageCall( hwnd, WM_SYSCOMMAND, SC_RESTORE, 0, NULL, NtUserSendMessage, FALSE );
+        /* a fit after a change of the monitor's size passed it over, while it lay off the monitor */
+        NtUserPostMessage( hwnd, WM_IOSDRV_FIT_MONITOR, 0, 0 );
+        return;
+    }
+
+    /* the program gave a window focus itself meanwhile */
+    if (NtUserGetForegroundWindow()) return;
+    /* WM_ACTIVATEAPP, WM_NCACTIVATE, WM_ACTIVATE and WM_SETFOCUS */
+    NtUserSetForegroundWindowInternal( hwnd );
+}
+
+
+/***********************************************************************
  *           WindowMessage   (IOSDRV.@)
  */
 LRESULT iosdrv_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
@@ -320,6 +431,12 @@ LRESULT iosdrv_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam 
     case WM_IOSDRV_FIT_MONITOR:
         size = iosdrv_monitor_size();
         NtUserSetWindowPos( hwnd, 0, 0, 0, size.cx, size.cy, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE );
+        return 0;
+    case WM_IOSDRV_ACTIVATE:
+        /* a later change of the display undid this one */
+        if (!wparam != !iosdrv_active_wanted()) return 0;
+        if (wparam) activate_app( hwnd );
+        else deactivate_app( hwnd );
         return 0;
     }
     FIXME( "unknown message %x of window %p, wparam %lx, lparam %lx\n", msg, hwnd, (long)wparam, lparam );

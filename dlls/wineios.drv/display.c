@@ -44,6 +44,8 @@ static pp_wine_display_t display = { sizeof(display) };  /* the size stays after
 static BOOL display_changed;   /* no thread has handled the last change yet */
 static UINT current_ratio;     /* the current mode's index in mode_ratios */
 static UINT current_frequency; /* the current mode's refresh rate */
+static BOOL active_wanted;     /* the program should have focus: the display is attached */
+static BOOL activation_changed; /* no thread has posted the last change of active_wanted yet */
 
 /* the current mode's size, atomic: the width in the upper half. It changes under the lock and is
  * read without, since a present can hold the lock while a thread needs the size for an input */
@@ -122,11 +124,22 @@ static void set_display( const pp_wine_display_t *new_display )
  * no transaction of Core Animation, which would lay out the app's views under both. It notes the
  * change and leaves the layers to the main thread's job (layer_ios.m), except that a detach takes
  * the cursor out of the layer at once.
+ *
+ * It notes a change of focus too, when a layer comes or goes, and a thread that has a window posts
+ * it (window.c). A snapshot older than the last one changes neither.
  */
 static void display_handler( const pp_wine_display_t *new_display, void *user_data )
 {
+    BOOL was_attached;
+
     iosdrv_lock();
+    was_attached = !!display.attached;
     set_display( new_display );
+    if (!!display.attached != was_attached)
+    {
+        active_wanted = !!display.attached;
+        activation_changed = TRUE;
+    }
     display_changed = TRUE;
     iosdrv_wake_threads();
     iosdrv_unlock();
@@ -151,6 +164,9 @@ BOOL iosdrv_init_display(void)
 
     iosdrv_lock();
     set_display( &now );
+    /* also over a change that the handler noted before: no window had focus to lose */
+    active_wanted = !!display.attached;
+    activation_changed = FALSE;
     ret = display.width && display.height;
     iosdrv_unlock();
 
@@ -184,14 +200,30 @@ void iosdrv_compose_later(void)
 }
 
 
-/* Whether the display changed since the last call, for the one thread that handles the change. */
-BOOL iosdrv_take_display_change(void)
+/* Whether the display changed since the last call, for the one thread that handles the change. The
+ * activation is the change of focus that no thread has posted yet: 1 to give it, 0 to take it and -1
+ * for none. */
+BOOL iosdrv_take_display_change( int *activation )
 {
     BOOL ret;
 
     iosdrv_lock();
     ret = display_changed;
     display_changed = FALSE;
+    *activation = activation_changed ? active_wanted : -1;
+    activation_changed = FALSE;
+    iosdrv_unlock();
+    return ret;
+}
+
+
+/* Whether the program should have focus now, for a window's thread that tells it. */
+BOOL iosdrv_active_wanted(void)
+{
+    BOOL ret;
+
+    iosdrv_lock();
+    ret = active_wanted;
     iosdrv_unlock();
     return ret;
 }
