@@ -2740,9 +2740,12 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
             /* the scan returns an entry that is there, a dangling symbolic link too */
             unix_name[pos - 1] = '/';
             if (!fstatat( root_fd, unix_name, &st, AT_SYMLINK_NOFOLLOW )) return STATUS_SUCCESS;
+            ret = errno;
             if (pos > 1) unix_name[pos - 1] = 0;
             else unix_name[1] = 0;
-            lookup_cache_drop( &stamp );
+            /* only an entry that is gone makes the listing stale: one that cannot be reached, in a
+             * folder that cannot be entered, would otherwise make a listing for every lookup */
+            if (ret == ENOENT || ret == ENOTDIR) lookup_cache_drop( &stamp );
         }
     }
 
