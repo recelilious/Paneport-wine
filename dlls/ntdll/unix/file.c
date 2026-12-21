@@ -6,6 +6,7 @@
  * Copyright 1996, 2004 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the umask that the session read before the server thread started.
  * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no vnode types and no device types of the file system.
+ * Changed for Paneport on 2026-12-21: asks the lookup cache of lookup_cache.c before it reads a folder to find a name by another case.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -177,8 +178,6 @@ typedef struct
 
 #define INVALID_NT_CHARS   '*','?','<','>','|','"'
 #define INVALID_DOS_CHARS  INVALID_NT_CHARS,'+','=',',',';','[',']',' ','\345'
-
-#define MAX_DIR_ENTRY_LEN 255  /* max length of a directory entry in chars */
 
 #define MAX_IGNORED_FILES 4
 
@@ -2718,6 +2717,29 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
 #endif
 
     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+
+    /* ask the listing of the directory, if the cache has one, before reading the directory */
+
+    if (!is_name_8_dot_3 && lookup_cache_enabled() && !fstatat( root_fd, unix_name, &st, 0 ) && S_ISDIR( st.st_mode ))
+    {
+        struct lookup_cache_stamp stamp;
+        enum lookup_cache_answer answer;
+
+        lookup_cache_get_stamp( &st, &stamp );
+        answer = lookup_cache_find( &stamp, name, length, unix_name + pos, MAX_DIR_ENTRY_LEN + 1 );
+        if (answer == LOOKUP_CACHE_UNKNOWN && lookup_cache_list( root_fd, unix_name, &stamp ))
+            answer = lookup_cache_find( &stamp, name, length, unix_name + pos, MAX_DIR_ENTRY_LEN + 1 );
+        if (answer == LOOKUP_CACHE_ABSENT) goto not_found;
+        if (answer == LOOKUP_CACHE_FOUND)
+        {
+            /* the scan returns an entry that is there, a dangling symbolic link too */
+            unix_name[pos - 1] = '/';
+            if (!fstatat( root_fd, unix_name, &st, AT_SYMLINK_NOFOLLOW )) return STATUS_SUCCESS;
+            if (pos > 1) unix_name[pos - 1] = 0;
+            else unix_name[1] = 0;
+            lookup_cache_drop( &stamp );
+        }
+    }
 
     /* now look for it through the directory */
 

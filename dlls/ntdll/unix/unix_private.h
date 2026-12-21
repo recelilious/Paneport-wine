@@ -10,6 +10,7 @@
  * Changed for Paneport on 2026-12-04: declares the physical memory that single-process mode reports, and the calls of the host's memory tier.
  * Changed for Paneport on 2026-12-09: declares paneport_pool_log and the pool's failure text, and counts the pages that the JIT code pool changed in place, the calls on its memory that the system refused, its image regions and the images that they had no room for.
  * Changed for Paneport on 2026-12-18: counts the flushes of the instruction cache that NtFlushInstructionCache made and the bytes that they covered.
+ * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -534,6 +535,27 @@ extern void file_complete_async( HANDLE handle, unsigned int options, HANDLE eve
                                  IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information );
 extern void set_async_direct_result( HANDLE *async_handle, unsigned int options, IO_STATUS_BLOCK *io,
                                      NTSTATUS status, ULONG_PTR information, BOOL mark_pending );
+
+#define MAX_DIR_ENTRY_LEN 255  /* max length of a directory entry in chars */
+
+/* lookup_cache.c: the listings of folders that find_file_in_dir uses to find a name by another case */
+struct stat;
+
+struct lookup_cache_stamp  /* a folder, and the version of it that was read */
+{
+    ULONGLONG    dev, ino;
+    LONGLONG     mtime_sec, ctime_sec;
+    unsigned int mtime_nsec, ctime_nsec;
+};
+
+enum lookup_cache_answer { LOOKUP_CACHE_UNKNOWN, LOOKUP_CACHE_FOUND, LOOKUP_CACHE_ABSENT };
+
+extern BOOL lookup_cache_enabled(void);
+extern void lookup_cache_get_stamp( const struct stat *st, struct lookup_cache_stamp *stamp );
+extern enum lookup_cache_answer lookup_cache_find( const struct lookup_cache_stamp *stamp, const WCHAR *name,
+                                                   int length, char *real_name, size_t size );
+extern void lookup_cache_drop( const struct lookup_cache_stamp *stamp );
+extern BOOL lookup_cache_list( int root_fd, const char *dir, const struct lookup_cache_stamp *stamp );
 
 extern NTSTATUS unixcall_wine_dbg_write( void *args );
 extern NTSTATUS unixcall_wine_server_call( void *args );
