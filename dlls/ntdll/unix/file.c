@@ -2720,14 +2720,19 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
 
     /* ask the listing of the directory, if the cache has one, before reading the directory */
 
-    if (!is_name_8_dot_3 && lookup_cache_enabled() && !fstatat( root_fd, unix_name, &st, 0 ) && S_ISDIR( st.st_mode ))
+    if (!is_name_8_dot_3 && length > 0 && length <= MAX_DIR_ENTRY_LEN && lookup_cache_enabled() &&
+        !fstatat( root_fd, unix_name, &st, 0 ) && S_ISDIR( st.st_mode ))
     {
         struct lookup_cache_stamp stamp;
         enum lookup_cache_answer answer;
 
         lookup_cache_get_stamp( &st, &stamp );
         answer = lookup_cache_find( &stamp, name, length, unix_name + pos, MAX_DIR_ENTRY_LEN + 1 );
-        if (answer == LOOKUP_CACHE_UNKNOWN && lookup_cache_list( root_fd, unix_name, &stamp ))
+
+        /* lookup_unix_name asks again with a question mark added to a name that it did not find, and
+         * that is the same miss, which only the first of the two counts */
+        if (answer == LOOKUP_CACHE_UNKNOWN && name[length - 1] != '?' &&
+            lookup_cache_list( root_fd, unix_name, &stamp ))
             answer = lookup_cache_find( &stamp, name, length, unix_name + pos, MAX_DIR_ENTRY_LEN + 1 );
         if (answer == LOOKUP_CACHE_ABSENT) goto not_found;
         if (answer == LOOKUP_CACHE_FOUND)
