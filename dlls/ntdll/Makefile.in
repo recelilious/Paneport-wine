@@ -1,4 +1,5 @@
 # Changed for Paneport on 2026-11-23: builds the Unix side of single-process mode, unix/paneport.c.
+# Changed for Paneport on 2026-12-21: builds the lookup cache of the Unix side, unix/lookup_cache.c.
 EXTRADEFS = -D_NTSYSTEM_ -D_ACRTIMP= -DWINBASEAPI=
 MODULE    = ntdll.dll
 UNIXLIB   = ntdll.so
@@ -56,6 +57,7 @@ SOURCES = \
 	unix/file.c \
 	unix/loader.c \
 	unix/loadorder.c \
+	unix/lookup_cache.c \
 	unix/paneport.c \
 	unix/process.c \
 	unix/registry.c \
