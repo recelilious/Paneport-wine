@@ -101,7 +101,7 @@ struct lookup_slot
     struct lookup_cache_stamp stamp;      /* version of the listing, or of the misses */
     unsigned int              misses;     /* misses scanned at this version */
     BOOL                      no_listing; /* it cannot be listed at this version: do not try again */
-    BOOL                      relisted;   /* a listing made too early was replaced once */
+    BOOL                      building;   /* a thread is reading the folder for a listing */
     struct lookup_listing    *listing;
     ULONGLONG                 last_use;
 };
@@ -323,7 +323,7 @@ static void reset_slot( struct lookup_slot *slot, const struct lookup_cache_stam
     slot->stamp = *stamp;
     slot->misses = 0;
     slot->no_listing = FALSE;
-    slot->relisted = FALSE;
+    slot->building = FALSE;
 }
 
 
@@ -421,7 +421,6 @@ void lookup_cache_drop( const struct lookup_cache_stamp *stamp )
         slot->stamp = *stamp;
         slot->misses = 1;
         slot->no_listing = FALSE;
-        slot->relisted = FALSE;
     }
     mutex_unlock( &lookup_cache_table.mutex );
     free_garbage( garbage );
@@ -587,10 +586,17 @@ static BOOL store_listing( const struct lookup_cache_stamp *stamp, enum build_re
     slot = find_slot( stamp );
     if (slot && same_version( &slot->stamp, stamp ))
     {
+        slot->building = FALSE;
         if (result == BUILD_TOO_BIG || result == BUILD_REFUSED) slot->no_listing = TRUE;
+        else if (result == BUILD_OK && slot->listing && (slot->listing->quiet || !listing->quiet))
+        {
+            /* another thread stored one, and the new one is no better: keep the stored one */
+            listing->garbage = garbage;
+            garbage = listing;
+            ret = TRUE;
+        }
         else if (result == BUILD_OK)
         {
-            if (slot->listing) slot->relisted = TRUE;
             unlink_listing( slot, &garbage );
 
             /* make room: the least recently used folders other than this one go first */
@@ -627,8 +633,9 @@ static BOOL store_listing( const struct lookup_cache_stamp *stamp, enum build_re
  *
  * Called after a lookup in a folder was answered unknown and scanned. Counts the miss of the
  * folder at its version, and on the second miss reads the folder once and stores its listing.
- * A listing that was made too soon after the folder's last change is made again once the folder
- * has been quiet for 2 s. Returns TRUE when a listing of this version is stored.
+ * One thread at a time reads a folder; one that misses meanwhile scans. A listing that was made
+ * too soon after the folder's last change is made again once the folder has been quiet for 2 s.
+ * Returns TRUE when a listing of this version is stored.
  */
 BOOL lookup_cache_list( int root_fd, const char *dir, const struct lookup_cache_stamp *stamp )
 {
@@ -644,13 +651,14 @@ BOOL lookup_cache_list( int root_fd, const char *dir, const struct lookup_cache_
     mutex_lock( &lookup_cache_table.mutex );
     slot = get_slot( stamp, &garbage );
     slot->last_use = ++lookup_cache_table.tick;
-    if (slot->no_listing) wanted = FALSE;
+    if (slot->no_listing || slot->building) wanted = FALSE;
     else if (slot->listing)
     {
-        /* one that is trusted for misses needs no more; one that is not is made again, once */
-        wanted = !slot->listing->quiet && !slot->relisted && quiet;
+        /* one that is trusted for misses needs no more; one that is not is made again */
+        wanted = !slot->listing->quiet && quiet;
     }
     else wanted = ++slot->misses >= 2;
+    if (wanted) slot->building = TRUE;  /* a thread that misses meanwhile scans, and reads nothing */
     mutex_unlock( &lookup_cache_table.mutex );
     free_garbage( garbage );
     if (!wanted) return FALSE;
