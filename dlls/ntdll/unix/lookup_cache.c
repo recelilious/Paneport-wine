@@ -116,7 +116,11 @@ struct lookup_cache
     struct lookup_slot slots[LOOKUP_CACHE_MAX_DIRS];
 };
 
-static struct lookup_cache cache = { .mutex = PTHREAD_MUTEX_INITIALIZER, .once = PTHREAD_ONCE_INIT };
+static struct lookup_cache lookup_cache_table =
+{
+    .mutex = PTHREAD_MUTEX_INITIALIZER,
+    .once = PTHREAD_ONCE_INIT,
+};
 
 /* the pass that makes a listing collects records here, outside the lock */
 struct lookup_builder
@@ -135,7 +139,7 @@ static void init_cache(void)
 {
     const char *value = getenv( "PANEPORT_LOOKUP_CACHE" );
 
-    cache.enabled = !(value && !strcmp( value, "0" ));
+    lookup_cache_table.enabled = !(value && !strcmp( value, "0" ));
 }
 
 
@@ -146,8 +150,8 @@ static void init_cache(void)
  */
 BOOL lookup_cache_enabled(void)
 {
-    pthread_once( &cache.once, init_cache );
-    return cache.enabled;
+    pthread_once( &lookup_cache_table.once, init_cache );
+    return lookup_cache_table.enabled;
 }
 
 
@@ -281,7 +285,7 @@ static struct lookup_slot *find_slot( const struct lookup_cache_stamp *stamp )
     unsigned int i;
 
     for (i = 0; i < LOOKUP_CACHE_MAX_DIRS; i++)
-        if (cache.slots[i].used && same_folder( &cache.slots[i].stamp, stamp )) return &cache.slots[i];
+        if (lookup_cache_table.slots[i].used && same_folder( &lookup_cache_table.slots[i].stamp, stamp )) return &lookup_cache_table.slots[i];
     return NULL;
 }
 
@@ -292,7 +296,7 @@ static void unlink_listing( struct lookup_slot *slot, struct lookup_listing **ga
     struct lookup_listing *listing = slot->listing;
 
     if (!listing) return;
-    cache.bytes -= listing->size;
+    lookup_cache_table.bytes -= listing->size;
     listing->garbage = *garbage;
     *garbage = listing;
     slot->listing = NULL;
@@ -337,7 +341,7 @@ static struct lookup_slot *get_slot( const struct lookup_cache_stamp *stamp, str
     }
     for (i = 0; i < LOOKUP_CACHE_MAX_DIRS; i++)
     {
-        slot = &cache.slots[i];
+        slot = &lookup_cache_table.slots[i];
         if (!slot->used) break;
         if (!lru || slot->last_use < lru->last_use) lru = slot;
     }
@@ -348,7 +352,7 @@ static struct lookup_slot *get_slot( const struct lookup_cache_stamp *stamp, str
     }
     memset( slot, 0, sizeof(*slot) );
     slot->used = TRUE;
-    slot->last_use = ++cache.tick;
+    slot->last_use = ++lookup_cache_table.tick;
     slot->stamp = *stamp;
     return slot;
 }
@@ -375,10 +379,10 @@ enum lookup_cache_answer lookup_cache_find( const struct lookup_cache_stamp *sta
     if (!fold_name( name, length, fold )) return LOOKUP_CACHE_UNKNOWN;
     hash = hash_fold( fold, length );
 
-    mutex_lock( &cache.mutex );
+    mutex_lock( &lookup_cache_table.mutex );
     if ((slot = find_slot( stamp )))
     {
-        slot->last_use = ++cache.tick;
+        slot->last_use = ++lookup_cache_table.tick;
         if (!same_version( &slot->stamp, stamp )) reset_slot( slot, stamp, &garbage );
         else if (slot->listing)
         {
@@ -393,7 +397,7 @@ enum lookup_cache_answer lookup_cache_find( const struct lookup_cache_stamp *sta
             else if (slot->listing->quiet) answer = LOOKUP_CACHE_ABSENT;
         }
     }
-    mutex_unlock( &cache.mutex );
+    mutex_unlock( &lookup_cache_table.mutex );
     free_garbage( garbage );
     return answer;
 }
@@ -410,7 +414,7 @@ void lookup_cache_drop( const struct lookup_cache_stamp *stamp )
     struct lookup_listing *garbage = NULL;
     struct lookup_slot *slot;
 
-    mutex_lock( &cache.mutex );
+    mutex_lock( &lookup_cache_table.mutex );
     if ((slot = find_slot( stamp )))
     {
         unlink_listing( slot, &garbage );
@@ -419,7 +423,7 @@ void lookup_cache_drop( const struct lookup_cache_stamp *stamp )
         slot->no_listing = FALSE;
         slot->relisted = FALSE;
     }
-    mutex_unlock( &cache.mutex );
+    mutex_unlock( &lookup_cache_table.mutex );
     free_garbage( garbage );
 }
 
@@ -579,7 +583,7 @@ static BOOL store_listing( const struct lookup_cache_stamp *stamp, enum build_re
     BOOL ret = FALSE;
     unsigned int i;
 
-    mutex_lock( &cache.mutex );
+    mutex_lock( &lookup_cache_table.mutex );
     slot = find_slot( stamp );
     if (slot && same_version( &slot->stamp, stamp ))
     {
@@ -590,12 +594,12 @@ static BOOL store_listing( const struct lookup_cache_stamp *stamp, enum build_re
             unlink_listing( slot, &garbage );
 
             /* make room: the least recently used folders other than this one go first */
-            while (cache.bytes + listing->size > LOOKUP_CACHE_MAX_BYTES)
+            while (lookup_cache_table.bytes + listing->size > LOOKUP_CACHE_MAX_BYTES)
             {
                 other = NULL;
                 for (i = 0; i < LOOKUP_CACHE_MAX_DIRS; i++)
                 {
-                    s = &cache.slots[i];
+                    s = &lookup_cache_table.slots[i];
                     if (!s->used || !s->listing || s == slot) continue;
                     if (!other || s->last_use < other->last_use) other = s;
                 }
@@ -603,16 +607,16 @@ static BOOL store_listing( const struct lookup_cache_stamp *stamp, enum build_re
                 unlink_listing( other, &garbage );
                 memset( other, 0, sizeof(*other) );
             }
-            if (cache.bytes + listing->size <= LOOKUP_CACHE_MAX_BYTES)
+            if (lookup_cache_table.bytes + listing->size <= LOOKUP_CACHE_MAX_BYTES)
             {
                 slot->listing = listing;
-                slot->last_use = ++cache.tick;
-                cache.bytes += listing->size;
+                slot->last_use = ++lookup_cache_table.tick;
+                lookup_cache_table.bytes += listing->size;
                 ret = TRUE;
             }
         }
     }
-    mutex_unlock( &cache.mutex );
+    mutex_unlock( &lookup_cache_table.mutex );
     free_garbage( garbage );
     return ret;
 }
@@ -637,9 +641,9 @@ BOOL lookup_cache_list( int root_fd, const char *dir, const struct lookup_cache_
     if (LOOKUP_CACHE_CLOCK( &now )) quiet = FALSE;
     else quiet = is_quiet( stamp, &now );
 
-    mutex_lock( &cache.mutex );
+    mutex_lock( &lookup_cache_table.mutex );
     slot = get_slot( stamp, &garbage );
-    slot->last_use = ++cache.tick;
+    slot->last_use = ++lookup_cache_table.tick;
     if (slot->no_listing) wanted = FALSE;
     else if (slot->listing)
     {
@@ -647,7 +651,7 @@ BOOL lookup_cache_list( int root_fd, const char *dir, const struct lookup_cache_
         wanted = !slot->listing->quiet && !slot->relisted && quiet;
     }
     else wanted = ++slot->misses >= 2;
-    mutex_unlock( &cache.mutex );
+    mutex_unlock( &lookup_cache_table.mutex );
     free_garbage( garbage );
     if (!wanted) return FALSE;
 
