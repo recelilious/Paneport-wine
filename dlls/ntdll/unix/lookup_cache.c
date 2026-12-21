@@ -72,6 +72,7 @@
 #define LOOKUP_CACHE_MAX_DIRS   64                   /* folders, with or without a listing */
 #define LOOKUP_CACHE_MAX_BYTES  (8 * 1024 * 1024)    /* all listings together */
 #define LOOKUP_CACHE_QUIET_SEC  2                    /* age that makes a listing trusted for misses */
+#define LOOKUP_CACHE_MAX_MISSES 32                   /* most misses that make a listing */
 
 /* the clock of the rule for misses; a test may define its own, and the product does not */
 #ifndef LOOKUP_CACHE_CLOCK
@@ -102,6 +103,8 @@ struct lookup_slot
     unsigned int              misses;     /* misses scanned at this version */
     BOOL                      no_listing; /* it cannot be listed at this version: do not try again */
     BOOL                      building;   /* a thread is reading the folder for a listing */
+    BOOL                      answered;   /* the listing has answered a lookup */
+    unsigned int              need;       /* misses at one version that make a listing; 0 is 2 */
     struct lookup_listing    *listing;
     ULONGLONG                 last_use;
 };
@@ -315,15 +318,25 @@ static void free_garbage( struct lookup_listing *garbage )
 }
 
 
-/* gives the slot a new version, which drops its listing and its record of misses */
+/* gives the slot a new version, which drops its listing and its record of misses. A listing that
+ * goes without having answered a lookup was wasted, as it is for a folder that changes between
+ * two lookups, so the folder then needs twice the misses for its next listing, up to a bound; a
+ * listing that answers sets it back to 2. */
 static void reset_slot( struct lookup_slot *slot, const struct lookup_cache_stamp *stamp,
                         struct lookup_listing **garbage )
 {
+    if (slot->listing && !slot->answered)
+    {
+        unsigned int need = slot->need ? slot->need : 2;
+
+        slot->need = need < LOOKUP_CACHE_MAX_MISSES ? 2 * need : need;
+    }
     unlink_listing( slot, garbage );
     slot->stamp = *stamp;
     slot->misses = 0;
     slot->no_listing = FALSE;
     slot->building = FALSE;
+    slot->answered = FALSE;
 }
 
 
@@ -395,6 +408,11 @@ enum lookup_cache_answer lookup_cache_find( const struct lookup_cache_stamp *sta
                 }
             }
             else if (slot->listing->quiet) answer = LOOKUP_CACHE_ABSENT;
+            if (answer != LOOKUP_CACHE_UNKNOWN)
+            {
+                slot->answered = TRUE;
+                slot->need = 0;
+            }
         }
     }
     mutex_unlock( &lookup_cache_table.mutex );
@@ -421,6 +439,7 @@ void lookup_cache_drop( const struct lookup_cache_stamp *stamp )
         slot->stamp = *stamp;
         slot->misses = 1;
         slot->no_listing = FALSE;
+        slot->answered = FALSE;
     }
     mutex_unlock( &lookup_cache_table.mutex );
     free_garbage( garbage );
@@ -598,6 +617,7 @@ static BOOL store_listing( const struct lookup_cache_stamp *stamp, enum build_re
         else if (result == BUILD_OK)
         {
             unlink_listing( slot, &garbage );
+            slot->answered = FALSE;
 
             /* make room: the least recently used folders other than this one go first */
             while (lookup_cache_table.bytes + listing->size > LOOKUP_CACHE_MAX_BYTES)
@@ -632,10 +652,10 @@ static BOOL store_listing( const struct lookup_cache_stamp *stamp, enum build_re
  *           lookup_cache_list
  *
  * Called after a lookup in a folder was answered unknown and scanned. Counts the miss of the
- * folder at its version, and on the second miss reads the folder once and stores its listing.
- * One thread at a time reads a folder; one that misses meanwhile scans. A listing that was made
- * too soon after the folder's last change is made again once the folder has been quiet for 2 s.
- * Returns TRUE when a listing of this version is stored.
+ * folder at its version, and on the second miss reads the folder once and stores its listing; a
+ * folder whose listings went unused needs more misses (see reset_slot). One thread at a time reads
+ * a folder. A listing that was made too soon after the folder's last change is made again once the
+ * folder has been quiet for 2 s. Returns TRUE when a listing of this version is stored.
  */
 BOOL lookup_cache_list( int root_fd, const char *dir, const struct lookup_cache_stamp *stamp )
 {
@@ -657,7 +677,7 @@ BOOL lookup_cache_list( int root_fd, const char *dir, const struct lookup_cache_
         /* one that is trusted for misses needs no more; one that is not is made again */
         wanted = !slot->listing->quiet && quiet;
     }
-    else wanted = ++slot->misses >= 2;
+    else wanted = ++slot->misses >= (slot->need ? slot->need : 2);
     if (wanted) slot->building = TRUE;  /* a thread that misses meanwhile scans, and reads nothing */
     mutex_unlock( &lookup_cache_table.mutex );
     free_garbage( garbage );
