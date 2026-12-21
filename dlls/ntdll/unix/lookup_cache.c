@@ -288,7 +288,9 @@ static struct lookup_slot *find_slot( const struct lookup_cache_stamp *stamp )
     unsigned int i;
 
     for (i = 0; i < LOOKUP_CACHE_MAX_DIRS; i++)
-        if (lookup_cache_table.slots[i].used && same_folder( &lookup_cache_table.slots[i].stamp, stamp )) return &lookup_cache_table.slots[i];
+        if (lookup_cache_table.slots[i].used &&
+            same_folder( &lookup_cache_table.slots[i].stamp, stamp ))
+            return &lookup_cache_table.slots[i];
     return NULL;
 }
 
@@ -678,7 +680,7 @@ BOOL lookup_cache_list( int root_fd, const char *dir, const struct lookup_cache_
         wanted = !slot->listing->quiet && quiet;
     }
     else wanted = ++slot->misses >= (slot->need ? slot->need : 2);
-    if (wanted) slot->building = TRUE;  /* a thread that misses meanwhile scans, and reads nothing */
+    if (wanted) slot->building = TRUE;  /* a thread that misses meanwhile scans */
     mutex_unlock( &lookup_cache_table.mutex );
     free_garbage( garbage );
     if (!wanted) return FALSE;
