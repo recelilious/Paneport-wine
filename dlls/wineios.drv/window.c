@@ -57,6 +57,7 @@ static struct list windows = LIST_INIT( windows );
 static DWORD *screen;
 static SIZE screen_size;
 static HWND inactive_window;  /* the window that the driver took focus from, or 0 */
+static BOOL inactive_covered; /* that window covered the monitor when the driver took focus */
 
 
 static struct window *find_window( HWND hwnd )
@@ -327,7 +328,8 @@ void iosdrv_post_activation( BOOL active )
 
     if (!active)
     {
-        if ((hwnd = NtUserGetForegroundWindow())) NtUserPostMessage( hwnd, WM_IOSDRV_ACTIVATE, FALSE, 0 );
+        hwnd = NtUserGetForegroundWindow();
+        if (hwnd) NtUserPostMessage( hwnd, WM_IOSDRV_ACTIVATE, FALSE, 0 );
         return;
     }
 
@@ -336,7 +338,8 @@ void iosdrv_post_activation( BOOL active )
     iosdrv_unlock();
     if (hwnd && !NtUserPostMessage( hwnd, WM_IOSDRV_ACTIVATE, TRUE, 0 ))
     {
-        /* the window is gone */
+        /* the window is gone; one whose thread is ending takes the post and drops it, and keeps
+         * its entry until the post of the next attach fails */
         iosdrv_lock();
         if (inactive_window == hwnd) inactive_window = 0;
         iosdrv_unlock();
@@ -348,6 +351,8 @@ void iosdrv_post_activation( BOOL active )
 static void deactivate_app( HWND hwnd )
 {
     HWND foreground = NtUserGetForegroundWindow();
+    SIZE size = iosdrv_monitor_size();
+    struct window *window;
 
     if (!foreground) return;
     if (NtUserGetWindowThread( foreground, NULL ) != NtUserGetWindowThread( hwnd, NULL ))
@@ -359,7 +364,20 @@ static void deactivate_app( HWND hwnd )
 
     iosdrv_lock();
     inactive_window = foreground;
+    window = find_window( foreground );
+    inactive_covered = window && window->rect.left <= 0 && window->rect.top <= 0 &&
+                       window->rect.right >= size.cx && window->rect.bottom >= size.cy;
     iosdrv_unlock();
+
+    if (iosdrv_active_wanted())
+    {
+        /* the layer came back after the test of the post, and the thread that took that change
+         * may have found no window to give focus back to: either it saw this one, or this sees it */
+        iosdrv_lock();
+        if (inactive_window == foreground) inactive_window = 0;
+        iosdrv_unlock();
+        return;
+    }
 
     /* no menu, capture or clip of the cursor stays */
     NtUserMessageCall( foreground, WM_CANCELMODE, 0, 0, NULL, NtUserSendMessage, FALSE );
@@ -376,10 +394,12 @@ static void deactivate_app( HWND hwnd )
 static void activate_app( HWND hwnd )
 {
     HWND saved;
+    BOOL covered;
     DWORD style;
 
     iosdrv_lock();
     saved = inactive_window;
+    covered = inactive_covered;
     iosdrv_unlock();
     if (!saved) return;
 
@@ -404,18 +424,27 @@ static void activate_app( HWND hwnd )
 
     if (style & WS_MINIMIZE)
     {
-        /* the program minimised it when it lost focus, and no taskbar restores it on the phone */
+        /* the program minimised it when it lost focus, and no taskbar restores it on the phone; the
+         * restore activates it, as a click on the taskbar does, even if the program has activated
+         * another window meanwhile */
         if (!NtUserGetForegroundWindow()) NtUserSetForegroundWindowInternal( hwnd );
         NtUserMessageCall( hwnd, WM_SYSCOMMAND, SC_RESTORE, 0, NULL, NtUserSendMessage, FALSE );
-        /* a fit after a change of the monitor's size passed it over, while it lay off the monitor */
-        NtUserPostMessage( hwnd, WM_IOSDRV_FIT_MONITOR, 0, 0 );
-        return;
+        /* a fit after a change of the monitor's size passed it over, while it lay off the monitor;
+         * only a window that covered the monitor is fitted, as in iosdrv_fit_windows */
+        if (covered) NtUserPostMessage( hwnd, WM_IOSDRV_FIT_MONITOR, 0, 0 );
+    }
+    else
+    {
+        /* the program gave a window focus itself meanwhile */
+        if (NtUserGetForegroundWindow()) return;
+        /* WM_ACTIVATEAPP, WM_NCACTIVATE, WM_ACTIVATE and WM_SETFOCUS */
+        NtUserSetForegroundWindowInternal( hwnd );
     }
 
-    /* the program gave a window focus itself meanwhile */
-    if (NtUserGetForegroundWindow()) return;
-    /* WM_ACTIVATEAPP, WM_NCACTIVATE, WM_ACTIVATE and WM_SETFOCUS */
-    NtUserSetForegroundWindowInternal( hwnd );
+    /* the layer went again after the test of the post, and the thread that took that change may
+     * have found no window in the foreground then; if it posted too, the second deactivation finds
+     * no window in the foreground and returns */
+    if (!iosdrv_active_wanted()) NtUserPostMessage( hwnd, WM_IOSDRV_ACTIVATE, FALSE, 0 );
 }
 
 
