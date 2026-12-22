@@ -97,6 +97,8 @@ static LONG process_state;               /* its WINE_PANEPORT_PROCESS_ state, or
 static DWORD process_exit_code;          /* its exit code, once it ended */
 static int std_fds[3] = { -1, -1, -1 };  /* its standard handles until they are wrapped */
 static char *program_path;               /* its program, as a Windows path */
+static char *working_path;               /* the folder that it starts in, as a Windows path with a
+                                          * final backslash, or NULL for the program's folder */
 
 /* The drive letter that the launch maps to the program's folder. */
 #define PANEPORT_PROGRAM_DRIVE 'd'
@@ -1214,22 +1216,22 @@ void paneport_close_std_fds(void)
 /***********************************************************************
  *           paneport_initial_directory
  *
- * The process's first current folder, as an NT path with a final backslash: its program's
- * folder, as a launcher would choose it.
+ * The process's first current folder, as an NT path with a final backslash: the one that the
+ * launch names, or its program's folder, as a launcher would choose it.
  */
 WCHAR *paneport_initial_directory(void)
 {
-    const char *end;
+    const char *end, *path = working_path ? working_path : program_path;
     WCHAR *ret;
     size_t len;
     DWORD count;
 
-    if (!program_path || !(end = strrchr( program_path, '\\' ))) return NULL;
-    len = end - program_path + 1;
+    if (!path || !(end = strrchr( path, '\\' ))) return NULL;
+    len = end - path + 1;
     if (!(ret = malloc( (len + 5) * sizeof(WCHAR) ))) return NULL;
     ascii_to_unicode( ret, "\\??\\", 4 );
     /* a character of more than one byte gives one WCHAR, or two, but never more than its bytes */
-    count = ntdll_umbstowcs( program_path, len, ret + 4, len );
+    count = ntdll_umbstowcs( path, len, ret + 4, len );
     ret[count + 4] = 0;
     return ret;
 }
@@ -2086,6 +2088,70 @@ static char *make_program_path( const struct wine_paneport_launch *launch )
 
 
 /***********************************************************************
+ *           get_working_folder
+ *
+ * The folder of a launch that the program starts in, or NULL when the launch names none or comes
+ * from a host that does not know the member.
+ */
+static const char *get_working_folder( const struct wine_paneport_launch *launch )
+{
+    if (launch->struct_size < sizeof(*launch)) return NULL;
+    return launch->working_folder;
+}
+
+
+/***********************************************************************
+ *           check_working_folder
+ *
+ * Whether a program can start in the folder: it lies below the drive of the launch, by names that
+ * need no resolving, and it fits into the current folder of Windows, MAX_PATH WCHARs with the
+ * drive, the final backslash and the final null.
+ */
+static BOOL check_working_folder( const char *folder )
+{
+    const char *p, *name = folder;
+    size_t count = 0;
+
+    if (!strcmp( folder, "." )) return TRUE;
+    for (p = folder; ; p++)
+    {
+        if (!*p || *p == '/' || *p == '\\')
+        {
+            if (p == name || (p == name + 1 && name[0] == '.') ||
+                (p == name + 2 && name[0] == '.' && name[1] == '.'))
+                return FALSE;
+            if (!*p) break;
+            name = p + 1;
+        }
+        if (*p == ':') return FALSE;
+        /* a character of UTF-8 starts with one byte that is no continuation, and one of four
+         * bytes takes two WCHARs */
+        if ((*p & 0xc0) != 0x80) count += (*p & 0xf8) == 0xf0 ? 2 : 1;
+    }
+    return count <= MAX_PATH - 5;
+}
+
+
+/***********************************************************************
+ *           make_working_path
+ *
+ * The folder that the program starts in as a Windows path with a final backslash.
+ */
+static char *make_working_path( const char *folder )
+{
+    char *ret, *p;
+
+    if (!(ret = malloc( strlen( folder ) + 5 ))) return NULL;
+    sprintf( ret, "%c:\\", PANEPORT_PROGRAM_DRIVE - 'a' + 'A' );
+    if (!strcmp( folder, "." )) return ret;
+    strcat( ret, folder );
+    strcat( ret, "\\" );
+    for (p = ret; *p; p++) if (*p == '/') *p = '\\';
+    return ret;
+}
+
+
+/***********************************************************************
  *           make_argv
  */
 static char **make_argv( const char *program, const char *arguments )
@@ -2284,10 +2350,15 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
     pthread_attr_t attr;
     pthread_t thread;
     char **argv;
+    const char *folder;
     int sockets[2];
 
-    if (!launch || launch->struct_size < sizeof(*launch) || !launch->program || !launch->program[0] ||
+    if (!launch || launch->struct_size < WINE_PANEPORT_LAUNCH_SIZE_V5 ||
+        !launch->program || !launch->program[0] ||
         (launch->program_folder && launch->program_folder[0] != '/'))
+        return PP_WINE_E_INVALID_ARGUMENT;
+    if ((folder = get_working_folder( launch )) &&
+        (!launch->program_folder || !check_working_folder( folder )))
         return PP_WINE_E_INVALID_ARGUMENT;
 
     pthread_mutex_lock( &paneport_mutex );
@@ -2304,6 +2375,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
         (std_fds[1] = duplicate_std_fd( launch->stdout_fd, O_WRONLY )) == -1 ||
         (std_fds[2] = duplicate_std_fd( launch->stderr_fd, O_WRONLY )) == -1 ||
         !(program_path = make_program_path( launch )) ||
+        (folder && !(working_path = make_working_path( folder ))) ||
         !(argv = make_argv( program_path, launch->arguments )))
     {
         paneport_log( PP_WINE_LOG_ERROR, "the launch could not be prepared (%s)", strerror( errno ));
