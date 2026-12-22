@@ -349,6 +349,7 @@ DECLSPEC_EXPORT void __wine_paneport_server_run( void *unused )
     pthread_sigmask( SIG_BLOCK, &sigset, NULL );
 
     main_loop();
+    drop_unstarted_processes();
 
     pthread_mutex_lock( &control_mutex );
     control_state = CONTROL_ENDED;

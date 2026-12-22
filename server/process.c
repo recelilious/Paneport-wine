@@ -1101,6 +1101,32 @@ void resume_process( struct process *process )
     }
 }
 
+/* give up a process that never got a thread; nothing else ends it, since it and its startup info
+ * hold a reference to each other, and its handles would keep its creator's files open */
+static int drop_unstarted_process( struct process *process )
+{
+    if (process->startup_state != STARTUP_IN_PROGRESS || !list_empty( &process->thread_list )) return 0;
+    grab_object( process );
+    process->is_terminating = 1;
+    close_process_handles( process );
+    set_process_startup_state( process, STARTUP_ABORTED );
+    release_object( process );
+    return 1;
+}
+
+/* the same for all of them, at the end of the session */
+void drop_unstarted_processes(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < used_ptid_entries; i++)
+    {
+        struct object *obj = ptid_entries[i].ptr;
+
+        if (obj && obj->ops == &process_ops) drop_unstarted_process( (struct process *)obj );
+    }
+}
+
 /* kill a process on the spot */
 void kill_process( struct process *process, int violent_death )
 {
@@ -1108,6 +1134,7 @@ void kill_process( struct process *process, int violent_death )
     {
         release_object( process->msg_fd );
         process->msg_fd = NULL;
+        if (drop_unstarted_process( process )) return;  /* its creator is gone, or gave it up */
     }
 
     if (process->sigkill_timeout) return;  /* already waiting for it to die */

@@ -54,5 +54,6 @@ extern void quit_main_loop(void);
 
 extern void terminate_client_process( unsigned int client, int exit_code );
 extern void stop_paneport_session(void);
+extern void drop_unstarted_processes(void);
 
 #endif  /* __WINE_SERVER_PANEPORT_H */
