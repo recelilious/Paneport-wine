@@ -491,6 +491,35 @@ static int xattr_fget( int filedes, const char *name, void *value, size_t size )
 }
 
 
+/* get the path of a directory for the functions that take no descriptor of it */
+static BOOL get_dir_path( int fd, char *path, size_t size )
+{
+#ifdef F_GETPATH
+    return size >= PATH_MAX && fcntl( fd, F_GETPATH, path ) != -1;
+#elif defined(__linux__)
+    return snprintf( path, size, "/proc/self/fd/%d", fd ) < size;
+#else
+    return FALSE;
+#endif
+}
+
+
+/* get an extended attribute of a file in a directory; full_path is NULL when the path is not known */
+static int xattr_get_at( int root_fd, const char *path, const char *full_path, const char *name,
+                         void *value, size_t size )
+{
+    int fd, ret, err;
+
+    if (full_path) return xattr_get( full_path, name, value, size );
+    if ((fd = openat( root_fd, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC )) == -1) return -1;
+    ret = xattr_fget( fd, name, value, size );
+    err = errno;
+    close( fd );
+    errno = err;
+    return ret;
+}
+
+
 /* get space from the current directory data buffer, allocating a new one if necessary */
 static void *get_dir_data_space( struct dir_data *data, unsigned int size )
 {
@@ -1490,22 +1519,25 @@ static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
 }
 
 
-/* get the stat info and file attributes for a file (by name) */
-static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG *reparse_tag )
+/* get the stat info and file attributes for a file (by name)
+ * root_fd is the directory of a relative name, and root_path its path, if it is known */
+static int get_file_info( int root_fd, const char *root_path, const char *path, struct stat *st,
+                          ULONG *attr, ULONG *reparse_tag )
 {
     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
     size_t len = strlen( path );
-    char *parent_path;
+    char *parent_path, *full_path = NULL;
+    const char *xattr_path = path;
     char attr_data[65];
     int attr_len, ret;
 
     *attr = 0;
-    ret = lstat( path, st );
+    ret = fstatat( root_fd, path, st, AT_SYMLINK_NOFOLLOW );
     if (ret == -1) return ret;
     if (reparse_tag) *reparse_tag = 0;
     if (S_ISLNK( st->st_mode ))
     {
-        ret = stat( path, st );
+        ret = fstatat( root_fd, path, st, 0 );
         if (ret == -1) return ret;
         /* is a symbolic link and a directory, consider these "reparse points" */
         if (S_ISDIR( st->st_mode ))
@@ -1521,7 +1553,7 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
         /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
         strcpy( parent_path, path );
         strcat( parent_path, "/.." );
-        if (!stat( parent_path, &parent_st )
+        if (!fstatat( root_fd, parent_path, &parent_st, 0 )
                 && (st->st_dev != parent_st.st_dev || st->st_ino == parent_st.st_ino))
         {
             *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
@@ -1532,30 +1564,40 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
     }
     *attr |= get_file_attributes( st );
 
-    attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
+    if (root_fd != AT_FDCWD)
+    {
+        if (root_path && (full_path = malloc( strlen( root_path ) + len + 2 )))
+            sprintf( full_path, "%s/%s", root_path, path );
+        xattr_path = full_path;
+    }
+
+    attr_len = xattr_get_at( root_fd, path, xattr_path, XATTR_REPARSE, buffer, sizeof(buffer) );
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
         if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
     }
 
-    attr_len = xattr_get( path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+    attr_len = xattr_get_at( root_fd, path, xattr_path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
     if (attr_len != -1)
         *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
     else
     {
         if (is_hidden_file( path ))
             *attr |= FILE_ATTRIBUTE_HIDDEN;
-        if (errno == ENOTSUP) return ret;
+        if (errno == ENOTSUP) goto done;
 #ifdef ENODATA
-        if (errno == ENODATA) return ret;
+        if (errno == ENODATA) goto done;
 #endif
 #ifdef ENOATTR
-        if (errno == ENOATTR) return ret;
+        if (errno == ENOATTR) goto done;
 #endif
         WARN( "Failed to get extended attribute " SAMBA_XATTR_DOS_ATTRIB " from %s. errno %d (%s)\n",
               debugstr_a(path), errno, strerror( errno ) );
     }
+
+done:
+    free( full_path );
     return ret;
 }
 
@@ -2161,8 +2203,8 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
  *
  * Return a directory entry from the cached data.
  */
-static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, IO_STATUS_BLOCK *io,
-                                    ULONG max_length, FILE_INFORMATION_CLASS class,
+static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, int fd, const char *path, void *info_ptr,
+                                    IO_STATUS_BLOCK *io, ULONG max_length, FILE_INFORMATION_CLASS class,
                                     union file_directory_info **last_info )
 {
     const struct dir_data_names *names = &dir_data->names[dir_data->pos];
@@ -2170,7 +2212,7 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, I
     struct stat st;
     ULONG name_len, start, dir_size, attributes, reparse_tag;
 
-    if (get_file_info( names->unix_name, &st, &attributes, &reparse_tag ) == -1)
+    if (get_file_info( fd, path, names->unix_name, &st, &attributes, &reparse_tag ) == -1)
     {
         TRACE( "file no longer exists %s\n", debugstr_a(names->unix_name) );
         return STATUS_SUCCESS;
@@ -2324,7 +2366,7 @@ done:
  * Read a single file from a directory by determining whether the file
  * identified by mask exists using getattrlist.
  */
-static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const char *unix_name )
+static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, int fd, const char *unix_name )
 {
     struct attrlist attrlist;
 #pragma pack(push,4)
@@ -2340,7 +2382,7 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
     memset( &attrlist, 0, sizeof(attrlist) );
     attrlist.bitmapcount = ATTR_BIT_MAP_COUNT;
     attrlist.commonattr = ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
-    if (getattrlist( unix_name, &attrlist, &buffer, sizeof(buffer), FSOPT_NOFOLLOW ) == -1)
+    if (getattrlistat( fd, unix_name, &attrlist, &buffer, sizeof(buffer), FSOPT_NOFOLLOW ) == -1)
         return STATUS_NO_SUCH_FILE;
     /* If unix_name named a symlink, the above may have succeeded even if the symlink is broken.
        Check that with another call without FSOPT_NOFOLLOW.  We don't ask for any attributes. */
@@ -2348,7 +2390,7 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
     {
         u_int32_t dummy;
         attrlist.commonattr = 0;
-        if (getattrlist( unix_name, &attrlist, &dummy, sizeof(dummy), 0 ) == -1)
+        if (getattrlistat( fd, unix_name, &attrlist, &dummy, sizeof(dummy), 0 ) == -1)
             return STATUS_NO_SUCH_FILE;
     }
 
@@ -2367,13 +2409,13 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
  * Read a single file from a directory by determining whether the file
  * identified by mask exists using stat.
  */
-static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *unix_name )
+static NTSTATUS read_directory_data_stat( struct dir_data *data, int fd, const char *unix_name )
 {
     struct stat st;
 
     /* if the file system is not case sensitive we can't find the actual name through stat() */
-    if (!get_dir_case_sensitivity( AT_FDCWD, "." )) return STATUS_NO_SUCH_FILE;
-    if (stat( unix_name, &st ) == -1) return STATUS_NO_SUCH_FILE;
+    if (!get_dir_case_sensitivity( fd, "." )) return STATUS_NO_SUCH_FILE;
+    if (fstatat( fd, unix_name, &st, 0 ) == -1) return STATUS_NO_SUCH_FILE;
 
     TRACE( "found %s\n", debugstr_a(unix_name) );
 
@@ -2388,13 +2430,19 @@ static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *uni
  *
  * Read a directory using the POSIX readdir interface; helper for NtQueryDirectoryFile.
  */
-static NTSTATUS read_directory_data_readdir( struct dir_data *data, const UNICODE_STRING *mask )
+static NTSTATUS read_directory_data_readdir( struct dir_data *data, int fd, const UNICODE_STRING *mask )
 {
     struct dirent *de;
     NTSTATUS status = STATUS_NO_MEMORY;
-    DIR *dir = opendir( "." );
+    DIR *dir;
 
-    if (!dir) return STATUS_NO_SUCH_FILE;
+    /* a descriptor with a position of its own: other handles can share the one of fd */
+    if ((fd = openat( fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return errno_to_status( errno );
+    if (!(dir = fdopendir( fd )))
+    {
+        close( fd );
+        return STATUS_NO_SUCH_FILE;
+    }
 
     if (!append_entry( data, ".", NULL, mask )) goto done;
     if (!append_entry( data, "..", NULL, mask )) goto done;
@@ -2434,13 +2482,13 @@ static NTSTATUS read_directory_data( struct dir_data *data, int fd, const UNICOD
         {
             unix_name[ret] = 0;
 #ifdef HAVE_GETATTRLIST
-            if (!(status = read_directory_data_getattrlist( data, unix_name ))) return status;
+            if (!(status = read_directory_data_getattrlist( data, fd, unix_name ))) return status;
 #endif
-            if (!(status = read_directory_data_stat( data, unix_name ))) return status;
+            if (!(status = read_directory_data_stat( data, fd, unix_name ))) return status;
         }
     }
 
-    return read_directory_data_readdir( data, mask );
+    return read_directory_data_readdir( data, fd, mask );
 }
 
 
@@ -2606,7 +2654,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
                                       FILE_INFORMATION_CLASS info_class, BOOLEAN single_entry,
                                       UNICODE_STRING *mask, BOOLEAN restart_scan )
 {
-    int cwd, fd, needs_close;
+    int fd, needs_close;
     enum server_fd_type type;
     struct dir_data *data;
     unsigned int status;
@@ -2661,33 +2709,31 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 
     mutex_lock( &get_process()->dir_mutex );
 
-    cwd = open( ".", O_RDONLY );
-    if (fchdir( fd ) != -1)
+    /* everything goes through the directory's descriptor: the current directory is the Unix process's */
+    if (!(status = get_cached_dir_data( handle, &data, fd, mask, restart_scan )))
     {
-        if (!(status = get_cached_dir_data( handle, &data, fd, mask, restart_scan )))
+        union file_directory_info *last_info = NULL;
+        char path[PATH_MAX];
+        BOOL has_path = get_dir_path( fd, path, sizeof(path) );
+
+        while (!status && data->pos < data->count)
         {
-            union file_directory_info *last_info = NULL;
-
-            while (!status && data->pos < data->count)
-            {
-                status = get_dir_data_entry( data, buffer, io, length, info_class, &last_info );
-                if (!status || status == STATUS_BUFFER_OVERFLOW) data->pos++;
-                if (single_entry && last_info) break;
-            }
-
-            if (!last_info) status = STATUS_NO_MORE_FILES;
-            else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
+            status = get_dir_data_entry( data, fd, has_path ? path : NULL, buffer, io, length,
+                                         info_class, &last_info );
+            if (!status || status == STATUS_BUFFER_OVERFLOW) data->pos++;
+            if (single_entry && last_info) break;
         }
-        if (cwd == -1 || fchdir( cwd ) == -1) chdir( "/" );
+
+        if (!last_info) status = STATUS_NO_MORE_FILES;
+        else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
     }
-    else status = errno_to_status( errno );
 
     if (status != STATUS_NO_SUCH_FILE) io->Status = status;
 
+    /* before the unlock, at which a thread that has been ended leaves */
+    if (needs_close) close( fd );
     mutex_unlock( &get_process()->dir_mutex );
 
-    if (needs_close) close( fd );
-    if (cwd != -1) close( cwd );
     TRACE( "=> %x (%ld)\n", status, io->Information );
     return status;
 }
@@ -4637,7 +4683,7 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
         ULONG attributes;
         struct stat st;
 
-        if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
+        if (get_file_info( AT_FDCWD, NULL, unix_name, &st, &attributes, NULL ) == -1)
             status = errno_to_status( errno );
         else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
             status = STATUS_INVALID_INFO_CLASS;
@@ -4666,7 +4712,7 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
         ULONG attributes;
         struct stat st;
 
-        if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
+        if (get_file_info( AT_FDCWD, NULL, unix_name, &st, &attributes, NULL ) == -1)
             status = errno_to_status( errno );
         else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
             status = STATUS_INVALID_INFO_CLASS;
