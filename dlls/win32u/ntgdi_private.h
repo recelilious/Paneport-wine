@@ -2,6 +2,7 @@
  * GDI definitions
  *
  * Copyright 1993 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: lets a GDI object be freed without its handle, at the end of its Windows process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31,11 +32,17 @@
 /* Undocumented value for DIB's color use: indicates a mono DIB w/o pal entries */
 #define DIB_PAL_INDICES 2
 
+struct gdi_obj_header;
+
 struct gdi_obj_funcs
 {
     INT     (*pGetObjectW)( HGDIOBJ handle, INT count, LPVOID buffer );
     BOOL    (*pUnrealizeObject)( HGDIOBJ handle );
     BOOL    (*pDeleteObject)( HGDIOBJ handle );
+    /* Frees an object whose process has ended, on a thread that belongs to no process. What the
+     * object names by a handle and what is memory of the process is freed elsewhere. NULL if the
+     * object is a single block. */
+    void    (*pFreeObject)( struct gdi_obj_header *obj );
 };
 
 struct gdi_obj_header

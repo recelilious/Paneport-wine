@@ -2,6 +2,7 @@
  * GDI device-independent bitmaps
  *
  * Copyright 1993,1994  Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: frees the objects of a Windows process that has ended.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -83,12 +84,14 @@ WINE_DEFAULT_DEBUG_CHANNEL(bitmap);
 
 static INT DIB_GetObject( HGDIOBJ handle, INT count, LPVOID buffer );
 static BOOL DIB_DeleteObject( HGDIOBJ handle );
+static void DIB_FreeObject( struct gdi_obj_header *obj );
 
 static const struct gdi_obj_funcs dib_funcs =
 {
     DIB_GetObject,     /* pGetObjectW */
     NULL,              /* pUnrealizeObject */
-    DIB_DeleteObject   /* pDeleteObject */
+    DIB_DeleteObject,  /* pDeleteObject */
+    DIB_FreeObject     /* pFreeObject */
 };
 
 /***********************************************************************
@@ -1585,8 +1588,7 @@ static BOOL memory_dib_DeleteObject( HGDIOBJ handle )
 
     if (!(bmp = free_gdi_handle( handle ))) return FALSE;
 
-    free( bmp->color_table );
-    free( bmp );
+    DIB_FreeObject( &bmp->obj );
     return TRUE;
 }
 
@@ -1595,6 +1597,7 @@ static const struct gdi_obj_funcs memory_dib_funcs =
 {
     .pGetObjectW = DIB_GetObject,
     .pDeleteObject = memory_dib_DeleteObject,
+    .pFreeObject = DIB_FreeObject,
 };
 
 /***********************************************************************
@@ -1781,7 +1784,20 @@ static BOOL DIB_DeleteObject( HGDIOBJ handle )
         NtFreeVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, &size, MEM_RELEASE );
     }
 
+    DIB_FreeObject( &bmp->obj );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           DIB_FreeObject
+ *
+ * The bits are memory of the process.
+ */
+static void DIB_FreeObject( struct gdi_obj_header *obj )
+{
+    BITMAPOBJ *bmp = CONTAINING_RECORD( obj, BITMAPOBJ, obj );
+
     free( bmp->color_table );
     free( bmp );
-    return TRUE;
 }
