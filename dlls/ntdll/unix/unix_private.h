@@ -13,6 +13,7 @@
  * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
  * Changed for Paneport on 2026-12-22: declares the window of a 32-bit process of wow64_window.c, and includes wine/wow64window.h.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
+ * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_paneport_take_steam_token.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -591,6 +592,7 @@ extern NTSTATUS unixcall_jit_write_protect( void *args );
 extern NTSTATUS unixcall_jit_get_write_address( void *args );
 extern NTSTATUS unixcall_jit_get_code_limit( void *args );
 extern NTSTATUS unixcall_code_watch( void *args );
+extern NTSTATUS unixcall_paneport_take_steam_token( void *args );
 extern struct _TEB * volatile *current_teb_ptr;
 #ifdef _WIN64
 extern NTSTATUS wow64_wine_dbg_write( void *args );

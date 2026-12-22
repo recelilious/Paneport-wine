@@ -180,6 +180,18 @@ done:
 
 
 /***********************************************************************
+ *           iosdrv_wait_for_present
+ *
+ * Waits until the host lets the next present of a swapchain go, under a frame rate cap. The host
+ * takes no lock for it, so unlike in every other call of the host the thread may end inside it:
+ * the caller holds no lock and leaves the signals open.
+ */
+void iosdrv_wait_for_present(void)
+{
+    if (bridge) bridge->wait_for_present();
+}
+
+/***********************************************************************
  *           iosdrv_report_present
  *
  * Tells the host of one present of a swapchain, for its frame times. The host takes the time and
