@@ -116,6 +116,8 @@ static inline ULONG_PTR get_system_affinity_mask(void)
 /* how many records there can be at once; the slot of a record is below it, and 0 is first_process's */
 #define PROCESS_SLOTS 64
 
+#define MAX_LOST_CODE_WATCHES 32
+
 struct ntdll_process
 {
     struct unix_process unix_process;   /* the part that every Unix library sees */
@@ -193,6 +195,12 @@ struct ntdll_process
     size_t       teb_size;              /* the size of a TEB with what lies beside it */
     void       **free_tebs;             /* the TEBs of ended threads; each starts with the next one */
     struct list  teb_threads;           /* the threads that have a TEB */
+    /* the host pages of the process whose code watch a write of the Unix side ended, for
+     * __wine_get_lost_code_watch. The count is one more than the table's size once the table had no
+     * room for a page. The process's translator reads it itself, at the address that
+     * __wine_watch_code gives, for as long as the process has a thread. */
+    void        *lost_code_watches[MAX_LOST_CODE_WATCHES];
+    LONG         lost_code_watch_count;
 
     /* unix_process.c, in single-process mode: its start and its end */
     int          std_fds[3];            /* the launch's standard handles until they are wrapped */
@@ -222,6 +230,7 @@ struct ntdll_process
     .threads_mutex = PTHREAD_MUTEX_INITIALIZER
 
 extern struct ntdll_process first_process;
+extern struct ntdll_process *get_process_of_slot( unsigned int slot );
 extern NTSTATUS init_unix_library( void *handle, NTSTATUS (*entry)(void) );
 
 /* per-thread data for the Unix side, stored at the bottom of the signal stack */

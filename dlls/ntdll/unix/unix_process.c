@@ -252,6 +252,18 @@ static struct process_slot *get_process_slot( const struct ntdll_process *proces
 
 
 /***********************************************************************
+ *           get_process_of_slot
+ *
+ * The caller knows that something of the process is left, such as a view that it found under the
+ * lock of the memory: the record goes last.
+ */
+struct ntdll_process *get_process_of_slot( unsigned int slot )
+{
+    return ReadPointerAcquire( (void *const volatile *)&process_slots[slot].process );
+}
+
+
+/***********************************************************************
  *           alloc_process
  *
  * Makes the record of a new process, in a slot that no process has, or else in the slot of the

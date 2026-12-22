@@ -2904,30 +2904,26 @@ static void reset_write_watches( void *base, SIZE_T size )
 }
 
 
-/* The host pages whose code watch a write of the Unix side ended, for __wine_get_lost_code_watch.
- * The count is one more than the table's size once the table had no room for a page. The
- * translator reads it itself, at the address that __wine_watch_code gives. */
-#define MAX_LOST_CODE_WATCHES 32
-static void *lost_code_watches[MAX_LOST_CODE_WATCHES];
-static LONG lost_code_watch_count;
-
 /***********************************************************************
  *           lose_code_watch
  *
  * End the code watch of a host page for a write of the Unix side, which cannot raise the
- * exception that the translator waits for, and remember the page for the translator.
+ * exception that the translator waits for, and remember the page for the translator, which is
+ * that of the process whose page it is: the write may be another process's.
  * virtual_mutex must be held by caller.
  */
 static int lose_code_watch( void *page )
 {
-    LONG i, count = lost_code_watch_count;
+    struct file_view *view = find_view( page, 0 );
+    struct ntdll_process *process = view ? get_process_of_slot( view->owner ) : get_process();
+    LONG i, count = process->lost_code_watch_count;
 
     for (i = 0; i < count && i < MAX_LOST_CODE_WATCHES; i++)
-        if (lost_code_watches[i] == page) break;
+        if (process->lost_code_watches[i] == page) break;
     if (i == count)
     {
-        if (count < MAX_LOST_CODE_WATCHES) lost_code_watches[count] = page;
-        InterlockedExchange( &lost_code_watch_count, count + 1 );
+        if (count < MAX_LOST_CODE_WATCHES) process->lost_code_watches[count] = page;
+        InterlockedExchange( &process->lost_code_watch_count, count + 1 );
     }
     set_page_vprot_bits( page, host_page_size, 0, VPROT_CODEWATCH );
     return mprotect_range( page, host_page_size, 0, 0 );
@@ -2937,10 +2933,12 @@ static int lose_code_watch( void *page )
 /***********************************************************************
  *           unixcall_code_watch
  *
- * Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
+ * Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch. A process
+ * watches its own pages only: the watch of another one's is for that one's translator.
  */
 NTSTATUS unixcall_code_watch( void *args )
 {
+    struct ntdll_process *process = get_process();
     const struct code_watch_params *params = args;
     char *addr = *params->addr, *start = ROUND_ADDR( addr, host_page_mask ), *ptr;
     SIZE_T size = *params->size;
@@ -2953,14 +2951,14 @@ NTSTATUS unixcall_code_watch( void *args )
     case CODE_WATCH_SET:
         if (!size)
         {
-            *params->addr = &lost_code_watch_count;
+            *params->addr = &process->lost_code_watch_count;
             *params->size = host_page_size;
             return STATUS_SUCCESS;
         }
         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
         for (ptr = ROUND_ADDR( addr, page_mask ); ptr < addr + size; ptr += page_size)
         {
-            struct file_view *view = find_view( ptr, 0 );
+            struct file_view *view = find_own_view( ptr, 0 );
 
             /* the protections of the pool's pages of code never change, and they hold no code of the guest */
             if (!view || !(get_page_vprot( ptr ) & VPROT_COMMITTED) || is_jit_pool_page( ptr )) continue;
@@ -2978,7 +2976,7 @@ NTSTATUS unixcall_code_watch( void *args )
         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
         for (ptr = start; ptr < addr + size; ptr += host_page_size)
         {
-            if (!(get_host_page_vprot( ptr ) & VPROT_CODEWATCH)) continue;
+            if (!(get_host_page_vprot( ptr ) & VPROT_CODEWATCH) || !find_own_view( ptr, 0 )) continue;
             set_page_vprot_bits( ptr, host_page_size, 0, VPROT_CODEWATCH );
             if (mprotect_range( ptr, host_page_size, 0, 0 )) status = STATUS_ACCESS_DENIED;
         }
@@ -2987,7 +2985,7 @@ NTSTATUS unixcall_code_watch( void *args )
 
     case CODE_WATCH_GET_LOST:
         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-        count = lost_code_watch_count;
+        count = process->lost_code_watch_count;
         if (count > MAX_LOST_CODE_WATCHES)
         {
             *params->addr = NULL;
@@ -2996,11 +2994,11 @@ NTSTATUS unixcall_code_watch( void *args )
         }
         else if (count)
         {
-            *params->addr = lost_code_watches[--count];
+            *params->addr = process->lost_code_watches[--count];
             *params->size = host_page_size;
         }
         else status = STATUS_NO_MORE_ENTRIES;
-        InterlockedExchange( &lost_code_watch_count, count );
+        InterlockedExchange( &process->lost_code_watch_count, count );
         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
         return status;
     }
@@ -6758,7 +6756,9 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
         else if ((vprot & VPROT_CODEWATCH) &&
                  (get_unix_prot( get_page_vprot( addr ) & ~(VPROT_WRITEWATCH | VPROT_CODEWATCH) ) & PROT_WRITE))
         {
-            if (is_inside_syscall( data, (ULONG_PTR)stack ) || is_inside_signal_stack( data, stack ))
+            /* the translator of this process cannot end the watch of another one's page */
+            if (is_inside_syscall( data, (ULONG_PTR)stack ) || is_inside_signal_stack( data, stack ) ||
+                !find_own_view( page, 0 ))
             {
                 if (!lose_code_watch( page )) ret = STATUS_SUCCESS;
             }
