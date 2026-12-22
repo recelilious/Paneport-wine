@@ -217,6 +217,7 @@ C_ASSERT( ARRAY_SIZE(process_slots) == 8 * sizeof(((struct unix_library *)0)->pr
 static pthread_mutex_t process_slots_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void close_std_fds( struct ntdll_process *process );
+static void log_remaining_threads( struct ntdll_process *process, ULONG64 waited );
 
 static int reaper_pipe[2] = { -1, -1 };  /* a byte in it wakes the reaper */
 static LONG server_gone;                 /* the server's thread has left its main loop */
@@ -226,6 +227,9 @@ static LONG server_gone;                 /* the server's thread has left its mai
 #define REAPER_TICK      250
 #define REAPER_PATIENCE  5000
 #define REAPER_LAST_WAIT 2000
+
+/* How long a process that ends itself waits for its other threads, in milliseconds. */
+#define EXIT_PATIENCE    2000
 
 /* The stack size of a process's first thread. The stack carries only the process's start-up
  * code: signal_start_thread then switches to the kernel stack in the thread's data. 8 MiB, the
@@ -613,6 +617,34 @@ void paneport_thread_left( struct thread_data *data )
     mutex_unlock( &process->threads_mutex );
     /* the reaper frees the record once the count is 0 and it has joined this thread */
     if (!InterlockedDecrement( &process->live_threads ) || aborted) paneport_wake_reaper();
+}
+
+
+/***********************************************************************
+ *           paneport_wait_for_threads
+ *
+ * Waits until the other threads of a process that ends itself have left. The server has ended them,
+ * but a thread that runs a call of a Unix library leaves only once the call is done. Returns FALSE
+ * when one of them takes too long.
+ */
+BOOL paneport_wait_for_threads(void)
+{
+    struct thread_data *data = get_thread_data();
+    struct ntdll_process *process = data->process;
+    ULONG64 waited, start = get_milliseconds();
+
+    while (ReadAcquire( &process->live_threads ) > 1)
+    {
+        if ((waited = get_milliseconds() - start) >= EXIT_PATIENCE)
+        {
+            log_remaining_threads( process, waited );
+            return FALSE;
+        }
+        if (!begin_parked_wait( data )) return FALSE;
+        usleep( waited < 20 ? 500 : 5000 );
+        end_parked_wait( data );
+    }
+    return TRUE;
 }
 
 

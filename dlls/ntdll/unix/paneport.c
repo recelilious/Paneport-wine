@@ -586,6 +586,9 @@ void paneport_log_counters(void)
 
 #define PANEPORT_MAX_THREADS 4096
 
+/* the rounds in which the server's interruption waits for a thread to reach its user boundary */
+#define PANEPORT_BOUNDARY_ROUNDS 20
+
 struct paneport_thread
 {
     LONG               used;     /* the slot belongs to a thread */
@@ -598,6 +601,7 @@ struct paneport_thread
     LONG               pending;  /* PANEPORT_IRQ_ bits */
     LONG               injected; /* the trampoline is on its way */
     LONG               deferred; /* a SIGUSR2 waits in the kernel for the thread to unblock it */
+    LONG               killed;   /* the server ended the thread; the pending bit goes, this stays */
     LONG               slowpath; /* syscall_dispatcher_return_slowpath waits for its frame */
     ULONG64            pc;      /* the state at which the thread was stopped */
     ULONG64            sp;
@@ -607,6 +611,10 @@ struct paneport_thread
 };
 
 static struct paneport_thread paneport_threads[PANEPORT_MAX_THREADS];
+
+/* Held to interrupt a thread, which the server's thread and the reaper do. No thread of a program
+ * takes it, so whoever holds it is never suspended. */
+static pthread_mutex_t interrupt_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 
 /***********************************************************************
@@ -633,6 +641,7 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
         thread->pending = 0;
         thread->injected = 0;
         thread->deferred = 0;
+        thread->killed = 0;
         thread->slowpath = 0;
         thread->area = NULL;
         thread->entry_fault = 0;
@@ -833,9 +842,6 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
 }
 
 
-/* the rounds in which paneport_interrupt_thread waits for a thread to reach its user boundary */
-#define PANEPORT_BOUNDARY_ROUNDS 20
-
 /***********************************************************************
  *           wait_for_user_boundary
  *
@@ -873,7 +879,8 @@ static BOOL wait_for_user_boundary( unsigned int tid )
 /***********************************************************************
  *           paneport_interrupt_thread
  *
- * The server's interruption of a thread, on the server's thread. It never waits for the
+ * The server's interruption of a thread, on the server's thread, or the reaper's of a thread that
+ * has not left its ended process. The caller holds interrupt_mutex. It never waits for the
  * thread's code, allocates nothing and takes no lock while the thread is suspended; it waits
  * only for the kernel to bring the thread to its user boundary.
  *
@@ -893,7 +900,7 @@ static BOOL wait_for_user_boundary( unsigned int tid )
  * reply come in the same span: the kernel then delivers the fault signal, the write undoes that,
  * and paneport_interrupt_entry ends the app with its message. Neither case comes up on CI.
  */
-static int paneport_interrupt_thread( unsigned int tid, int sig )
+static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds )
 {
     struct paneport_thread *thread;
     arm_thread_state64_t state;
@@ -913,6 +920,7 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
         return 0;
     }
     InterlockedOr( &thread->pending, bit );
+    if (sig == SIGQUIT) WriteRelease( &thread->killed, 1 );
     if (!thread->injected)
     {
         /* A thread that does not reach its boundary gets its CPU back for a moment and is
@@ -926,8 +934,9 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
             thread_abort_safely( tid );
             if (wait_for_user_boundary( tid )) break;
             thread_resume( tid );
-            if (round + 1 == PANEPORT_BOUNDARY_ROUNDS)
+            if (round + 1 == rounds)
             {
+                if (rounds < PANEPORT_BOUNDARY_ROUNDS) return 1;  /* the reaper comes back later */
                 InterlockedIncrement( &paneport_boundary_timeouts );
                 paneport_log( PP_WINE_LOG_WARNING, "thread control: thread %04x never reached its user "
                               "boundary, and its interruption stays pending", tid );
@@ -1019,7 +1028,7 @@ void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULO
 
 #else
 
-static int paneport_interrupt_thread( unsigned int tid, int sig )
+static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds )
 {
     return 0;
 }
@@ -1034,6 +1043,60 @@ void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULO
 }
 
 #endif
+
+
+/***********************************************************************
+ *           server_interrupt_thread
+ *
+ * The server's interrupt_thread (wine/server_paneport.h).
+ */
+static int server_interrupt_thread( unsigned int tid, int sig )
+{
+    int ret;
+
+    pthread_mutex_lock( &interrupt_mutex );
+    ret = paneport_interrupt_thread( tid, sig, PANEPORT_BOUNDARY_ROUNDS );
+    pthread_mutex_unlock( &interrupt_mutex );
+    return ret;
+}
+
+
+/***********************************************************************
+ *           paneport_interrupt_again
+ *
+ * Interrupts once more a thread that the server has ended and that has not left: its first
+ * interruption may have stayed pending, or have come where the thread could not be told from one
+ * that runs a call. On the reaper's thread; the caller keeps the thread from leaving meanwhile.
+ */
+void paneport_interrupt_again( struct thread_data *data )
+{
+#ifdef __APPLE__
+    struct paneport_thread *thread = data->paneport;
+    LONG tid;
+
+    if (!thread || !(tid = ReadAcquire( &thread->tid ))) return;
+    pthread_mutex_lock( &interrupt_mutex );
+    paneport_interrupt_thread( tid, SIGQUIT, 1 );
+    pthread_mutex_unlock( &interrupt_mutex );
+#else
+    if (data->pthread_id) pthread_kill( data->pthread_id, SIGQUIT );
+#endif
+}
+
+
+/***********************************************************************
+ *           paneport_take_kill
+ *
+ * Whether the server has ended the calling thread, which then gets its own marks for it.
+ */
+BOOL paneport_take_kill( struct thread_data *data )
+{
+    struct paneport_thread *thread = data->paneport;
+
+    if (!thread || !ReadNoFence( &thread->killed )) return FALSE;
+    mark_thread_killed( data );
+    return TRUE;
+}
 
 
 /***********************************************************************
@@ -2129,7 +2192,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
     args.server_dir_fd    = server_fd;
     args.nls_dir          = nls_dir;
     args.debug_level      = 0;
-    args.interrupt_thread = paneport_interrupt_thread;
+    args.interrupt_thread = server_interrupt_thread;
     args.log              = server_log;
     args.process_ended    = paneport_process_ended;
     ret = server_init( &args ) ? PP_WINE_E_SYSTEM : PP_WINE_OK;

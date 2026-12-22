@@ -6836,6 +6836,7 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         if (is_inside_signal_stack( data, stack ))
         {
             ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
+            if (paneport_mode) paneport_fatal( "a signal handler crashed" );
             abort_thread(1);
         }
         WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
@@ -6852,6 +6853,11 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         UINT diff = stack_info.start + host_page_size - stack;
         ERR( "stack overflow %u bytes addr %p stack %p (%p-%p-%p)\n",
              diff, rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
+        if (paneport_mode)  /* the thread leaves once its signal handler has returned */
+        {
+            mark_thread_killed( data );
+            return NULL;
+        }
         abort_thread(1);
     }
     else if (stack < stack_info.limit)
