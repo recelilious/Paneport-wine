@@ -315,21 +315,35 @@ void iosdrv_fit_windows( SIZE old_size )
 }
 
 
+/* The window that has focus, or 0 for a minimized one, which keeps it until another window takes it */
+static HWND focused_window(void)
+{
+    HWND hwnd = NtUserGetForegroundWindow();
+
+    return hwnd && (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_MINIMIZE) ? 0 : hwnd;
+}
+
 /* The topmost window that can have focus. This is win32u's choice when a window goes, except that a
- * window with WS_EX_NOACTIVATE only gets focus from its program. */
+ * window with WS_EX_NOACTIVATE only gets focus from its program. When the player would see no window
+ * at all, it is the topmost minimized one: the phone has no taskbar to restore it from. */
 static HWND next_window(void)
 {
-    HWND hwnd = NtUserGetWindowRelative( NtUserGetDesktopWindow(), GW_CHILD );
+    HWND hwnd = NtUserGetWindowRelative( NtUserGetDesktopWindow(), GW_CHILD ), minimized = 0;
+    BOOL seen = FALSE;
+    RECT rect;
 
     for (; hwnd; hwnd = NtUserGetWindowRelative( hwnd, GW_HWNDNEXT ))
     {
         DWORD style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+        BOOL focus = !(style & WS_DISABLED) && !(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE);
 
-        if (!(style & WS_VISIBLE) || (style & (WS_DISABLED | WS_MINIMIZE))) continue;
-        if ((style & (WS_POPUP | WS_CHILD)) == WS_CHILD) continue;
-        if (!(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE)) break;
+        if (!(style & WS_VISIBLE) || (style & (WS_POPUP | WS_CHILD)) == WS_CHILD) continue;
+        if (!NtUserGetWindowRect( hwnd, &rect, NtUserGetDpiForWindow( hwnd ) ) || IsRectEmpty( &rect )) continue;
+        if (focus && !(style & WS_MINIMIZE)) return hwnd;
+        if (!(style & WS_MINIMIZE)) seen = TRUE;
+        else if (focus && !minimized) minimized = hwnd;
     }
-    return hwnd;
+    return seen ? 0 : minimized;
 }
 
 
@@ -374,13 +388,13 @@ void iosdrv_post_activation( BOOL active )
         hwnd = 0;
     }
 
-    if (hwnd || !open || NtUserGetForegroundWindow() || !(hwnd = next_window())) return;
+    if (hwnd || !open || focused_window() || !(hwnd = next_window())) return;
     TRACE( "next window %p\n", hwnd );
     iosdrv_lock();
     inactive_window = hwnd;
     inactive_covered = FALSE;
     iosdrv_unlock();
-    NtUserPostMessage( hwnd, WM_IOSDRV_ACTIVATE, TRUE, 0 );
+    NtUserPostMessage( hwnd, WM_IOSDRV_ACTIVATE, TRUE, TRUE );
 }
 
 /* The end of a process may leave no window with focus. The thread that next posts the program's focus
@@ -388,6 +402,7 @@ void iosdrv_post_activation( BOOL active )
 void iosdrv_end_focus(void)
 {
     focus_open = TRUE;
+    iosdrv_activate_later();
 }
 
 
@@ -435,7 +450,7 @@ static void deactivate_app( HWND hwnd )
 
 /* Gives focus back to the window that the driver took it from, on that window's thread, when the
  * layer came back, or to the next window after the end of a process. */
-static void activate_app( HWND hwnd )
+static void activate_app( HWND hwnd, BOOL next )
 {
     HWND saved;
     BOOL covered;
@@ -468,10 +483,12 @@ static void activate_app( HWND hwnd )
 
     if (style & WS_MINIMIZE)
     {
-        /* the program minimised it when it lost focus, and no taskbar restores it on the phone; the
+        /* another window came after the end of the process */
+        if (next && focused_window()) return;
+        /* the program minimised it, as when it lost focus, and no taskbar restores it on the phone; the
          * restore activates it, as a click on the taskbar does, even if the program has activated
          * another window meanwhile */
-        if (!NtUserGetForegroundWindow()) NtUserSetForegroundWindowInternal( hwnd );
+        if (!focused_window()) NtUserSetForegroundWindowInternal( hwnd );
         NtUserMessageCall( hwnd, WM_SYSCOMMAND, SC_RESTORE, 0, NULL, NtUserSendMessage, FALSE );
         /* a fit after a change of the monitor's size passed it over, while it lay off the monitor;
          * only a window that covered the monitor is fitted, as in iosdrv_fit_windows */
@@ -480,7 +497,7 @@ static void activate_app( HWND hwnd )
     else
     {
         /* the program gave a window focus itself meanwhile */
-        if (NtUserGetForegroundWindow()) return;
+        if (focused_window()) return;
         /* WM_ACTIVATEAPP, WM_NCACTIVATE, WM_ACTIVATE and WM_SETFOCUS */
         NtUserSetForegroundWindowInternal( hwnd );
     }
@@ -508,7 +525,7 @@ LRESULT iosdrv_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam 
     case WM_IOSDRV_ACTIVATE:
         /* a later change of the display undid this one */
         if (!wparam != !iosdrv_active_wanted()) return 0;
-        if (wparam) activate_app( hwnd );
+        if (wparam) activate_app( hwnd, lparam );
         else deactivate_app( hwnd );
         return 0;
     }

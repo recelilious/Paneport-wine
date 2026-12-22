@@ -73,7 +73,7 @@ struct iosdrv_process
 enum iosdrv_window_messages
 {
     WM_IOSDRV_FIT_MONITOR = WM_WINE_FIRST_DRIVER_MSG,  /* covers the monitor again after a resize */
-    WM_IOSDRV_ACTIVATE,  /* wparam: TRUE gives the program focus again, FALSE takes it */
+    WM_IOSDRV_ACTIVATE,  /* wparam: TRUE gives the program focus, FALSE takes it; lparam: TRUE after a process's end */
 };
 
 /* The main lock of the driver. It guards the display, the window list, the layer and the cursor.
@@ -114,6 +114,7 @@ extern BOOL iosdrv_init_display(void);
 extern BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation, SIZE *unfinished );
 extern void iosdrv_end_display( struct iosdrv_process *process );
 extern BOOL iosdrv_active_wanted(void);
+extern void iosdrv_activate_later(void);  /* lock held */
 extern void iosdrv_compose_later(void);  /* lock held */
 extern void iosdrv_get_mode_size( SIZE *size );  /* lock held */
 extern SIZE iosdrv_monitor_size(void);
