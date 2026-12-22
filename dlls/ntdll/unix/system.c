@@ -3328,7 +3328,8 @@ C_ASSERT( sizeof(struct process_info) <= sizeof(SYSTEM_PROCESS_INFORMATION) );
             nt_process->SessionId = server_process->session_id;
             nt_process->HandleCount = server_process->handle_count;
             get_thread_times( server_process->unix_pid, -1, &nt_process->KernelTime, &nt_process->UserTime );
-            fill_vm_counters( &nt_process->vmCounters, server_process->unix_pid );
+            if (paneport_mode) fill_paneport_vm_counters( &nt_process->vmCounters, server_process->pid );
+            else fill_vm_counters( &nt_process->vmCounters, server_process->unix_pid );
         }
 
         pos = (pos + 7) & ~7;

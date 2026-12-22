@@ -1014,6 +1014,16 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
         pvmi->PeakWorkingSetSize = info.resident_size_max;
     }
 #endif
+#ifdef TASK_VM_INFO
+    if (paneport_mode)  /* the memory that the system counts as the app's own */
+    {
+        task_vm_info_data_t vm_info;
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+
+        if (task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count ) == KERN_SUCCESS)
+            pvmi->PagefileUsage = vm_info.phys_footprint;
+    }
+#endif
 }
 
 #elif defined(linux)
@@ -1083,6 +1093,23 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
 }
 
 #endif
+
+/***********************************************************************
+ *           fill_paneport_vm_counters
+ *
+ * The counters of a process of single-process mode. The working set is the app's, in which all of
+ * them run. What a process has of its own is the size of its views, with the pages that are only
+ * reserved, so that its private memory is no more than the app's.
+ */
+void fill_paneport_vm_counters( VM_COUNTERS_EX *pvmi, DWORD pid )
+{
+    struct wine_process_memory_stats stats;
+
+    if (!paneport_get_process_memory( pid, &stats )) return;  /* it has ended */
+    fill_vm_counters( pvmi, -1 );
+    pvmi->VirtualSize = pvmi->PeakVirtualSize = stats.bytes;
+    pvmi->PagefileUsage = pvmi->PeakPagefileUsage = min( stats.bytes, pvmi->PagefileUsage );
+}
 
 #define UNIMPLEMENTED_INFO_CLASS(c) \
     case c: \
@@ -1202,7 +1229,20 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                 else
                 {
                     memset(&pvmi, 0, sizeof(pvmi));
-                    if (handle == GetCurrentProcess()) fill_vm_counters( &pvmi, -1 );
+                    if (paneport_mode)
+                    {
+                        DWORD pid = 0;
+
+                        SERVER_START_REQ( get_process_info )
+                        {
+                            req->handle = wine_server_obj_handle( handle );
+                            if (!(ret = wine_server_call( req ))) pid = reply->pid;
+                        }
+                        SERVER_END_REQ;
+                        if (ret) break;
+                        fill_paneport_vm_counters( &pvmi, pid );
+                    }
+                    else if (handle == GetCurrentProcess()) fill_vm_counters( &pvmi, -1 );
                     else
                     {
                         SERVER_START_REQ(get_process_vm_counters)

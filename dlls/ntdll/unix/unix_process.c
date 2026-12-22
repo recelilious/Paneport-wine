@@ -1092,6 +1092,31 @@ static struct process_slot *find_launched_process( ULONG64 handle )
 
 
 /***********************************************************************
+ *           paneport_get_process_memory
+ *
+ * The views of a running process, by the id that Windows programs know. Returns FALSE when there is
+ * none.
+ */
+BOOL paneport_get_process_memory( DWORD pid, struct wine_process_memory_stats *stats )
+{
+    struct process_slot *slot;
+    BOOL found = FALSE;
+
+    /* a record goes only under the lock */
+    mutex_lock( &process_slots_mutex );
+    for (slot = process_slots + 1; !found && slot < process_slots + ARRAY_SIZE(process_slots); slot++)
+    {
+        if (!slot->process || slot->process->pid != pid) continue;
+        if (ReadAcquire( &slot->state ) == WINE_PANEPORT_PROCESS_EXITED) continue;
+        virtual_get_process_stats( slot->process, stats );
+        found = TRUE;
+    }
+    mutex_unlock( &process_slots_mutex );
+    return found;
+}
+
+
+/***********************************************************************
  *           __wine_paneport_process_terminate
  */
 DECLSPEC_EXPORT int32_t __wine_paneport_process_terminate( uint64_t process, uint32_t exit_code )

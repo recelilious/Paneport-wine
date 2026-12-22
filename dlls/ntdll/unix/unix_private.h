@@ -171,7 +171,7 @@ struct ntdll_process
     LONG         nb_threads;
     void        *prev_thread_data;      /* of the last thread that ended, which the next one frees */
 
-    /* file.c: the directory listings, by handle */
+    /* file.c: the directory listings, by handle, and the lock that guards them */
     pthread_mutex_t dir_mutex;
     struct dir_data **dir_data_cache;
     unsigned int dir_data_cache_size;
@@ -621,6 +621,7 @@ extern BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, co
 extern void virtual_get_address_space_stats( struct wine_address_space_stats *stats );
 extern void virtual_get_process_stats( const struct ntdll_process *process,
                                        struct wine_process_memory_stats *stats );
+extern BOOL paneport_get_process_memory( DWORD pid, struct wine_process_memory_stats *stats );
 extern void wait_suspend( CONTEXT *context );
 extern NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
                                   CONTEXT *context, BOOL first_chance );
@@ -694,6 +695,7 @@ extern NTSTATUS signal_set_full_context( CONTEXT *context );
 extern NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size );
 extern NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size );
 extern void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid );
+extern void fill_paneport_vm_counters( VM_COUNTERS_EX *pvmi, DWORD pid );
 extern NTSTATUS open_hkcu_key( const char *path, HANDLE *key );
 
 extern NTSTATUS sync_ioctl( HANDLE file, ULONG code, void *in_buffer, ULONG in_size,
