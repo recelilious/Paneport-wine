@@ -567,6 +567,26 @@ static void log_remaining_threads( struct ntdll_process *process, ULONG64 waited
 
 
 /***********************************************************************
+ *           log_process_memory
+ *
+ * Says in the host's log what memory a process that ended has, before it goes, and how often the
+ * threads of all processes had to wait for one another at the lock of the memory.
+ */
+static void log_process_memory( const struct ntdll_process *process )
+{
+    struct wine_process_memory_stats memory;
+    struct wine_address_space_stats stats;
+
+    virtual_get_process_stats( process, &memory );
+    virtual_get_address_space_stats( &stats );
+    paneport_log( PP_WINE_LOG_INFO, "process memory: process %04x views %llu bytes %llu mutex_locks %llu "
+                  "mutex_waits %llu", (unsigned int)process->pid, (unsigned long long)memory.views,
+                  (unsigned long long)memory.bytes, (unsigned long long)stats.mutex_locks,
+                  (unsigned long long)stats.mutex_waits );
+}
+
+
+/***********************************************************************
  *           reap_process
  *
  * Takes the end of a process as far as it goes now. Returns TRUE when there is more to do later,
@@ -605,6 +625,7 @@ static BOOL reap_process( struct process_slot *slot, BOOL last )
 
     if (!process->counters_logged)
     {
+        log_process_memory( process );
         paneport_log_counters();
         process->counters_logged = TRUE;
     }

@@ -187,6 +187,8 @@ static const BYTE VIRTUAL_Win32Flags[16] =
 
 static struct wine_rb_tree views_tree;
 static pthread_mutex_t virtual_mutex;
+static ULONG64 virtual_mutex_locks;  /* how often single-process mode took it */
+static ULONG64 virtual_mutex_waits;  /* and how often another thread held it then; under itself */
 pthread_key_t thread_data_key = 0;
 
 static const UINT page_shift = 12;
@@ -277,6 +279,43 @@ enum area_state
     AREA_BLOCKED,   /* reserved, but blocked for allocations */
     AREA_ALLOCATED, /* reserved and allocated to a view */
 };
+
+
+/***********************************************************************
+ *           lock_virtual_mutex
+ *
+ * Takes virtual_mutex as mutex_lock does. In single-process mode it orders the allocations and
+ * the faults of every process, so there it counts how often a thread had to wait for it.
+ */
+static void lock_virtual_mutex(void)
+{
+    if (!paneport_mode)
+    {
+        mutex_lock( &virtual_mutex );
+        return;
+    }
+    enter_unix_lock();
+    if (pthread_mutex_trylock( &virtual_mutex ))
+    {
+        pthread_mutex_lock( &virtual_mutex );
+        virtual_mutex_waits++;
+    }
+    virtual_mutex_locks++;
+}
+
+
+/***********************************************************************
+ *           enter_virtual_section
+ *
+ * What server_enter_uninterrupted_section is in this file, where virtual_mutex is the only mutex.
+ */
+static void enter_virtual_section( pthread_mutex_t *mutex, sigset_t *sigset )
+{
+    assert( mutex == &virtual_mutex );
+    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
+    lock_virtual_mutex();
+}
+#define server_enter_uninterrupted_section enter_virtual_section
 
 
 static inline BOOL is_beyond_limit( const void *addr, size_t size, const void *limit )
@@ -3880,6 +3919,8 @@ BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULO
 void virtual_get_address_space_stats( struct wine_address_space_stats *stats )
 {
     *stats = session_address_stats;
+    stats->mutex_locks = virtual_mutex_locks;
+    stats->mutex_waits = virtual_mutex_waits;
 }
 
 
@@ -6580,7 +6621,7 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
      * resolved here: it is a write to an execute address */
     if (is_jit_pool_page( addr )) return STATUS_ACCESS_VIOLATION;
 
-    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+    lock_virtual_mutex();  /* no need for signal masking inside signal handler */
     vprot = get_host_page_vprot( page );
 
 #ifdef __APPLE__
@@ -6684,7 +6725,7 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
     else if (stack < stack_info.limit)
     {
         char *page = ROUND_ADDR( stack, host_page_mask );
-        mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+        lock_virtual_mutex();  /* no need for signal masking inside signal handler */
         if ((get_host_page_vprot( page ) & VPROT_GUARD) && grow_thread_stack( data, page, &stack_info ))
         {
             rec->ExceptionCode = STATUS_STACK_OVERFLOW;

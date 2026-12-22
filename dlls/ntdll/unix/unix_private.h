@@ -591,6 +591,8 @@ struct wine_address_space_stats
     ULONG64 pieces;        /* and how many they are */
     ULONG64 free_bytes;    /* the free addresses below the limit that the walk saw afterwards;
                             * it stops counting once the host has its room */
+    ULONG64 mutex_locks;   /* how often the threads of all processes took the lock of the memory */
+    ULONG64 mutex_waits;   /* and how often another thread held it then */
 };
 
 /* the views of memory of one process */
