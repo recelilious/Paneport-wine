@@ -239,6 +239,19 @@ void paneport_end_server(void)
     quit_main_loop();
 }
 
+/* hand a line to the host's log; the levels are those of the log member of the server's arguments */
+void paneport_log( int level, const char *format, ... )
+{
+    char text[256];
+    va_list args;
+
+    if (!server_args.log) return;
+    va_start( args, format );
+    vsnprintf( text, sizeof(text), format, args );
+    va_end( args );
+    server_args.log( level, text );
+}
+
 /* hand a fatal error to standard error and the host's log and abort, instead of exiting; it goes
  * to standard error first, as ntdll's do, since the abort may come before the host delivers the
  * line that it logged */

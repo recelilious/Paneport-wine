@@ -38,9 +38,11 @@ extern void paneport_process_ended( struct process *process );
 extern void paneport_close_listener(void);
 extern void paneport_end_server(void);
 #ifdef __GNUC__
+extern void paneport_log( int level, const char *format, ... ) __attribute__((format(printf,2,3)));
 extern void paneport_fatal_error( const char *err, va_list args )
     __attribute__((noreturn,format(printf,1,0)));
 #else
+extern void paneport_log( int level, const char *format, ... );
 extern void paneport_fatal_error( const char *err, va_list args );
 #endif
 

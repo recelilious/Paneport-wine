@@ -216,6 +216,8 @@ C_ASSERT( ARRAY_SIZE(process_slots) == 8 * sizeof(((struct unix_library *)0)->pr
  * lock that a thread of a program may hold. */
 static pthread_mutex_t process_slots_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+static void close_std_fds( struct ntdll_process *process );
+
 static int reaper_pipe[2] = { -1, -1 };  /* a byte in it wakes the reaper */
 static LONG server_gone;                 /* the server's thread has left its main loop */
 
@@ -782,6 +784,7 @@ static BOOL reap_process( struct process_slot *slot, BOOL last )
     while (virtual_reap_process( process, 64 )) /* again */;
     file_reap_process( process );
     sync_reap_process( process );
+    close_std_fds( process );  /* of a process whose server went before it could wrap them */
     server_reap_process( process );
     free_process( process );
     return FALSE;
@@ -900,6 +903,7 @@ void paneport_process_started(void)
 {
     struct process_slot *slot = get_process_slot( get_process() );
 
+    paneport_log_first_thread();
     InterlockedCompareExchange( &slot->state, WINE_PANEPORT_PROCESS_RUNNING, WINE_PANEPORT_PROCESS_STARTING );
     if (slot->handle) __wine_paneport_get_bridge()->process_started( slot->handle );
 }
