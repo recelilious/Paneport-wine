@@ -3,6 +3,8 @@
  * Copyright (c) 1999 Lionel Ulmer
  * Copyright (c) 2005 Raphael Junqueira
  *
+ * Changed for Paneport on 2026-12-22: several Windows processes of one Unix process share the library.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -41,6 +43,7 @@
 
 #include "wine/debug.h"
 #include "wine/rbtree.h"
+#include "wine/unix_process.h"
 #include "wine/vulkan_driver.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(opengl);
@@ -51,8 +54,6 @@ static BOOL is_wow64(void)
 {
     return !!NtCurrentTeb()->WowTebOffset;
 }
-
-static UINT64 call_gl_debug_message_callback;
 
 struct buffer
 {
@@ -88,8 +89,29 @@ struct vk_device
     PFN_vkUnmapMemory2KHR p_vkUnmapMemory2KHR;
 };
 
-static ULONG_PTR zero_bits;
+/* What belongs to one Windows process, behind its slot in the process's record. */
+struct opengl_process
+{
+    UINT64 call_gl_debug_message_callback;  /* in the process's own copy of opengl32.dll */
+    struct
+    {
+        struct rb_tree map;  /* by a buffer's name, which another process may use as well */
+        struct vk_device *vk_device;
+    } buffers;
+    BOOL vk_user;  /* whether vk_users counts it */
+};
 
+static struct opengl_process *get_opengl_process(void)
+{
+    return get_unix_process()->libs[UNIX_PROCESS_OPENGL];
+}
+
+static ULONG_PTR zero_bits;  /* only a 32-bit process sets it and reads it, and it is the same for each */
+
+/* One instance and the devices, one for each GPU, serve every process. The last process that used
+ * them destroys them. */
+static pthread_mutex_t vk_lock = PTHREAD_MUTEX_INITIALIZER;  /* guards the variables below */
+static unsigned int vk_users;
 static const struct vulkan_funcs *vk_funcs;
 static VkInstance vk_instance;
 static PFN_vkDestroyInstance p_vkDestroyInstance;
@@ -124,7 +146,7 @@ static struct opengl_context *get_current_context( TEB *teb, struct opengl_drawa
     return context;
 }
 
-static void unmap_vk_buffer( struct buffer *buffer )
+static VkResult unmap_vk_memory( struct buffer *buffer )
 {
     VkMemoryUnmapInfoKHR unmap_info =
     {
@@ -132,9 +154,13 @@ static void unmap_vk_buffer( struct buffer *buffer )
         .memory = buffer->vk_memory,
         .flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT,
     };
-    VkResult vr;
 
-    vr = buffer->vk_device->p_vkUnmapMemory2KHR( buffer->vk_device->vk_device, &unmap_info );
+    return buffer->vk_device->p_vkUnmapMemory2KHR( buffer->vk_device->vk_device, &unmap_info );
+}
+
+static void unmap_vk_buffer( struct buffer *buffer )
+{
+    VkResult vr = unmap_vk_memory( buffer );
     if (vr) ERR( "VkMemoryUnmapInfoKHR failed: %x\n", vr);
 }
 
@@ -144,11 +170,37 @@ static int compare_buffer_name( const void *key, const struct rb_entry *entry )
     return memcmp( key, &buffer->name, sizeof(buffer->name) );
 }
 
-static struct
+DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *process )
 {
-    struct rb_tree map;
-    struct vk_device *vk_device;
-} buffers = { .map = { compare_buffer_name } };
+    struct opengl_process *state;
+
+    if (!(state = calloc( 1, sizeof(*state) ))) return STATUS_NO_MEMORY;
+    rb_init( &state->buffers.map, compare_buffer_name );
+    process->libs[UNIX_PROCESS_OPENGL] = state;
+    return STATUS_SUCCESS;
+}
+
+/* Frees the buffers of a process that has ended, on a thread that belongs to none, which must not write
+ * to the debug log. The memory in the process's views goes with the views, so a mapping there gives
+ * way to reserved pages, as unmap_vk_buffer leaves them: another thread's memory must not land there. */
+static void free_process_buffers( struct opengl_process *process )
+{
+    struct buffer *buffer;
+    void *next;
+
+    RB_FOR_EACH_ENTRY_DESTRUCTOR( buffer, next, &process->buffers.map, struct buffer, entry )
+    {
+        if (buffer->vk_memory)
+        {
+            if (buffer->map_ptr) unmap_vk_memory( buffer );
+            buffer->vk_device->p_vkFreeMemory( buffer->vk_device->vk_device, buffer->vk_memory, NULL );
+        }
+        free( buffer );
+    }
+}
+
+/* from here on, for the threads of a process */
+#define buffers (get_opengl_process()->buffers)
 
 static void free_buffer( const struct opengl_funcs *funcs, struct buffer *buffer )
 {
@@ -276,7 +328,8 @@ void wrap_glGetUnsignedBytevEXT( TEB *teb, GLenum pname, GLubyte *data, PFN_glGe
     return p_glGetUnsignedBytevEXT( pname, data );
 }
 
-static BOOL initialize_vk_device( TEB *teb, const struct opengl_context *ctx )
+/* vk_lock must be held */
+static BOOL find_vk_device( TEB *teb, const struct opengl_context *ctx )
 {
     const struct opengl_funcs *funcs = teb->glTable;
     VkPhysicalDevice *vk_physical_devices = NULL;
@@ -454,6 +507,63 @@ static BOOL initialize_vk_device( TEB *teb, const struct opengl_context *ctx )
     free( vk_physical_devices );
     WARN( "Could not find compatible Vulkan device\n" );
     return FALSE;
+}
+
+static BOOL initialize_vk_device( TEB *teb, const struct opengl_context *ctx )
+{
+    struct opengl_process *process = get_opengl_process();
+    BOOL ret;
+
+    unix_mutex_lock( &vk_lock );
+    if (!process->vk_user) vk_users++;
+    process->vk_user = TRUE;
+    ret = find_vk_device( teb, ctx );
+    unix_mutex_unlock( &vk_lock );
+    return ret;
+}
+
+/* Destroys the devices and the instance when no other process uses them. vk_lock must be held. */
+static void release_vk_devices( struct opengl_process *process )
+{
+    struct vk_device *vk_device;
+    void *next;
+
+    if (!process->vk_user) return;
+    process->vk_user = FALSE;
+    if (--vk_users) return;
+
+    RB_FOR_EACH_ENTRY_DESTRUCTOR( vk_device, next, &vk_devices, struct vk_device, entry )
+    {
+        if (vk_device->vk_device) vk_device->p_vkDestroyDevice( vk_device->vk_device, NULL );
+        free( vk_device );
+    }
+    rb_destroy( &vk_devices, NULL, NULL );
+    if (vk_instance)
+    {
+        p_vkDestroyInstance( vk_instance, NULL );
+        vk_instance = NULL;
+    }
+    vk_funcs = NULL;
+}
+
+/***********************************************************************
+ *           __wine_unix_process_reap
+ *
+ * A process that ends does not detach from the library. What it shows is win32u's, and what a thread of
+ * it waits for in the host's OpenGL ends by itself, so all is left to the time after its last thread.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *process, enum unix_process_reap step )
+{
+    struct opengl_process *state = process->libs[UNIX_PROCESS_OPENGL];
+
+    if (!state || step != UNIX_PROCESS_REAP_FREE) return 1;
+    if (!unix_mutex_trylock( &vk_lock )) return 0;
+    free_process_buffers( state );
+    release_vk_devices( state );
+    unix_mutex_unlock( &vk_lock );
+    process->libs[UNIX_PROCESS_OPENGL] = NULL;
+    free( state );
+    return 1;
 }
 
 static void init_client_context( TEB *teb, struct opengl_client_context *client, const struct opengl_context *ctx )
@@ -755,7 +865,7 @@ static void gl_debug_message_callback( GLenum source, GLenum type, GLuint id, GL
 
     size = offsetof(struct gl_debug_message_callback_params, message[len] );
     if (!(params = malloc( size ))) return;
-    params->dispatch.callback = call_gl_debug_message_callback;
+    params->dispatch.callback = get_opengl_process()->call_gl_debug_message_callback;
     params->debug_callback = client->debug_callback;
     params->debug_user = client->debug_user;
     params->source = source;
@@ -1155,7 +1265,7 @@ GLsync wrap_glImportSyncEXT( TEB *teb, GLenum external_sync_type, GLintptr exter
 NTSTATUS process_attach( void *args )
 {
     struct process_attach_params *params = args;
-    call_gl_debug_message_callback = params->call_gl_debug_message_callback;
+    get_opengl_process()->call_gl_debug_message_callback = params->call_gl_debug_message_callback;
     if (is_win64 && is_wow64())
     {
         SYSTEM_BASIC_INFORMATION info;
@@ -1174,9 +1284,10 @@ NTSTATUS thread_attach( void *args )
     return STATUS_SUCCESS;
 }
 
+/* A program that unloads opengl32.dll comes here, but not one that ends. The state stays for the case
+ * that it loads the module again. */
 NTSTATUS process_detach( void *args )
 {
-    struct vk_device *vk_device;
     struct buffer *buffer;
     void *next;
 
@@ -1185,18 +1296,11 @@ NTSTATUS process_detach( void *args )
         WARN( "Leaked buffer %p\n", buffer );
         free_buffer( NULL, buffer );
     }
-    RB_FOR_EACH_ENTRY_DESTRUCTOR( vk_device, next, &vk_devices, struct vk_device, entry )
-    {
-        if (vk_device->vk_device) vk_device->p_vkDestroyDevice( vk_device->vk_device, NULL );
-        free( vk_device );
-    }
-    rb_destroy( &vk_devices, NULL, NULL );
-    if (vk_instance)
-    {
-        p_vkDestroyInstance( vk_instance, NULL );
-        vk_instance = NULL;
-    }
-    vk_funcs = NULL;
+    rb_destroy( &buffers.map, NULL, NULL );
+    buffers.vk_device = NULL;
+    unix_mutex_lock( &vk_lock );
+    release_vk_devices( get_opengl_process() );
+    unix_mutex_unlock( &vk_lock );
     return STATUS_SUCCESS;
 }
 
@@ -1276,18 +1380,18 @@ static struct buffer *set_buffer_storage( GLuint name, struct buffer *buffer )
 static struct buffer *set_named_buffer_storage( TEB *teb, GLuint name, struct buffer *buffer )
 {
     struct buffer *previous;
-    pthread_mutex_lock( &wgl_lock );
+    unix_mutex_lock( &wgl_lock );
     previous = set_buffer_storage( name, buffer );
-    pthread_mutex_unlock( &wgl_lock );
+    unix_mutex_unlock( &wgl_lock );
     return previous;
 }
 
 static struct buffer *get_named_buffer_storage( TEB *teb, GLuint name )
 {
     struct rb_entry *entry;
-    pthread_mutex_lock( &wgl_lock );
+    unix_mutex_lock( &wgl_lock );
     entry = rb_get( &buffers.map, &name );
-    pthread_mutex_unlock( &wgl_lock );
+    unix_mutex_unlock( &wgl_lock );
     return entry ? RB_ENTRY_VALUE( entry, struct buffer, entry ) : NULL;
 }
 
@@ -1597,9 +1701,9 @@ void wow64_glDeleteBuffers( TEB *teb, GLsizei n, const GLuint *names, PFN_glDele
 
     if ((tmp = malloc( n * sizeof(*tmp) )))
     {
-        pthread_mutex_lock( &wgl_lock );
+        unix_mutex_lock( &wgl_lock );
         for (i = 0; i < n; i++) tmp[i] = names[i] ? set_buffer_storage( names[i], NULL ) : NULL;
-        pthread_mutex_unlock( &wgl_lock );
+        unix_mutex_unlock( &wgl_lock );
 
         for (i = 0; i < n; i++) if (tmp[i]) free_buffer( funcs, tmp[i] );
         free( tmp );
