@@ -3,6 +3,7 @@
  *
  * Copyright 2003, 2006, 2011 Juan Lang
  * Copyright 2021 Huw Davies
+ * Changed for Paneport on 2026-12-22: builds without the routing headers that the iPhoneOS SDK lacks, fills in every field of a route on Apple's systems, and shows an empty table where the host shows none.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -160,6 +161,7 @@ struct ip6stat {
 #include "wine/nsi.h"
 #include "wine/debug.h"
 
+#include "route_ios.h"
 #include "unix_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(nsi);
@@ -1327,22 +1329,23 @@ static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, voi
         struct sockaddr_inarp *sinarp;
         struct sockaddr_dl *sdl;
 
-        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) == -1) return STATUS_NOT_SUPPORTED;
-
-        buf = malloc( needed );
-        if (!buf) return STATUS_NO_MEMORY;
-
-        if (sysctl( mib, ARRAY_SIZE(mib), buf, &needed, NULL, 0 ) == -1)
+        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) == -1) needed = 0;
+        if (needed && !(buf = malloc( needed )))
         {
-            free( buf );
-            return STATUS_NOT_SUPPORTED;
+            free( luid_tbl );
+            free( iface_static );
+            return STATUS_NO_MEMORY;
         }
+        if (needed && sysctl( mib, ARRAY_SIZE(mib), buf, &needed, NULL, 0 ) == -1) needed = 0;
+        /* iOS may keep its neighbours to itself */
+        if (!needed) WARN( "The host shows no neighbours.\n" );
 
         lim = buf + needed;
         next = buf;
         while (next < lim)
         {
             rtm = (struct rt_msghdr *)next;
+            if (rtm->rtm_msglen < sizeof(*rtm)) break;
             sinarp = (struct sockaddr_inarp *)(rtm + 1);
             if (sinarp->sin_len) sinarp_len = (sinarp->sin_len + sizeof(int)-1) & ~(sizeof(int)-1);
             else sinarp_len = sizeof(int);
@@ -1590,16 +1593,11 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
         char *buf = NULL, *lim, *next, *addr_ptr;
         struct rt_msghdr *rtm;
 
-        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) < 0) return STATUS_NOT_SUPPORTED;
-
-        buf = malloc( needed );
-        if (!buf) return STATUS_NO_MEMORY;
-
-        if (sysctl( mib, 6, buf, &needed, NULL, 0 ) < 0)
-        {
-            free( buf );
-            return STATUS_NOT_SUPPORTED;
-        }
+        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) < 0) needed = 0;
+        if (needed && !(buf = malloc( needed ))) return STATUS_NO_MEMORY;
+        if (needed && sysctl( mib, 6, buf, &needed, NULL, 0 ) < 0) needed = 0;
+        /* GetAdaptersAddresses fails as a whole without this table, and iOS may keep its routes to itself */
+        if (!needed) WARN( "The host shows no routes.\n" );
 
         lim = buf + needed;
         for (next = buf; next < lim; next += rtm->rtm_msglen)
@@ -1608,6 +1606,7 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
             sa_family_t dst_family = AF_UNSPEC;
 
             rtm = (struct rt_msghdr *)next;
+            if (rtm->rtm_msglen < sizeof(*rtm)) break;
 
             if (rtm->rtm_type != RTM_GET)
             {
@@ -1622,6 +1621,10 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
             if (!convert_index_to_luid( entry.if_index, &entry.luid )) continue;
             entry.protocol = (rtm->rtm_flags & RTF_GATEWAY) ? MIB_IPPROTO_NETMGMT : MIB_IPPROTO_LOCAL;
             entry.metric = rtm->rtm_rmx.rmx_hopcount;
+            entry.loopback = entry.luid.Info.IfType == MIB_IF_TYPE_LOOPBACK;
+            entry.prefix.s_addr = 0;
+            entry.next_hop.s_addr = 0;
+            entry.prefix_len = 32; /* the route of a host has no netmask */
 
             addr_ptr = (char *)(rtm + 1);
 
