@@ -5549,20 +5549,15 @@ static void set_large_address_space(void)
 
 
 /***********************************************************************
- *           virtual_alloc_first_thread_data
+ *           reserve_user_shared_data
  *
- * Returns NULL in single-process mode when there is no room.
+ * Every process of the Unix process sees the shared user data at one address, which never changes.
  */
-struct thread_data *virtual_alloc_first_thread_data(void)
+static int reserve_user_shared_data(void)
 {
-    struct ntdll_process *process = get_process();
     unsigned int status;
-    struct thread_data *thread_data = NULL;
     struct file_view *view;
     sigset_t sigset;
-
-    process->space_start = (void *)0x10000;
-    list_init( &process->teb_threads );
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
@@ -5582,6 +5577,30 @@ struct thread_data *virtual_alloc_first_thread_data(void)
     user_shared_data = view->base;
 #endif
 
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           virtual_alloc_first_thread_data
+ *
+ * Returns NULL in single-process mode when there is no room.
+ */
+struct thread_data *virtual_alloc_first_thread_data(void)
+{
+    static struct unix_once shared_data_once = UNIX_ONCE_INIT;
+    struct ntdll_process *process = get_process();
+    unsigned int status;
+    struct thread_data *thread_data = NULL;
+    struct file_view *view;
+    sigset_t sigset;
+
+    process->space_start = (void *)0x10000;
+    list_init( &process->teb_threads );
+    unix_once( &shared_data_once, reserve_user_shared_data );
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     status = map_view( &view, NULL, signal_stack_mask + 1 + kernel_stack_size, MEM_TOP_DOWN,
                        VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, 4 * limit_4g, 0, 0 );
     assert( !status || paneport_mode );
@@ -6081,9 +6100,9 @@ NTSTATUS unixcall_jit_get_code_limit( void *args )
 }
 
 /***********************************************************************
- *           virtual_map_user_shared_data
+ *           map_user_shared_data
  */
-void virtual_map_user_shared_data(void)
+static int map_user_shared_data(void)
 {
     UNICODE_STRING name_str = RTL_CONSTANT_STRING( shared_data_nameW );
     OBJECT_ATTRIBUTES attr = { sizeof(attr), 0, &name_str };
@@ -6106,6 +6125,20 @@ void virtual_map_user_shared_data(void)
     }
     if (needs_close) close( fd );
     NtClose( section );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           virtual_map_user_shared_data
+ *
+ * Map the server's section on the page of the shared user data, which later processes find there.
+ */
+void virtual_map_user_shared_data(void)
+{
+    static struct unix_once once = UNIX_ONCE_INIT;
+
+    unix_once( &once, map_user_shared_data );
 }
 
 
