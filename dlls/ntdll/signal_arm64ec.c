@@ -3,6 +3,7 @@
  *
  * Copyright 1999, 2005, 2023 Alexandre Julliard
  * Changed for Paneport on 2026-11-27 and 2026-12-04: takes the TEB from the thread's TSD instead of x18, and an invalid frame also reports the exception, the unwind's pc and stack pointer, and the regions of the frame and the stack pointer.
+ * Changed for Paneport on 2026-12-22: a frame that unwinds to itself ends the walk as an invalid frame.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1031,7 +1032,7 @@ static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT_ARM64EC *dispatch
                                 ARM64EC_NT_CONTEXT *context )
 {
     DISPATCHER_CONTEXT_NONVOLREG_ARM64 *nonvol_regs;
-    DWORD64 pc = context->Pc;
+    DWORD64 pc = context->Pc, sp = context->Sp;
     int i;
 
     dispatch->ScopeIndex = 0;
@@ -1062,6 +1063,14 @@ static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT_ARM64EC *dispatch
         WARN( "exception data not found for pc %p\n", (void *)pc );
         return STATUS_INVALID_DISPOSITION;
     }
+
+    /* Paneport: code without unwind data, such as the emulator's generated code, counts as a leaf
+     * function, which returns to lr with the same stack. If it made a call, lr is the address that
+     * the walk is already at, and the walk would stay there for ever. The callers end it at this
+     * frame as they do at one outside the stacks. An error status would not end it, since its
+     * exception is raised on the same stack. */
+    if (dispatch->ControlPcIsUnwound && context->Pc == dispatch->ControlPc && context->Sp == sp)
+        dispatch->EstablisherFrame = ~(ULONG_PTR)0;
     return STATUS_SUCCESS;
 }
 
