@@ -116,10 +116,10 @@ DECLSPEC_EXPORT void __wine_unix_lock_leave(void)
 /***********************************************************************
  *           find_unix_library
  *
- * The record of a library that needs one, made at its first use. unix_library_mutex must be held
- * by caller.
+ * The record of a library that needs one, made at its first use. entry is the library's own entry
+ * point, or NULL when it has only one for a process. unix_library_mutex must be held by caller.
  */
-static struct unix_library *find_unix_library( void *handle )
+static struct unix_library *find_unix_library( void *handle, void *entry )
 {
     struct unix_library *library;
     Dl_info info;
@@ -132,8 +132,9 @@ static struct unix_library *find_unix_library( void *handle )
     library->handle = handle;
     library->init   = init = dlsym( handle, "__wine_unix_process_init" );
     library->reap   = dlsym( handle, "__wine_unix_process_reap" );
-    /* a second reference, which nothing gives back */
-    if (init && dladdr( init, &info )) dlopen( info.dli_fname, RTLD_NOW );
+    /* a second reference, which nothing gives back: a library that was unloaded and loaded again
+     * would have forgotten what its entry point did */
+    if (dladdr( init ? init : entry, &info )) dlopen( info.dli_fname, RTLD_NOW );
     list_add_tail( &unix_libraries, &library->entry );
     return library;
 }
@@ -154,7 +155,7 @@ NTSTATUS init_unix_library( void *handle, NTSTATUS (*entry)(void) )
     if (!entry && !dlsym( handle, "__wine_unix_process_init" )) return STATUS_SUCCESS;
 
     unix_mutex_lock( &unix_library_mutex );
-    if (!(library = find_unix_library( handle ))) status = STATUS_NO_MEMORY;
+    if (!(library = find_unix_library( handle, entry ))) status = STATUS_NO_MEMORY;
     else if (!library->init_done)
     {
         if (entry) status = entry();

@@ -7910,7 +7910,7 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
                                                   &funcs, &entry )))
                 {
                     res[1] = (UINT_PTR)funcs;
-                    if (entry) status = entry();
+                    status = init_unix_library( handle, entry );
                 }
                 if (status) dlclose( handle );
                 else memcpy( buffer, res, min( len, sizeof(res) ));
