@@ -2,6 +2,7 @@
  * Wine server threads
  *
  * Copyright (C) 1998 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the priority that a thread's class of service follows in single-process mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

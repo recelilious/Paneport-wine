@@ -7,7 +7,7 @@
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the umask that the session read before the server thread started.
  * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no vnode types and no device types of the file system.
  * Changed for Paneport on 2026-12-21: asks the lookup cache of lookup_cache.c before it reads a folder to find a name by another case.
- * Changed for Paneport on 2026-12-22: keeps the listings of open folders in the record of the process.
+ * Changed for Paneport on 2026-12-22: keeps the listings of open folders in the record of the process, and lists a folder through its descriptor, without a change of the Unix process's current directory.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
