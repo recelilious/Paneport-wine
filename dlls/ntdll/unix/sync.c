@@ -2952,7 +2952,7 @@ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORM
     if (status == STATUS_USER_APC)
     {
         status = NtDelayExecution( TRUE, NULL );
-        assert( status == STATUS_USER_APC );
+        assert( status == STATUS_USER_APC || status == STATUS_THREAD_IS_TERMINATING );
         goto done;
     }
     if (!timeout || timeout->QuadPart) status = server_wait_for_object( wait_handle, alertable, timeout );

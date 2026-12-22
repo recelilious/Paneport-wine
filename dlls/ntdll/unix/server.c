@@ -1711,6 +1711,36 @@ void process_exit_wrapper( int status )
 
 
 /***********************************************************************
+ *           server_drop_process_fds
+ *
+ * Puts /dev/null in the place of each cached descriptor of a process that has ended, so that its
+ * files and sockets close now, though one of its threads is still inside a call. The numbers stay
+ * taken until server_reap_process, because that thread may use one. Returns FALSE when a thread
+ * uses the cache. On the reaper's thread.
+ */
+BOOL server_drop_process_fds( struct ntdll_process *process )
+{
+    static int null_fd = -1;  /* stays open for the session */
+    union fd_cache_entry cache, **fd_cache = process->fd_cache;
+    unsigned int entry, idx;
+
+    if (null_fd == -1 && (null_fd = open( "/dev/null", O_RDWR | O_CLOEXEC )) == -1) return TRUE;
+    if (!unix_mutex_trylock( &process->fd_mutex )) return FALSE;
+    for (entry = 0; entry < FD_CACHE_ENTRIES; entry++)
+    {
+        if (!fd_cache[entry]) continue;
+        for (idx = 0; idx < FD_CACHE_BLOCK_SIZE; idx++)
+        {
+            cache.data = InterlockedCompareExchange64( &fd_cache[entry][idx].data, 0, 0 );
+            if (cache.s.type != FD_TYPE_INVALID) dup2( null_fd, cache.s.fd - 1 );
+        }
+    }
+    unix_mutex_unlock( &process->fd_mutex );
+    return TRUE;
+}
+
+
+/***********************************************************************
  *           server_reap_process
  *
  * Paneport's single-process mode, where the host's process goes on after a Windows process:

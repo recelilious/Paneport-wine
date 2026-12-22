@@ -94,10 +94,122 @@ DECLSPEC_EXPORT struct unix_process *__wine_unix_process(void)
 
 
 /***********************************************************************
- *           __wine_unix_lock_enter
+ *           __wine_unix_lock_enter_type
  *
  * Counts a lock that the calling thread is about to take. A thread without thread data is no
  * Windows thread, or runs a process's first steps, where nothing ends it.
+ */
+DECLSPEC_EXPORT void __wine_unix_lock_enter_type( enum unix_lock_type type, void *lock )
+{
+    enter_unix_lock_type( type, lock );
+}
+
+
+/***********************************************************************
+ *           __wine_unix_lock_leave_type
+ */
+DECLSPEC_EXPORT void __wine_unix_lock_leave_type( void *lock )
+{
+    leave_unix_lock_type( lock );
+}
+
+
+/***********************************************************************
+ *           forget_unix_lock
+ *
+ * Takes a lock that is not the last one off the list of those that the calling thread holds. The
+ * caller lowers their number.
+ */
+void forget_unix_lock( struct thread_data *data, void *lock )
+{
+    int i, last = min( data->lock_depth, ARRAY_SIZE(data->locks) ) - 1;
+
+    for (i = last; i >= 0; i--) if (data->locks[i].lock == lock) break;
+    if (i < 0) return;  /* the list is full, and the lock did not fit */
+    for (; i < last; i++) data->locks[i] = data->locks[i + 1];
+    /* the next one did not fit either, so that nobody knows it */
+    data->locks[last].lock = NULL;
+    data->locks[last].type = UNIX_LOCK_SECTION;
+}
+
+
+/***********************************************************************
+ *           paneport_fault_in_call
+ *
+ * A system call of single-process mode crashed, and goes back to its program with the exception's
+ * code. The locks that the call holds would stay held for the other processes too, so this gives
+ * them back, and takes the signals off mask that the call blocked. What a lock guards may be half
+ * changed, as it is upstream after such a crash.
+ */
+void paneport_fault_in_call( struct thread_data *data, const EXCEPTION_RECORD *rec, sigset_t *mask )
+{
+    int i, depth = data->lock_depth - data->signal_depth;
+
+    for (i = 1; i < NSIG; i++) if (sigismember( &server_block_set, i ) == 1) sigdelset( mask, i );
+    if (depth <= data->guest_lock_depth) return;
+
+    paneport_log( PP_WINE_LOG_ERROR, "a system call of thread %04x crashed with %d locks held: exception %x at %p",
+                  (unsigned int)data->tid, depth - data->guest_lock_depth, (unsigned int)rec->ExceptionCode,
+                  rec->ExceptionAddress );
+    while (depth > data->guest_lock_depth)
+    {
+        if (--depth >= ARRAY_SIZE(data->locks)) paneport_fatal( "a system call crashed with too many locks" );
+        switch (data->locks[depth].type)
+        {
+        case UNIX_LOCK_MUTEX:
+            pthread_mutex_unlock( data->locks[depth].lock );
+            break;
+#ifdef __APPLE__
+        case UNIX_LOCK_UNFAIR:
+            os_unfair_lock_unlock( data->locks[depth].lock );
+            break;
+#endif
+        default:
+            break;
+        }
+    }
+    data->lock_depth = depth + data->signal_depth;
+}
+
+
+/***********************************************************************
+ *           __wine_unix_begin_wait
+ *
+ * Starts a wait of the calling thread in which it may be ended. Returns 0 when it has been ended and
+ * holds a lock: it must give that back at once then.
+ */
+DECLSPEC_EXPORT int __wine_unix_begin_wait(void)
+{
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+
+    return !data || begin_parked_wait( data );
+}
+
+
+/***********************************************************************
+ *           __wine_unix_end_wait
+ */
+DECLSPEC_EXPORT void __wine_unix_end_wait(void)
+{
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+
+    if (data) end_parked_wait( data );
+}
+
+
+/***********************************************************************
+ *           __wine_unix_thread_killed
+ */
+DECLSPEC_EXPORT int __wine_unix_thread_killed(void)
+{
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+
+    return data && is_thread_killed( data );
+}
+
+
+/***********************************************************************
+ *           __wine_unix_lock_enter
  */
 DECLSPEC_EXPORT void __wine_unix_lock_enter(void)
 {
@@ -767,6 +879,30 @@ static void log_process_memory( const struct ntdll_process *process )
 
 
 /***********************************************************************
+ *           interrupt_threads
+ *
+ * Interrupts the threads that a process has ended, or all of them once the process itself has, again
+ * on each tick until they have left. A process that ends itself goes on in the thread that asked
+ * for it, which nobody has ended.
+ */
+static void interrupt_threads( struct ntdll_process *process, BOOL ended )
+{
+    ULONG64 now = get_milliseconds();
+    struct thread_data *data;
+
+    if (!process->interrupt_time) process->interrupt_time = now;
+    if (now - process->interrupt_time < REAPER_TICK) return;
+    process->interrupt_time = now;
+
+    /* a thread needs the mutex for its first step out, so none leaves meanwhile */
+    mutex_lock( &process->threads_mutex );
+    LIST_FOR_EACH_ENTRY( data, &process->threads, struct thread_data, thread_entry )
+        if (!data->left) paneport_interrupt_again( data, ended );
+    mutex_unlock( &process->threads_mutex );
+}
+
+
+/***********************************************************************
  *           reap_process
  *
  * Takes the end of a process as far as it goes now. Returns TRUE when there is more to do later,
@@ -786,7 +922,9 @@ static BOOL reap_process( struct process_slot *slot, BOOL last )
         process->end_seen = TRUE;
         process->end_time = get_milliseconds();
         process->reaped[UNIX_PROCESS_REAP_STOP] = 0;  /* it may have started something since its exit */
+        process->interrupt_time = process->end_time;  /* the server interrupted them just now */
     }
+    if (!left) interrupt_threads( process, ended );
     run_reap_step( process, UNIX_PROCESS_REAP_STOP );
     if (!ended) return TRUE;
     run_reap_step( process, UNIX_PROCESS_REAP_ENDED );
@@ -795,6 +933,7 @@ static BOOL reap_process( struct process_slot *slot, BOOL last )
     {
         ULONG64 waited = get_milliseconds() - process->end_time;
 
+        if (!process->fds_dropped) process->fds_dropped = server_drop_process_fds( process );
         if (waited >= REAPER_PATIENCE && !process->end_logged)
         {
             log_remaining_threads( process, waited );
@@ -859,9 +998,11 @@ static void reaper_main( void *unused )
     for (i = 1; i < ARRAY_SIZE(process_slots); i++)
     {
         struct ntdll_process *process = process_slots[i].process;
+        ULONG64 handle = ReadAcquire64( &process_slots[i].handle );
 
-        if (!ReadAcquire( &process_slots[i].state ) || !process || process->end_logged) continue;
-        log_remaining_threads( process, get_milliseconds() - process->end_time );
+        if (!ReadAcquire( &process_slots[i].state ) || !process) continue;
+        if (!process->end_logged) log_remaining_threads( process, get_milliseconds() - process->end_time );
+        if (handle) __wine_paneport_get_bridge()->process_left( handle );
     }
     paneport_log_counters();
 }

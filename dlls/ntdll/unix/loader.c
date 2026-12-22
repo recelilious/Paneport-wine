@@ -1935,7 +1935,8 @@ static int init_system_info(void)
 {
     init_cpu_info();
     init_files();
-    return TRUE;
+    /* the server did not answer a thread that has been ended: the next process asks again */
+    return !is_thread_killed( get_thread_data() );
 }
 
 /***********************************************************************

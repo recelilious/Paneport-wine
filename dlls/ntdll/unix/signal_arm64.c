@@ -1164,6 +1164,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
     }
     if ((frame = get_syscall_frame( data )))
     {
+        if (paneport_mode) paneport_fault_in_call( data, rec, &context->uc_sigmask );
         TRACE( "returning to user mode ip=%p ret=%08x\n", (void *)frame->pc, rec->ExceptionCode );
         REGn_sig(0, context)  = rec->ExceptionCode;
         REGn_sig(18, context) = (ULONG_PTR)data->teb;

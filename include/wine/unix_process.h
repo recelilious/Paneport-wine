@@ -105,13 +105,33 @@ extern unix_process_reap_t __wine_unix_process_reap;
 /* The locks of the Unix libraries. Several Windows processes share them in single-process mode, so
  * no thread may end while it holds one: ntdll counts the locks that a thread holds, and ends or
  * suspends the thread only where it holds none. A Unix library takes every lock through these
- * functions, a mutex of one process too. A thread that is no Windows thread is not counted. */
-extern void __wine_unix_lock_enter(void);  /* before the thread takes a lock */
-extern void __wine_unix_lock_leave(void);  /* after it gave the lock back */
+ * functions, a mutex of one process too. A thread that is no Windows thread is not counted.
+ *
+ * ntdll also keeps which locks they are: when a system call crashes with one, for instance on a bad
+ * pointer of the program, the call goes back to the program and ntdll gives the lock back for it. */
+enum unix_lock_type
+{
+    UNIX_LOCK_SECTION,  /* no lock, but steps that a thread must not leave half done */
+    UNIX_LOCK_MUTEX,    /* a pthread_mutex_t */
+    UNIX_LOCK_UNFAIR    /* an os_unfair_lock */
+};
+extern void __wine_unix_lock_enter_type( enum unix_lock_type type, void *lock );  /* before the thread takes a lock */
+extern void __wine_unix_lock_leave_type( void *lock );                            /* after it gave the lock back */
+extern void __wine_unix_lock_enter(void);  /* the same for a section */
+extern void __wine_unix_lock_leave(void);
+
+/* A thread that the server has ended leaves where it holds no lock: when it would go back to its
+ * program, at a failed server call, or in a wait between the first two of these, which must leave
+ * nothing behind that somebody misses. begin_wait returns 0 when the thread has been ended and
+ * holds a lock, and must then not wait. A loop that holds a lock over calls that may fail or call the
+ * program asks thread_killed. */
+extern int  __wine_unix_begin_wait(void);
+extern void __wine_unix_end_wait(void);
+extern int  __wine_unix_thread_killed(void);
 
 static inline void unix_mutex_lock( pthread_mutex_t *mutex )
 {
-    __wine_unix_lock_enter();
+    __wine_unix_lock_enter_type( UNIX_LOCK_MUTEX, mutex );
     pthread_mutex_lock( mutex );
 }
 
@@ -119,36 +139,36 @@ static inline int unix_mutex_trylock( pthread_mutex_t *mutex )
 {
     int ret;
 
-    __wine_unix_lock_enter();
-    if ((ret = pthread_mutex_trylock( mutex ))) __wine_unix_lock_leave();
+    __wine_unix_lock_enter_type( UNIX_LOCK_MUTEX, mutex );
+    if ((ret = pthread_mutex_trylock( mutex ))) __wine_unix_lock_leave_type( mutex );
     return !ret;
 }
 
 static inline void unix_mutex_unlock( pthread_mutex_t *mutex )
 {
     pthread_mutex_unlock( mutex );
-    __wine_unix_lock_leave();
+    __wine_unix_lock_leave_type( mutex );
 }
 
 #ifdef __APPLE__
 static inline void unix_unfair_lock( os_unfair_lock_t lock )
 {
-    __wine_unix_lock_enter();
+    __wine_unix_lock_enter_type( UNIX_LOCK_UNFAIR, lock );
     os_unfair_lock_lock( lock );
 }
 
 static inline int unix_unfair_trylock( os_unfair_lock_t lock )
 {
-    __wine_unix_lock_enter();
+    __wine_unix_lock_enter_type( UNIX_LOCK_UNFAIR, lock );
     if (os_unfair_lock_trylock( lock )) return 1;
-    __wine_unix_lock_leave();
+    __wine_unix_lock_leave_type( lock );
     return 0;
 }
 
 static inline void unix_unfair_unlock( os_unfair_lock_t lock )
 {
     os_unfair_lock_unlock( lock );
-    __wine_unix_lock_leave();
+    __wine_unix_lock_leave_type( lock );
 }
 #endif /* __APPLE__ */
 

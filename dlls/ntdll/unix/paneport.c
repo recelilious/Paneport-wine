@@ -1066,20 +1066,22 @@ static int server_interrupt_thread( unsigned int tid, int sig )
  *
  * Interrupts once more a thread that the server has ended and that has not left: its first
  * interruption may have stayed pending, or have come where the thread could not be told from one
- * that runs a call. On the reaper's thread; the caller keeps the thread from leaving meanwhile.
+ * that runs a call. Unless its whole process has ended, only a thread that was told so has. On the
+ * reaper's thread; the caller keeps the thread from leaving meanwhile.
  */
-void paneport_interrupt_again( struct thread_data *data )
+void paneport_interrupt_again( struct thread_data *data, BOOL ended )
 {
 #ifdef __APPLE__
     struct paneport_thread *thread = data->paneport;
     LONG tid;
 
     if (!thread || !(tid = ReadAcquire( &thread->tid ))) return;
+    if (!ended && !ReadAcquire( &thread->killed )) return;
     pthread_mutex_lock( &interrupt_mutex );
     paneport_interrupt_thread( tid, SIGQUIT, 1 );
     pthread_mutex_unlock( &interrupt_mutex );
 #else
-    if (data->pthread_id) pthread_kill( data->pthread_id, SIGQUIT );
+    if (data->pthread_id && (ended || data->killed)) pthread_kill( data->pthread_id, SIGQUIT );
 #endif
 }
 
@@ -1986,7 +1988,8 @@ static int boot(void)
     InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, 0, NULL );
     if (!NtCreateEvent( &event, EVENT_ALL_ACCESS, &attr, NotificationEvent, TRUE ))
         NtSetEvent( event, NULL );  /* the handle stays open for the process */
-    return TRUE;
+    /* the server did not answer a thread that has been ended: the next process boots */
+    return !is_thread_killed( get_thread_data() );
 }
 
 
