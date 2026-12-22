@@ -2931,6 +2931,27 @@ static int lose_code_watch( void *page )
 
 
 /***********************************************************************
+ *           end_code_watches
+ *
+ * End the code watch of the pages of a range that Windows code may write to, for a write of the
+ * server, which fails on a watched page. The caller holds virtual_mutex until the server has
+ * written, so that the translator does not watch the old code again before that.
+ */
+static void end_code_watches( char *addr, size_t size )
+{
+    char *page = ROUND_ADDR( addr, host_page_mask );
+
+    for ( ; page < addr + size; page += host_page_size)
+    {
+        BYTE vprot = get_host_page_vprot( page );
+
+        if (!(vprot & VPROT_CODEWATCH)) continue;
+        if (get_unix_prot( vprot & ~(VPROT_WRITEWATCH | VPROT_CODEWATCH) ) & PROT_WRITE) lose_code_watch( page );
+    }
+}
+
+
+/***********************************************************************
  *           unixcall_code_watch
  *
  * Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch. A process
@@ -8934,6 +8955,15 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
 
     if (virtual_check_buffer_for_read( buffer, size ))
     {
+        /* in single-process mode the memory of every process lies here */
+        const BOOL local = paneport_mode || process == GetCurrentProcess();
+        sigset_t sigset;
+
+        if (local)
+        {
+            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+            end_code_watches( addr, size );
+        }
         SERVER_START_REQ( write_process_memory )
         {
             req->handle     = wine_server_obj_handle( process );
@@ -8943,6 +8973,7 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
             size = reply->written;
         }
         SERVER_END_REQ;
+        if (local) server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     }
     else
     {
