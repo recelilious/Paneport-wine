@@ -156,19 +156,19 @@ BOOL iosdrv_init_thread(void)
     data->write_fd = fds[1];
     data->cursor_moved = FALSE;
 
-    if (!set_queue_fd( data->read_fd ))
-    {
-        ERR( "could not set the file descriptor of the message queue\n" );
-        close( fds[0] );
-        close( fds[1] );
-        free( data );
-        return FALSE;
-    }
-
+    /* before the calls of the server: a thread that is ended in one of them leaves its pipe in the
+     * list, for the end of its process */
     pthread_setspecific( thread_data_key, data );
     threads_lock();
     list_add_tail( &threads, &data->entry );
     threads_unlock();
+
+    if (!set_queue_fd( data->read_fd ))
+    {
+        ERR( "could not set the file descriptor of the message queue\n" );
+        iosdrv_ThreadDetach();
+        return FALSE;
+    }
 
     /* the host sends one event per press, so the server makes the repeats of a held key, for the
      * windows of every process. The note comes last, since the thread can end in the call: another
