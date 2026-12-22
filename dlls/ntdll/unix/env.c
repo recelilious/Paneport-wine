@@ -479,6 +479,7 @@ static void set_process_name( const char *name )
 {
     const char *p;
 
+    if (paneport_mode) return;  /* it is the host's name */
 #ifdef HAVE_SETPROCTITLE
     setproctitle("-%s", name );
 #endif

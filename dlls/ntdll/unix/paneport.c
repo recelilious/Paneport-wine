@@ -1913,12 +1913,13 @@ DECLSPEC_EXPORT const pp_wine_bridge_t *__wine_paneport_get_bridge(void)
 /***********************************************************************
  *           paneport_connect_server
  *
- * Hands the server its end of a new process's socket pair, with the number under which it reports
- * the process's end. Every process that it takes, it reports once.
+ * Hands the server its end of a launched process's socket pair, with the number under which it
+ * reports the process's end and with what the process is to the session. Every process that it
+ * takes, it reports once.
  */
-BOOL paneport_connect_server( int fd, unsigned int client )
+BOOL paneport_connect_server( int fd, unsigned int client, unsigned int role )
 {
-    return !server_lib_connect( fd, client );
+    return !server_lib_connect( fd, client, role );
 }
 
 
@@ -2003,6 +2004,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         paneport_log( PP_WINE_LOG_ERROR, "the session's environment could not be set" );
         return PP_WINE_E_OUT_OF_MEMORY;
     }
+    if (!paneport_set_program_lists( session )) return PP_WINE_E_OUT_OF_MEMORY;
     if (!paneport_init_paths( session ))
     {
         paneport_log( PP_WINE_LOG_ERROR, "the session's folders are not absolute paths, or its "

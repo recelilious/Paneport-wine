@@ -70,6 +70,7 @@ struct control_msg
     enum control_op  op;
     int              fd;     /* CONTROL_CONNECT: the server's end of the socket pair */
     unsigned int     client; /* CONTROL_CONNECT and CONTROL_TERMINATE: the process's number */
+    unsigned int     role;   /* CONTROL_CONNECT: what the process is to the session */
     unsigned int     code;   /* CONTROL_TERMINATE: the exit code */
 };
 
@@ -140,7 +141,7 @@ static void refuse_client( unsigned int client )
 }
 
 /* accept a new client on a connected socket, as master_socket_poll_event does */
-static void accept_client( int fd, unsigned int client )
+static void accept_client( int fd, unsigned int client, unsigned int role )
 {
     struct process *process;
     struct thread *thread = NULL;
@@ -155,6 +156,7 @@ static void accept_client( int fd, unsigned int client )
     if ((process = create_process( fd, NULL, 0, NULL, NULL, NULL, 0, NULL )))
     {
         process->client = client;
+        process->role = role;
         if ((thread = create_thread( -1, process, NULL ))) add_process_thread( process, thread );
         release_object( process );
     }
@@ -180,13 +182,13 @@ static void control_poll_event( struct fd *fd, int event )
         switch (msg.op)
         {
         case CONTROL_CONNECT:
-            accept_client( msg.fd, msg.client );
+            accept_client( msg.fd, msg.client, msg.role );
             break;
         case CONTROL_TERMINATE:
             terminate_client_process( msg.client, msg.code );
             break;
         case CONTROL_STOP:
-            shutdown_master_socket();  /* what SIGINT does to the wineserver program */
+            stop_paneport_session();
             break;
         }
     }
@@ -356,9 +358,9 @@ DECLSPEC_EXPORT void __wine_paneport_server_run( void *unused )
 }
 
 /* hand the server its end of a new client's socket pair; any thread */
-DECLSPEC_EXPORT int __wine_paneport_server_connect( int fd, unsigned int client )
+DECLSPEC_EXPORT int __wine_paneport_server_connect( int fd, unsigned int client, unsigned int role )
 {
-    struct control_msg msg = { .op = CONTROL_CONNECT, .fd = fd, .client = client };
+    struct control_msg msg = { .op = CONTROL_CONNECT, .fd = fd, .client = client, .role = role };
     int ret;
 
     pthread_mutex_lock( &control_mutex );

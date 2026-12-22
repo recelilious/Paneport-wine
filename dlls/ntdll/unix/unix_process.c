@@ -47,6 +47,7 @@
 #include "unix_private.h"
 #include "wine/list.h"
 #include "wine/paneport.h"
+#include "wine/server_paneport.h"
 #include "wine/unix_paneport.h"
 
 /* The record of the one Windows process outside of single-process mode, and of the code that runs
@@ -199,7 +200,7 @@ NTSTATUS init_unix_library( void *handle, NTSTATUS (*entry)(void) )
 struct process_slot
 {
     struct ntdll_process *process;   /* the record, or NULL once nothing is left of the process */
-    LONG64                handle;    /* the host's handle of the process, or 0 when it launched none */
+    LONG64                handle;    /* the host's handle of the process */
     LONG                  client;    /* the number under which the server reports its end */
     LONG                  state;     /* its WINE_PANEPORT_PROCESS_ state, or 0 before the server has it */
     LONG                  exit_code; /* once the state is _EXITED */
@@ -269,14 +270,14 @@ struct ntdll_process *get_process_of_slot( unsigned int slot )
  * Makes the record of a new process, in a slot that no process has, or else in the slot of the
  * process that was reaped first.
  */
-static struct ntdll_process *alloc_process( ULONG64 handle )
+static struct ntdll_process *alloc_process( ULONG64 handle, unsigned int role )
 {
     static LONG last_client;
     struct process_slot *slot, *found = NULL;
     struct ntdll_process *process;
 
     if (!(process = malloc( sizeof(*process) ))) return NULL;
-    *process = (struct ntdll_process){ NTDLL_PROCESS_INIT };
+    *process = (struct ntdll_process){ NTDLL_PROCESS_INIT, .role = role, .launched = !!handle };
     pthread_mutex_init( &process->fd_mutex, NULL );
     pthread_mutex_init( &process->dir_mutex, NULL );
     pthread_mutex_init( &process->threads_mutex, NULL );
@@ -339,6 +340,139 @@ static void free_process( struct ntdll_process *process )
     pthread_mutex_destroy( &process->dir_mutex );
     pthread_mutex_destroy( &process->threads_mutex );
     free( process );
+}
+
+
+/* The programs that the session's configuration names. Its lists are relative to the folder of the
+ * title's files. The session's start copies them, and nothing changes them after that. */
+static char *program_folder;     /* the folder as a Windows path, or NULL when both lists are empty */
+static char *blocked_programs;   /* the programs that no process may start */
+static char *helper_programs;    /* those that run as helpers */
+
+
+/***********************************************************************
+ *           copy_program_list
+ */
+static BOOL copy_program_list( char **ret, const char *list )
+{
+    const char *end = list;
+
+    if (!list) return TRUE;
+    while (*end) end += strlen( end ) + 1;
+    if (!(*ret = malloc( end + 1 - list ))) return FALSE;
+    memcpy( *ret, list, end + 1 - list );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           paneport_set_program_lists
+ *
+ * Copies the lists of the session's configuration, when the session starts.
+ */
+BOOL paneport_set_program_lists( const struct wine_paneport_session *session )
+{
+    if (session->struct_size < sizeof(*session) || !session->install_folder) return TRUE;
+    return (program_folder = strdup( session->install_folder )) &&
+           copy_program_list( &blocked_programs, session->blocked_programs ) &&
+           copy_program_list( &helper_programs, session->helper_programs );
+}
+
+
+/***********************************************************************
+ *           get_program_folder
+ *
+ * The folder of the title's files as a real Unix path, or NULL. A program is compared by its real
+ * path too, so that it is the same one through another drive, a link or a short name.
+ */
+static char *get_program_folder(void)
+{
+    static const char prefix[] = "\\??\\";
+    UNICODE_STRING nt_name, true_name = { 0 };
+    char *path, *unix_name = NULL, *ret = NULL;
+    OBJECT_ATTRIBUTES attr;
+    size_t len;
+
+    if (!program_folder) return NULL;
+    len = strlen( prefix ) + strlen( program_folder );
+    if (!(path = malloc( len + 1 ))) return NULL;
+    strcpy( path, prefix );
+    strcat( path, program_folder );
+    if ((nt_name.Buffer = malloc( (len + 1) * sizeof(WCHAR) )))
+    {
+        nt_name.Length = ntdll_umbstowcs( path, len, nt_name.Buffer, len ) * sizeof(WCHAR);
+        nt_name.MaximumLength = nt_name.Length;
+        InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, 0 );
+        if (!get_nt_and_unix_names( &attr, &true_name, &unix_name, FILE_OPEN, FALSE ))
+            ret = realpath( unix_name, NULL );
+        free( nt_name.Buffer );
+    }
+    if (!ret) paneport_log( PP_WINE_LOG_ERROR, "the folder of the title's files, %s, was not found", program_folder );
+    free( path );
+    free( unix_name );
+    free( true_name.Buffer );
+    return ret;
+}
+
+
+/***********************************************************************
+ *           is_listed_program
+ *
+ * Whether a list holds a program, given by its path below the folder with slashes. The names
+ * differ from those in the list at most in the case of their letters.
+ */
+static BOOL is_listed_program( const char *list, const char *program )
+{
+    DWORD len = strlen( program ) + 1, list_len, i;
+    WCHAR *name, *listed;
+    BOOL ret = FALSE;
+
+    if (!list || !*list) return FALSE;
+    if (!(name = malloc( len * sizeof(WCHAR) ))) return FALSE;
+    ntdll_umbstowcs( program, len, name, len );
+    for ( ; *list && !ret; list += strlen( list ) + 1)
+    {
+        list_len = strlen( list ) + 1;
+        if (!(listed = malloc( list_len * sizeof(WCHAR) ))) break;
+        ntdll_umbstowcs( list, list_len, listed, list_len );
+        for (i = 0; listed[i]; i++) if (listed[i] == '\\') listed[i] = '/';
+        ret = !wcsicmp( name, listed );
+        free( listed );
+    }
+    free( name );
+    return ret;
+}
+
+
+/***********************************************************************
+ *           paneport_check_program
+ *
+ * What the session's configuration says of a program that a process is about to start: whether it
+ * may, and what the program is to the session.
+ */
+NTSTATUS paneport_check_program( const char *unix_name, unsigned int *role )
+{
+    char *folder, *program;
+    size_t len;
+
+    *role = WINE_PANEPORT_ROLE_TITLE;
+    if (!(folder = get_program_folder())) return STATUS_SUCCESS;
+    if ((program = realpath( unix_name, NULL )) && (len = strlen( folder )) &&
+        !strncmp( program, folder, len ) && program[len] == '/')
+    {
+        if (is_listed_program( blocked_programs, program + len + 1 ))
+        {
+            paneport_log( PP_WINE_LOG_INFO, "process %04x may not start %s, which the title's entry blocks",
+                          (unsigned int)get_process()->pid, program + len + 1 );
+            free( program );
+            free( folder );
+            return STATUS_ACCESS_DENIED;
+        }
+        if (is_listed_program( helper_programs, program + len + 1 )) *role = WINE_PANEPORT_ROLE_HELPER;
+    }
+    free( program );
+    free( folder );
+    return STATUS_SUCCESS;
 }
 
 
@@ -984,7 +1118,7 @@ static BOOL connect_process( struct ntdll_process *process )
     fcntl( sockets[0], F_SETFD, FD_CLOEXEC );
     fcntl( sockets[1], F_SETFD, FD_CLOEXEC );
     process->fd_socket = sockets[0];
-    if (!paneport_connect_server( sockets[1], slot->client ))
+    if (!paneport_connect_server( sockets[1], slot->client, process->role ))
     {
         close( sockets[1] );
         errno = ECONNREFUSED;
@@ -1010,24 +1144,171 @@ static int32_t get_launch_error(void)
 
 
 /***********************************************************************
+ *           start_first_thread
+ *
+ * Starts the first thread of a process that the server knows. The reaper joins the thread, and
+ * frees the record once the process has ended. Without a thread the server sees the client hang up,
+ * which is the last thing here: it reports the process's end then, and the reaper frees the record.
+ */
+static BOOL start_first_thread( struct ntdll_process *process, struct thread_data *data )
+{
+    int fd = process->fd_socket;
+    pthread_attr_t attr;
+    pthread_t thread;
+    BOOL created;
+
+    pthread_attr_init( &attr );
+    pthread_attr_setstacksize( &attr, PANEPORT_FIRST_STACK_SIZE );
+    created = !pthread_create( &thread, &attr, process_main, data );
+    pthread_attr_destroy( &attr );
+    if (created) return TRUE;
+
+    paneport_log( PP_WINE_LOG_ERROR, "the process's thread could not be created" );
+    close_std_fds( process );
+    process->fd_socket = -1;
+    paneport_remove_thread( data );
+    close( fd );
+    return FALSE;
+}
+
+
+/* How long a new process waits for the memory of those that have ended, in milliseconds. */
+#define NEW_PROCESS_WAIT 2000
+
+/***********************************************************************
+ *           paneport_wait_for_reaper
+ *
+ * Waits, before a process starts another one, for what is left of the processes that have ended. A
+ * program that starts again then finds the memory of its last run free, its slots for images in the
+ * host's pool above all, which are kept for good once there are more of them. A process with a
+ * thread that stays holds nobody up.
+ */
+void paneport_wait_for_reaper(void)
+{
+    ULONG64 end = get_milliseconds() + NEW_PROCESS_WAIT;
+    struct process_slot *slot;
+    BOOL ending;
+
+    for (;;)
+    {
+        ending = FALSE;
+        mutex_lock( &process_slots_mutex );
+        for (slot = process_slots + 1; slot < process_slots + ARRAY_SIZE(process_slots); slot++)
+        {
+            if (!slot->process || slot->process->end_logged) continue;
+            if (ReadAcquire( &slot->state ) == WINE_PANEPORT_PROCESS_EXITED) ending = TRUE;
+        }
+        mutex_unlock( &process_slots_mutex );
+        if (!ending || get_milliseconds() >= end) return;
+        usleep( 2000 );
+    }
+}
+
+
+/***********************************************************************
+ *           paneport_new_process
+ *
+ * Takes the record of a process that the calling one is about to start. client receives the number
+ * under which the server gets to know the process.
+ */
+NTSTATUS paneport_new_process( unsigned int role, struct ntdll_process **ret, unsigned int *client )
+{
+    struct ntdll_process *process;
+
+    if (!(process = alloc_process( 0, role ))) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!alloc_start_data( process ))
+    {
+        free_process( process );
+        return STATUS_NO_MEMORY;
+    }
+    *client = get_process_slot( process )->client;
+    *ret = process;
+    return STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
+ *           paneport_register_process
+ *
+ * Asks the host for a handle for a new process that the server knows and that has no thread yet, so
+ * that the server cannot have reported its end.
+ */
+NTSTATUS paneport_register_process( struct ntdll_process *process )
+{
+    ULONG64 parent = ReadAcquire64( &get_process_slot( get_process() )->handle );
+    uint64_t handle = 0;
+    int32_t status;
+
+    if ((status = __wine_paneport_get_bridge()->register_process( parent, &handle )) || !handle)
+    {
+        paneport_log( PP_WINE_LOG_WARNING, "the host takes no new process (%d)", status );
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    __atomic_store_n( &get_process_slot( process )->handle, handle, __ATOMIC_SEQ_CST );
+    return STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
+ *           paneport_drop_process
+ *
+ * Undoes paneport_new_process for a process that got no thread, of whose end the server says
+ * nothing. The host hears of it if it knows the process.
+ */
+void paneport_drop_process( struct ntdll_process *process )
+{
+    ULONG64 handle = ReadAcquire64( &get_process_slot( process )->handle );
+
+    paneport_remove_thread( process->start_data );
+    free_process( process );
+    if (handle) __wine_paneport_get_bridge()->process_exited( handle, 1 );
+}
+
+
+/***********************************************************************
+ *           paneport_spawn_process
+ *
+ * What spawn_process is upstream: starts a process whose first thread the server knows, on a thread
+ * of the app. Its record takes socket, its connection to the server, and argv, its arguments as
+ * main() would get them after the name of the loader. The server has the rest, such as its
+ * standard handles and its environment, and reports its end whether the thread starts or not.
+ */
+NTSTATUS paneport_spawn_process( struct ntdll_process *process, int socket, char **argv )
+{
+    static char loader_name[] = "wine";
+    struct process_slot *slot = get_process_slot( process );
+
+    process->fd_socket = socket;
+    argv[0] = loader_name;
+    while (argv[process->argc]) process->argc++;
+    process->argv = argv;
+    /* a stop may already have ended the process */
+    InterlockedCompareExchange( &slot->state, WINE_PANEPORT_PROCESS_STARTING, 0 );
+    return start_first_thread( process, process->start_data ) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+
+/***********************************************************************
  *           __wine_paneport_process_launch
  */
 DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_paneport_launch *launch )
 {
+    unsigned int role = WINE_PANEPORT_ROLE_TITLE;
     struct ntdll_process *process;
     struct thread_data *data;
-    pthread_attr_t attr;
-    pthread_t thread;
-    BOOL created;
-    int fd;
 
-    if (!launch || launch->struct_size < sizeof(*launch) || !launch->process ||
+    if (!launch || launch->struct_size < WINE_PANEPORT_LAUNCH_SIZE_V1 || !launch->process ||
         !launch->program || !launch->program[0] ||
         (launch->program_folder && launch->program_folder[0] != '/'))
         return PP_WINE_E_INVALID_ARGUMENT;
+    if (launch->struct_size >= sizeof(*launch))
+    {
+        if (launch->kind > WINE_PANEPORT_PROGRAM_DOCK_HOST) return PP_WINE_E_INVALID_ARGUMENT;
+        if (launch->kind == WINE_PANEPORT_PROGRAM_DOCK_HOST) role = WINE_PANEPORT_ROLE_DOCK_HOST;
+    }
     if (!paneport_has_server()) return PP_WINE_E_SYSTEM;
 
-    if (!(process = alloc_process( launch->process ))) return get_launch_error();
+    if (!(process = alloc_process( launch->process, role ))) return get_launch_error();
     if ((process->std_fds[0] = duplicate_std_fd( launch->stdin_fd, O_RDONLY )) == -1 ||
         (process->std_fds[1] = duplicate_std_fd( launch->stdout_fd, O_WRONLY )) == -1 ||
         (process->std_fds[2] = duplicate_std_fd( launch->stderr_fd, O_WRONLY )) == -1 ||
@@ -1045,22 +1326,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
         return ret;
     }
 
-    /* the reaper joins the thread, and frees the record once the process has ended */
-    fd = process->fd_socket;
-    pthread_attr_init( &attr );
-    pthread_attr_setstacksize( &attr, PANEPORT_FIRST_STACK_SIZE );
-    created = !pthread_create( &thread, &attr, process_main, data );
-    pthread_attr_destroy( &attr );
-    if (created) return PP_WINE_OK;
-
-    /* the host waits for its pipes to close, and the server for the client to hang up, which is the
-     * last thing here: it reports the process's end then, and the reaper frees the record */
-    paneport_log( PP_WINE_LOG_ERROR, "the process's thread could not be created" );
-    close_std_fds( process );
-    process->fd_socket = -1;
-    paneport_remove_thread( data );
-    close( fd );
-    return PP_WINE_E_SYSTEM;
+    return start_first_thread( process, data ) ? PP_WINE_OK : PP_WINE_E_SYSTEM;
 }
 
 

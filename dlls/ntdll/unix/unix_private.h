@@ -203,6 +203,8 @@ struct ntdll_process
     LONG         lost_code_watch_count;
 
     /* unix_process.c, in single-process mode: its start and its end */
+    unsigned int role;                  /* what it is to the session, a WINE_PANEPORT_ROLE_ value */
+    BOOL         launched;              /* the host launched it; another process started any other */
     int          std_fds[3];            /* the launch's standard handles until they are wrapped */
     char        *program_path;          /* the launch's program, as a Windows path */
     struct thread_data *start_data;     /* of its first thread, until that has its thread data */
@@ -488,7 +490,7 @@ extern void paneport_log( int level, const char *format, ... ) __attribute__((fo
 extern void paneport_pool_log( BOOL error, const char *format, ... ) __attribute__((format(printf,2,3)));
 extern void paneport_log_counters(void);
 extern BOOL paneport_has_server(void);
-extern BOOL paneport_connect_server( int fd, unsigned int client );
+extern BOOL paneport_connect_server( int fd, unsigned int client, unsigned int role );
 extern BOOL paneport_terminate_process( unsigned int client, unsigned int exit_code );
 extern void paneport_init_thread( struct thread_data *data, int unix_tid );
 extern void paneport_exit_thread( struct thread_data *data );
@@ -516,6 +518,13 @@ extern void paneport_check_lock_depth( const char *when, const char *name, unsig
 /* the drive letter that a launch maps to its program's folder */
 #define PANEPORT_PROGRAM_DRIVE 'd'
 
+extern BOOL paneport_set_program_lists( const struct wine_paneport_session *session );
+extern NTSTATUS paneport_check_program( const char *unix_name, unsigned int *role );
+extern void paneport_wait_for_reaper(void);
+extern NTSTATUS paneport_new_process( unsigned int role, struct ntdll_process **process, unsigned int *client );
+extern NTSTATUS paneport_register_process( struct ntdll_process *process );
+extern void paneport_drop_process( struct ntdll_process *process );
+extern NTSTATUS paneport_spawn_process( struct ntdll_process *process, int socket, char **argv );
 extern void init_thread_data_key(void);
 extern void paneport_bind_first_thread( struct thread_data *data, struct thread_data *start );
 extern void paneport_start_failed( struct thread_data *start );

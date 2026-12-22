@@ -92,6 +92,7 @@ struct process
     struct list          kernel_object;   /* list of kernel object pointers */
     struct pe_image_info image_info;      /* main exe image info */
     unsigned int         client;          /* Paneport: the number that ntdll gave the process, or 0 */
+    unsigned int         role;            /* Paneport: what the process is to the session */
 };
 
 /* process functions */

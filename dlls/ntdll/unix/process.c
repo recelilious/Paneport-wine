@@ -81,15 +81,19 @@ WINE_DEFAULT_DEBUG_CHANNEL(process);
 
 static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
 {
-    char **argv, *arg, *src, *dst;
+    char **argv, *arg, *src, *dst, *buffer;
     int argc, in_quotes = 0, bcount = 0, len = cmdline->Length / sizeof(WCHAR);
 
-    if (!(src = malloc( len * 3 + 1 ))) return NULL;
+    if (!(buffer = src = malloc( len * 3 + 1 ))) return NULL;
     len = ntdll_wcstoumbs( cmdline->Buffer, len, src, len * 3, FALSE );
     src[len++] = 0;
 
     argc = reserved + 2 + len / 2;
-    argv = malloc( argc * sizeof(*argv) + len );
+    if (!(argv = malloc( argc * sizeof(*argv) + len )))
+    {
+        free( buffer );
+        return NULL;
+    }
     arg = dst = (char *)(argv + argc);
     argc = reserved;
     while (*src)
@@ -142,6 +146,7 @@ static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
     *dst = 0;
     argv[argc++] = arg;
     argv[argc] = NULL;
+    free( buffer );
     return argv;
 }
 
@@ -475,6 +480,8 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
     pid_t pid, wret;
     int fd[2], status, err;
 
+    if (paneport_mode) return STATUS_NOT_SUPPORTED;
+
 #ifdef HAVE_PIPE2
     if (pipe2( fd, O_CLOEXEC ) == -1)
 #endif
@@ -712,6 +719,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     const PS_ATTRIBUTE *handles_attr = NULL, *jobs_attr = NULL;
     data_size_t handles_size, jobs_size;
     obj_handle_t *handles, *jobs;
+    struct ntdll_process *new_process = NULL;
+    unsigned int client = 0, role = 0;
+    char **argv = NULL;
 
     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
     {
@@ -761,12 +771,17 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     TRACE( "%s image %s cmdline %s parent %p machine %x\n", debugstr_us( &path ),
            debugstr_us( &params->ImagePathName ), debugstr_us( &params->CommandLine ), parent, machine );
 
-    unixdir = get_unix_curdir( params );
+    /* a debugger would stop threads of the host's process */
+    if (paneport_mode && debug) return STATUS_NOT_SUPPORTED;
+
+    /* only a Unix process has a current folder of its own */
+    unixdir = paneport_mode ? -1 : get_unix_curdir( params );
 
     InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
     if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
     {
-        if (status == STATUS_INVALID_IMAGE_NOT_MZ && !fork_and_exec( &attr, unix_name, unixdir, params ))
+        if (status == STATUS_INVALID_IMAGE_NOT_MZ && !paneport_mode &&
+            !fork_and_exec( &attr, unix_name, unixdir, params ))
         {
             *process_handle_ptr = *thread_handle_ptr = 0;
             memset( info, 0, sizeof(*info) );
@@ -781,6 +796,16 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         machine = pe_info.machine;
         if (is_arm64ec() && pe_info.is_hybrid && machine == IMAGE_FILE_MACHINE_ARM64)
             machine = main_image_info.Machine;
+    }
+    if (paneport_mode)
+    {
+        if ((status = paneport_check_program( unix_name, &role ))) goto done;
+        paneport_wait_for_reaper();
+        if (!(argv = build_argv( &params->CommandLine, 1 )))
+        {
+            status = STATUS_NO_MEMORY;
+            goto done;
+        }
     }
     if (!(startup_info = create_startup_info( attr.ObjectName, process_flags, params, &pe_info, &startup_info_size )))
         goto done;
@@ -799,6 +824,20 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         free( objattr );
         free( handles );
         goto done;
+    }
+
+    if (paneport_mode)
+    {
+        /* a thread that is killed from here on leaves once the new process has a thread, or is gone */
+        enter_unix_lock();
+        if ((status = paneport_new_process( role, &new_process, &client )))
+        {
+            leave_unix_lock();
+            free( objattr );
+            free( handles );
+            free( jobs );
+            goto done;
+        }
     }
 
     /* create the socket for the new process */
@@ -832,6 +871,8 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         req->socket_fd      = socketfd[1];
         req->access         = process_access;
         req->machine        = machine;
+        req->client         = client;
+        req->role           = role;
         req->info_size      = startup_info_size;
         req->handles_size   = handles_size;
         req->jobs_size      = jobs_size;
@@ -868,6 +909,8 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         goto done;
     }
 
+    if (new_process && (status = paneport_register_process( new_process ))) goto done;
+
     if ((status = wine_server_alloc_object_attributes( thread_attr, &objattr, &attr_len ))) goto done;
 
     SERVER_START_REQ( new_thread )
@@ -889,10 +932,23 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
 
     /* create the child process */
 
-    if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info ))) goto done;
+    if (new_process)
+    {
+        /* whether it gets its thread or not, the server reports its end from now on */
+        status = paneport_spawn_process( new_process, socketfd[0], argv );
+        new_process = NULL;
+        argv = NULL;
+        socketfd[0] = -1;
+        leave_unix_lock();
+        if (status) goto done;
+    }
+    else
+    {
+        if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info ))) goto done;
 
-    close( socketfd[0] );
-    socketfd[0] = -1;
+        close( socketfd[0] );
+        socketfd[0] = -1;
+    }
 
     /* wait for the new process info to be ready */
 
@@ -956,7 +1012,13 @@ done:
     if (process_handle) NtClose( process_handle );
     if (thread_handle) NtClose( thread_handle );
     if (socketfd[0] != -1) close( socketfd[0] );
+    if (new_process)
+    {
+        paneport_drop_process( new_process );
+        leave_unix_lock();
+    }
     if (unixdir != -1) close( unixdir );
+    free( argv );
     free( startup_info );
     free( winedebug );
     free( unix_name );

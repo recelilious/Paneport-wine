@@ -66,6 +66,7 @@
 #include "user.h"
 #include "security.h"
 #include "paneport.h"
+#include "wine/server_paneport.h"
 
 /* process object */
 
@@ -512,6 +513,23 @@ static void set_process_startup_state( struct process *process, enum startup_sta
     }
 }
 
+/* whether the server runs on for a process; in single-process mode it does not for a helper, nor for
+ * the Dock host, which starts the title */
+static int is_user_process( const struct process *process )
+{
+    return !process->is_system && process->role == WINE_PANEPORT_ROLE_TITLE;
+}
+
+/* whether a Dock host runs that wants to know of the shutdown, since it asked for the event */
+static int has_waiting_dock_host(void)
+{
+    struct process *process;
+
+    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+        if (process->role == WINE_PANEPORT_ROLE_DOCK_HOST && process->is_system) return 1;
+    return 0;
+}
+
 /* callback for server shutdown */
 static void server_shutdown_timeout( void *arg )
 {
@@ -526,6 +544,15 @@ static void server_shutdown_timeout( void *arg )
     case 1:  /* signal system processes to exit */
         if (debug_level) fprintf( stderr, "wineserver: shutting down\n" );
         if (shutdown_event) set_event( shutdown_event );
+        if (paneport_mode)
+        {
+            /* the Dock host may sign off; nothing else that runs still has something to do */
+            timeout_t timeout = has_waiting_dock_host() ? 5 * -TICKS_PER_SEC : 0;
+
+            shutdown_timeout = add_timeout_user( timeout, server_shutdown_timeout, NULL );
+            close_master_socket( timeout + 2 * -TICKS_PER_SEC );
+            break;
+        }
         shutdown_timeout = add_timeout_user( 2 * -TICKS_PER_SEC, server_shutdown_timeout, NULL );
         close_master_socket( 4 * -TICKS_PER_SEC );
         break;
@@ -553,10 +580,16 @@ void shutdown_master_socket(void)
 static void process_died( struct process *process )
 {
     if (debug_level) fprintf( stderr, "%04x: *process killed*\n", process->id );
-    if (!process->is_system)
+    if (is_user_process( process ))
     {
         if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
             shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
+    }
+    else if (process->role == WINE_PANEPORT_ROLE_DOCK_HOST && !user_processes && shutdown_stage < 2)
+    {
+        /* it ended before it started a title, or it has signed off: there is nothing to wait for */
+        if (shutdown_timeout) remove_timeout_user( shutdown_timeout );
+        shutdown_timeout = add_timeout_user( 0, server_shutdown_timeout, NULL );
     }
     release_object( process );
     if (!--running_processes && shutdown_stage) close_master_socket( 0 );
@@ -647,6 +680,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->rawinput_kbd    = NULL;
     memset( &process->image_info, 0, sizeof(process->image_info) );
     process->client          = 0;
+    process->role            = WINE_PANEPORT_ROLE_TITLE;
     list_init( &process->rawinput_entry );
     list_init( &process->kernel_object );
     list_init( &process->thread_list );
@@ -921,6 +955,31 @@ void terminate_client_process( unsigned int client, int exit_code )
     }
 }
 
+/* end the session, as the host asks: at once, but for a Dock host that wants to sign off */
+void stop_paneport_session(void)
+{
+    struct process *process;
+
+    if (shutdown_stage > 1 || !has_waiting_dock_host())
+    {
+        shutdown_master_socket();
+        return;
+    }
+    if (!shutdown_stage)
+    {
+        if (shutdown_timeout) remove_timeout_user( shutdown_timeout );
+        server_shutdown_timeout( NULL );
+    }
+
+restart:
+    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+    {
+        if (process->role == WINE_PANEPORT_ROLE_DOCK_HOST) continue;
+        terminate_process( process, NULL, 1 );
+        goto restart;
+    }
+}
+
 /* kill all processes being attached to a console renderer */
 void kill_console_processes( struct thread *renderer, int exit_code )
 {
@@ -976,9 +1035,10 @@ void add_process_thread( struct process *process, struct thread *thread )
     {
         list_add_tail( &process_list, &process->entry );
         running_processes++;
-        if (!process->is_system)
+        if (is_user_process( process ))
         {
-            if (!user_processes++ && shutdown_timeout)
+            /* single-process mode takes no process back into a session that is ending */
+            if (!user_processes++ && shutdown_timeout && !(paneport_mode && shutdown_stage))
             {
                 remove_timeout_user( shutdown_timeout );
                 shutdown_timeout = NULL;
@@ -1294,6 +1354,11 @@ DECL_HANDLER(new_process)
 
     process->machine = req->machine;
     process->startup_info = (struct startup_info *)grab_object( info );
+    if (paneport_mode)
+    {
+        process->client = req->client;
+        process->role = req->role;
+    }
 
     job = parent->job;
     while (job)
@@ -1808,10 +1873,12 @@ DECL_HANDLER(make_process_system)
 
     if (!process->is_system)
     {
+        int user_process = is_user_process( process );
+
         LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
             release_thread_desktop( thread, 0 );
         process->is_system = 1;
-        if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
+        if (user_process && !--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
             shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
     }
     release_object( process );

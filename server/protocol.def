@@ -1132,6 +1132,8 @@ typedef volatile struct
     int          socket_fd;      /* file descriptor for process socket */
     unsigned int access;         /* access rights for process object */
     unsigned short machine;      /* architecture that the new process will use */
+    unsigned int client;         /* Paneport: the number that ntdll gives the new process, or 0 */
+    unsigned int role;           /* Paneport: what the new process is to the session */
     data_size_t  info_size;      /* size of startup info */
     data_size_t  handles_size;   /* length of explicit handles list */
     data_size_t  jobs_size;      /* length of jobs list */
