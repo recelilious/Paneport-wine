@@ -167,6 +167,9 @@ struct win32u_process
         UINT64          update_serial;     /* the window station's serial at that time */
     } display;
 
+    /* driver.c */
+    BOOL                driver_checked;    /* the process has looked for a display that came late */
+
     /* d3dkmt.c */
     struct
     {
