@@ -44,6 +44,7 @@ static pp_wine_display_t display = { sizeof(display) };  /* the size stays after
 static BOOL display_changed;   /* no thread has handled the last change yet */
 static UINT current_ratio;     /* the current mode's index in mode_ratios */
 static UINT current_frequency; /* the current mode's refresh rate */
+static struct list modes = LIST_INIT( modes );  /* the processes that set a mode, the last one first */
 static BOOL active_wanted;     /* the program should have focus: the display is attached */
 static BOOL activation_changed; /* no thread has posted the last change of active_wanted yet */
 
@@ -212,18 +213,53 @@ void iosdrv_compose_later(void)
 }
 
 
+/***********************************************************************
+ *           iosdrv_end_display
+ *
+ * Ends the mode that a process set, as Windows ends a program's full-screen mode with the program.
+ * The last mode that a process which still runs has set takes its place, or the screen's own mode.
+ *
+ * The next thread that has a window handles that like a change of the display, and presents the
+ * windows without those of the process. It also posts the focus that the program should have once
+ * more: a thread of the process may have taken that change and ended before it posted it, and a post
+ * too many changes nothing. The caller wakes the threads. Lock held.
+ */
+void iosdrv_end_display( struct iosdrv_process *process )
+{
+    BOOL current = list_head( &modes ) == &process->mode_entry;
+    struct iosdrv_process *last;
+    struct list *entry;
+
+    list_remove( &process->mode_entry );
+    list_init( &process->mode_entry );
+    if (current)
+    {
+        last = (entry = list_head( &modes )) ? LIST_ENTRY( entry, struct iosdrv_process, mode_entry ) : NULL;
+        current_ratio = last ? last->mode_ratio : 0;
+        current_frequency = (last && last->mode_frequency == 60) ? 60 : lround( display.refresh_rate );
+        update_mode_size();
+    }
+    display_changed = TRUE;
+    activation_changed = TRUE;
+}
+
+
 /* Whether the display changed since the last call, for the one thread that handles the change. The
  * activation is the change of focus that no thread has posted yet: 1 to give it, 0 to take it and -1
- * for none. */
-BOOL iosdrv_take_display_change( int *activation )
+ * for none. A thread whose process has ended leaves both to the threads of the others. */
+BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation )
 {
-    BOOL ret;
+    BOOL ret = FALSE;
 
+    *activation = -1;
     iosdrv_lock();
-    ret = display_changed;
-    display_changed = FALSE;
-    *activation = activation_changed ? active_wanted : -1;
-    activation_changed = FALSE;
+    if (!process->ended)
+    {
+        ret = display_changed;
+        display_changed = FALSE;
+        if (activation_changed) *activation = active_wanted;
+        activation_changed = FALSE;
+    }
     iosdrv_unlock();
     return ret;
 }
@@ -263,12 +299,15 @@ static void fill_mode( DEVMODEW *mode, UINT ratio, UINT frequency )
 LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd,
                                    DWORD flags, LPVOID lparam )
 {
+    struct iosdrv_process *process = iosdrv_get_process();
     LONG ret = DISP_CHANGE_BADMODE;
     SIZE size;
     UINT i;
 
+    if (!process) return DISP_CHANGE_FAILED;
+
     iosdrv_lock();
-    for (i = 0; i < ARRAY_SIZE(mode_ratios); i++)
+    for (i = 0; i < ARRAY_SIZE(mode_ratios) && !process->ended; i++)
     {
         ratio_size( i, &size );
         if (size.cx != displays->dmPelsWidth || size.cy != displays->dmPelsHeight) continue;
@@ -276,6 +315,10 @@ LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HW
         update_mode_size();
         if (displays->dmFields & DM_DISPLAYFREQUENCY && displays->dmDisplayFrequency > 1)
             current_frequency = displays->dmDisplayFrequency;
+        process->mode_ratio = current_ratio;
+        process->mode_frequency = current_frequency;
+        list_remove( &process->mode_entry );
+        list_add_head( &modes, &process->mode_entry );
         ret = DISP_CHANGE_SUCCESSFUL;
         break;
     }
