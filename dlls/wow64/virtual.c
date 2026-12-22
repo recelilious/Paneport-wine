@@ -2,6 +2,7 @@
  * WoW64 virtual memory functions
  *
  * Copyright 2021 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: hands on the highest address of the process as a limit, and compares addresses of the process with its window.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -119,6 +120,8 @@ static NTSTATUS mem_extended_parameters_32to64( MEM_EXTENDED_PARAMETER **ret_par
         if (req32->HighestEndingAddress > highest_user_address) return STATUS_INVALID_PARAMETER;
         req->LowestStartingAddress = ULongToPtr( req32->LowestStartingAddress );
         req->HighestEndingAddress  = ULongToPtr( req32->HighestEndingAddress );
+        if (!req32->HighestEndingAddress && set_limit)
+            req->HighestEndingAddress = ULongToPtr( highest_user_address );
         req->Alignment             = req32->Alignment;
     }
     else if (set_limit)
@@ -597,7 +600,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
     case MemoryBasicInformation:  /* MEMORY_BASIC_INFORMATION */
         if (len < sizeof(MEMORY_BASIC_INFORMATION32))
             status = STATUS_INFO_LENGTH_MISMATCH;
-        else if ((ULONG_PTR)addr > highest_user_address)
+        else if (wow64_window_offset( addr ) > highest_user_address)
             status = STATUS_INVALID_PARAMETER;
         else
         {
@@ -613,8 +616,8 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
                 info32->State = info.State;
                 info32->Protect = info.Protect;
                 info32->Type = info.Type;
-                if ((ULONG_PTR)info.BaseAddress + info.RegionSize > highest_user_address)
-                    info32->RegionSize = highest_user_address - (ULONG_PTR)info.BaseAddress + 1;
+                if (info32->BaseAddress + info.RegionSize > highest_user_address)
+                    info32->RegionSize = highest_user_address - info32->BaseAddress + 1;
             }
         }
         res_len = sizeof(MEMORY_BASIC_INFORMATION32);
@@ -642,7 +645,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
     {
         if (len < sizeof(MEMORY_REGION_INFORMATION32))
             status = STATUS_INFO_LENGTH_MISMATCH;
-        else if ((ULONG_PTR)addr > highest_user_address)
+        else if (wow64_window_offset( addr ) > highest_user_address)
             status = STATUS_INVALID_PARAMETER;
         else
         {
@@ -658,8 +661,8 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
                 info32->CommitSize = info.CommitSize;
                 info32->PartitionId = info.PartitionId;
                 info32->NodePreference = info.NodePreference;
-                if ((ULONG_PTR)info.AllocationBase + info.RegionSize > highest_user_address)
-                    info32->RegionSize = highest_user_address - (ULONG_PTR)info.AllocationBase + 1;
+                if (info32->AllocationBase + info.RegionSize > highest_user_address)
+                    info32->RegionSize = highest_user_address - info32->AllocationBase + 1;
             }
         }
         res_len = sizeof(MEMORY_REGION_INFORMATION32);
@@ -689,7 +692,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
     {
         if (len < sizeof(MEMORY_IMAGE_INFORMATION32)) return STATUS_INFO_LENGTH_MISMATCH;
 
-        if ((ULONG_PTR)addr > highest_user_address) status = STATUS_INVALID_PARAMETER;
+        if (wow64_window_offset( addr ) > highest_user_address) status = STATUS_INVALID_PARAMETER;
         else
         {
             MEMORY_IMAGE_INFORMATION info;

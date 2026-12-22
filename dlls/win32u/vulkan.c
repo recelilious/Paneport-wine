@@ -2,6 +2,7 @@
  * Vulkan display driver loading
  *
  * Copyright (c) 2017 Roderick Colenbrander
+ * Changed for Paneport on 2026-12-22: compares mapped memory with the window of a 32-bit process, and widens global handles as handles.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1099,7 +1100,7 @@ static VkResult win32u_vkGetMemoryWin32HandleKHR( VkDevice client_device, const 
     case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:
     case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT:
         TRACE( "Returning global D3DKMT handle %#x\n", memory->global );
-        *handle = UlongToPtr( memory->global );
+        *handle = UlongToHandle( memory->global );
         return VK_SUCCESS;
 
     case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
@@ -1196,7 +1197,7 @@ static VkResult win32u_vkMapMemory2KHR( VkDevice client_device, const VkMemoryMa
     }
 
 #ifdef _WIN64
-    if (NtCurrentTeb()->WowTebOffset && res == VK_SUCCESS && (UINT_PTR)*data >> 32)
+    if (NtCurrentTeb()->WowTebOffset && res == VK_SUCCESS && wow64_window_offset( *data ) >> 32)
     {
         FIXME( "returned mapping %p does not fit 32-bit pointer\n", *data );
         device->p_vkUnmapMemory( device->host.device, memory->obj.host.device_memory );
@@ -2605,7 +2606,7 @@ static VkResult win32u_vkGetSemaphoreWin32HandleKHR( VkDevice client_device, con
     {
     case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:
         TRACE( "Returning global D3DKMT handle %#x\n", semaphore->global );
-        *handle = UlongToPtr( semaphore->global );
+        *handle = UlongToHandle( semaphore->global );
         return VK_SUCCESS;
 
     case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT:
@@ -2856,7 +2857,7 @@ static VkResult win32u_vkGetFenceWin32HandleKHR( VkDevice client_device, const V
     {
     case VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:
         TRACE( "Returning global D3DKMT handle %#x\n", fence->global );
-        *handle = UlongToPtr( fence->global );
+        *handle = UlongToHandle( fence->global );
         return VK_SUCCESS;
 
     case VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT:

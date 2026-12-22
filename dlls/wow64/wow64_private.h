@@ -2,6 +2,7 @@
  * WoW64 private definitions
  *
  * Copyright 2021 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: includes wine/wow64window.h, so that ULongToPtr knows the window of a 32-bit process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -23,6 +24,7 @@
 
 #include "../ntdll/ntsyscalls.h"
 #include "struct32.h"
+#include "wine/wow64window.h"
 
 #define SYSCALL_ENTRY(id,name,_args) extern NTSTATUS WINAPI wow64_ ## name( UINT *args );
 ALL_SYSCALLS32

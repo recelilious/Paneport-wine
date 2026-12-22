@@ -2,6 +2,7 @@
  *
  * Copyright (c) 1999 Lionel Ulmer
  * Copyright (c) 2005 Raphael Junqueira
+ * Changed for Paneport on 2026-12-22: widens the device context of a 32-bit process as a handle, which is not an address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1870,7 +1871,7 @@ NTSTATUS wow64_get_pixel_formats( void *args )
     struct get_pixel_formats_params params =
     {
         .teb = get_teb64(params32->teb),
-        .hdc = ULongToPtr(params32->hdc),
+        .hdc = UlongToHandle(params32->hdc),
         .formats = ULongToPtr(params32->formats),
         .max_formats = params32->max_formats,
     };

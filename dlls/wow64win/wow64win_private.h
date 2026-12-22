@@ -2,6 +2,7 @@
  * WoW64 private definitions
  *
  * Copyright 2021 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: includes wine/wow64window.h, so that ULongToPtr knows the window of a 32-bit process, and declares the functions of window32.c.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -23,6 +24,7 @@
 
 #include "../win32u/win32syscalls.h"
 #include "ntuser.h"
+#include "wine/wow64window.h"
 
 #define SYSCALL_ENTRY(id,name,_args) extern NTSTATUS WINAPI wow64_ ## name( UINT *args );
 ALL_SYSCALLS32
@@ -124,6 +126,12 @@ static inline OBJECT_ATTRIBUTES *objattr_32to64( struct object_attr64 *out, cons
     out->attr.SecurityDescriptor = secdesc_32to64( &out->sd, ULongToPtr( in->SecurityDescriptor ));
     return &out->attr;
 }
+
+/* window32.c */
+extern ULONG_PTR one_param_32to64( ULONG param, ULONG code );
+extern void two_param_32to64( ULONG_PTR *param1, ULONG_PTR *param2, ULONG code );
+extern ULONG_PTR hwnd_param_32to64( ULONG param, ULONG code );
+extern void message_params_32to64( UINT msg, WPARAM *wparam, LPARAM *lparam );
 
 static inline void set_last_error32( DWORD err )
 {
