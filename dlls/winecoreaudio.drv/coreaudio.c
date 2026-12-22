@@ -143,7 +143,12 @@ static struct audio_process *make_process(struct unix_process *process)
     if((state = __atomic_load_n(slot, __ATOMIC_ACQUIRE))) return state;
     if(!(state = calloc(1, sizeof(*state)))) return NULL;
     list_init(&state->streams);
+    if(!midi_init_process(state)){
+        free(state);
+        return NULL;
+    }
     if(__atomic_compare_exchange_n(slot, &other, state, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return state;
+    midi_reap_process(state, UNIX_PROCESS_REAP_FREE);
     free(state);
     return other;
 }
@@ -2511,15 +2516,17 @@ DECLSPEC_EXPORT int __wine_unix_process_reap(struct unix_process *process, enum 
 {
     struct audio_process *state = __atomic_load_n(&process->libs[UNIX_PROCESS_AUDIO], __ATOMIC_ACQUIRE);
     struct coreaudio_stream *stream, *next;
+    int ret;
 
     if(!state) return 1;
-    if(step == UNIX_PROCESS_REAP_STOP) return stop_streams(state, FALSE);
-    if(step == UNIX_PROCESS_REAP_ENDED){
-        __atomic_store_n(&state->ended, 1, __ATOMIC_RELEASE);
-        return stop_streams(state, TRUE) && output_end_process(state);
+    if(step != UNIX_PROCESS_REAP_FREE){
+        if(step == UNIX_PROCESS_REAP_ENDED) __atomic_store_n(&state->ended, 1, __ATOMIC_RELEASE);
+        ret = stop_streams(state, step == UNIX_PROCESS_REAP_ENDED);
+        if(ret && step == UNIX_PROCESS_REAP_ENDED) ret = output_end_process(state);
+        return midi_reap_process(state, step) && ret;
     }
 
-    if(!output_free_process(state)) return 0;
+    if(!output_free_process(state) || !midi_reap_process(state, step)) return 0;
     LIST_FOR_EACH_ENTRY_SAFE(stream, next, &state->streams, struct coreaudio_stream, entry)
         free_stream(stream);
     process->libs[UNIX_PROCESS_AUDIO] = NULL;

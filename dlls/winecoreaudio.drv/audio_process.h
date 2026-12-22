@@ -36,6 +36,7 @@ struct audio_process
                              * a thread of it may still run; atomic */
     uintptr_t   zero_bits;  /* the bound of its buffers' addresses, of a 32-bit process, or 0 */
     struct list streams;    /* guarded by streams_mutex (coreaudio.c) */
+    void       *midi;       /* what the MIDI driver keeps for it (coremidi.c), or NULL on iOS */
 };
 
 static inline int audio_process_ended( const struct audio_process *process )
@@ -47,5 +48,10 @@ static inline int audio_process_ended( const struct audio_process *process )
  * once it was made. A thread that belongs to no process, such as one that pulls a stream's frames,
  * must not ask. */
 extern struct audio_process *get_audio_process(void);
+
+/* The MIDI driver's part of the start and of the end of a process. The first returns 0 for want of
+ * memory. The second is a step of __wine_unix_process_reap (coreaudio.c). */
+extern int midi_init_process( struct audio_process *process );
+extern int midi_reap_process( struct audio_process *process, enum unix_process_reap step );
 
 #endif /* __WINE_COREAUDIO_AUDIO_PROCESS_H */
