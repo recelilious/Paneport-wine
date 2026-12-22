@@ -4,6 +4,7 @@
  * Copyright 1996, 2003 Alexandre Julliard
  * Changed for Paneport on 2026-11-15: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, and adds __wine_jit_write_protect.
  * Changed for Paneport on 2026-11-28: adds __wine_jit_get_write_address and __wine_jit_get_code_limit.
+ * Changed for Paneport on 2026-12-22: adds __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -102,6 +103,61 @@ NTSTATUS __cdecl __wine_jit_get_code_limit( SIZE_T *limit )
     struct jit_get_code_limit_params params = { limit };
 
     return WINE_UNIX_CALL( unix_jit_get_code_limit, &params );
+}
+
+/***********************************************************************
+ *           __wine_watch_code  (NTDLL.@)
+ *
+ * Watch the pages of a range for writes, for a translator that keeps a
+ * translation of the code in them. The host protects whole pages of its own,
+ * which can be larger than the ones of Windows, so the range is widened to
+ * the host's pages, and the call returns what it covers. The protections that
+ * Windows code sees don't change.
+ *
+ * A write to any page of the range that Windows code may write to then raises
+ * EXCEPTION_ACCESS_VIOLATION with a third parameter,
+ * STATUS_EXECUTABLE_MEMORY_WRITE. The translator drops what it translated from
+ * the host's page, calls __wine_unwatch_code for it and lets the write run
+ * again. A change of a page's protection ends the watch of that page.
+ *
+ * With a size of 0 the call only returns the size of the host's pages, and in
+ * place of the address that of a LONG that is not 0 as long as
+ * __wine_get_lost_code_watch has a range to return.
+ */
+NTSTATUS __cdecl __wine_watch_code( void **addr, SIZE_T *size )
+{
+    struct code_watch_params params = { CODE_WATCH_SET, addr, size };
+
+    return WINE_UNIX_CALL( unix_code_watch, &params );
+}
+
+/***********************************************************************
+ *           __wine_unwatch_code  (NTDLL.@)
+ *
+ * End the watch of every page that shares a page of the host with the range.
+ */
+NTSTATUS __cdecl __wine_unwatch_code( void *addr, SIZE_T size )
+{
+    struct code_watch_params params = { CODE_WATCH_CLEAR, &addr, &size };
+
+    return WINE_UNIX_CALL( unix_code_watch, &params );
+}
+
+/***********************************************************************
+ *           __wine_get_lost_code_watch  (NTDLL.@)
+ *
+ * Return a range whose watch a system call ended, because it wrote there
+ * itself and the translator could not be asked first, or
+ * STATUS_NO_MORE_ENTRIES. The translator drops what it translated from the
+ * range before the thread that made the call runs translated code again, and
+ * watches it again with the next translation. When more ranges are lost than
+ * the host remembers, it returns the whole address space.
+ */
+NTSTATUS __cdecl __wine_get_lost_code_watch( void **addr, SIZE_T *size )
+{
+    struct code_watch_params params = { CODE_WATCH_GET_LOST, addr, size };
+
+    return WINE_UNIX_CALL( unix_code_watch, &params );
 }
 #endif
 

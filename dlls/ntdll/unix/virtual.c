@@ -9,6 +9,7 @@
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
+ * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -150,6 +151,7 @@ struct file_view
 #define VPROT_GUARD      0x10
 #define VPROT_COMMITTED  0x20
 #define VPROT_WRITEWATCH 0x40
+#define VPROT_CODEWATCH  0x80  /* a translator holds a translation of the code in the page (Paneport) */
 /* per-mapping protection flags */
 #define VPROT_ARM64EC          0x0100  /* view may contain ARM64EC code */
 #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
@@ -158,6 +160,7 @@ struct file_view
 #define VPROT_JIT              0x1000  /* view mapped with MAP_JIT (Apple silicon), or taken from the JIT code pool */
 #define VPROT_POOL_IMAGE       0x2000  /* image whose code the host runs itself (ARM64, ARM64EC, ARM64X), placed in the JIT code pool */
 #define VPROT_TIER             0x4000  /* view with pages in the host's memory tier (Paneport) */
+#define VPROT_CODEWATCHED      0x8000  /* view with pages that have or had VPROT_CODEWATCH (Paneport) */
 
 /* Conversion from VPROT_* to Win32 flags */
 static const BYTE VIRTUAL_Win32Flags[16] =
@@ -1119,7 +1122,7 @@ static int get_unix_prot( BYTE vprot )
         if (vprot & VPROT_WRITE) prot |= PROT_WRITE | PROT_READ;
         if (vprot & VPROT_WRITECOPY) prot |= PROT_WRITE | PROT_READ;
         if (vprot & VPROT_EXEC) prot |= PROT_EXEC | PROT_READ;
-        if (vprot & VPROT_WRITEWATCH) prot &= ~PROT_WRITE;
+        if (vprot & (VPROT_WRITEWATCH | VPROT_CODEWATCH)) prot &= ~PROT_WRITE;
     }
     if (!prot) prot = PROT_NONE;
     return prot;
@@ -1225,6 +1228,18 @@ static inline BOOL is_write_watch_range( const void *addr, size_t size )
 {
     struct file_view *view = find_view( addr, size );
     return view && (view->protect & VPROT_WRITEWATCH);
+}
+
+
+/***********************************************************************
+ *           is_code_watch_range
+ */
+static inline BOOL is_code_watch_range( const void *addr, size_t size )
+{
+    struct file_view *view = find_view( addr, size );
+    /* a write past the end of a mapped file faults again however often it runs */
+    if (!view || (view->protect & (SEC_FILE | SEC_IMAGE)) == SEC_FILE) return FALSE;
+    return (view->protect & VPROT_CODEWATCHED) != 0;
 }
 
 
@@ -2735,6 +2750,110 @@ static void reset_write_watches( void *base, SIZE_T size )
 }
 
 
+/* The host pages whose code watch a write of the Unix side ended, for __wine_get_lost_code_watch.
+ * The count is one more than the table's size once the table had no room for a page. The
+ * translator reads it itself, at the address that __wine_watch_code gives. */
+#define MAX_LOST_CODE_WATCHES 32
+static void *lost_code_watches[MAX_LOST_CODE_WATCHES];
+static LONG lost_code_watch_count;
+
+/***********************************************************************
+ *           lose_code_watch
+ *
+ * End the code watch of a host page for a write of the Unix side, which cannot raise the
+ * exception that the translator waits for, and remember the page for the translator.
+ * virtual_mutex must be held by caller.
+ */
+static int lose_code_watch( void *page )
+{
+    LONG i, count = lost_code_watch_count;
+
+    for (i = 0; i < count && i < MAX_LOST_CODE_WATCHES; i++)
+        if (lost_code_watches[i] == page) break;
+    if (i == count)
+    {
+        if (count < MAX_LOST_CODE_WATCHES) lost_code_watches[count] = page;
+        InterlockedExchange( &lost_code_watch_count, count + 1 );
+    }
+    set_page_vprot_bits( page, host_page_size, 0, VPROT_CODEWATCH );
+    return mprotect_range( page, host_page_size, 0, 0 );
+}
+
+
+/***********************************************************************
+ *           unixcall_code_watch
+ *
+ * Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
+ */
+NTSTATUS unixcall_code_watch( void *args )
+{
+    const struct code_watch_params *params = args;
+    char *addr = *params->addr, *start = ROUND_ADDR( addr, host_page_mask ), *ptr;
+    SIZE_T size = *params->size;
+    NTSTATUS status = STATUS_SUCCESS;
+    sigset_t sigset;
+    LONG count;
+
+    switch (params->op)
+    {
+    case CODE_WATCH_SET:
+        if (!size)
+        {
+            *params->addr = &lost_code_watch_count;
+            *params->size = host_page_size;
+            return STATUS_SUCCESS;
+        }
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        for (ptr = ROUND_ADDR( addr, page_mask ); ptr < addr + size; ptr += page_size)
+        {
+            struct file_view *view = find_view( ptr, 0 );
+
+            /* the protections of the pool's pages of code never change, and they hold no code of the guest */
+            if (!view || !(get_page_vprot( ptr ) & VPROT_COMMITTED) || is_jit_pool_page( ptr )) continue;
+            if (get_page_vprot( ptr ) & VPROT_CODEWATCH) continue;
+            view->protect |= VPROT_CODEWATCHED;
+            set_page_vprot_bits( ptr, page_size, VPROT_CODEWATCH, 0 );
+            if (mprotect_range( ptr, page_size, 0, 0 )) status = STATUS_ACCESS_DENIED;
+        }
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        *params->addr = start;
+        *params->size = ROUND_SIZE( addr, size, host_page_mask );
+        return status;
+
+    case CODE_WATCH_CLEAR:
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        for (ptr = start; ptr < addr + size; ptr += host_page_size)
+        {
+            if (!(get_host_page_vprot( ptr ) & VPROT_CODEWATCH)) continue;
+            set_page_vprot_bits( ptr, host_page_size, 0, VPROT_CODEWATCH );
+            if (mprotect_range( ptr, host_page_size, 0, 0 )) status = STATUS_ACCESS_DENIED;
+        }
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        return status;
+
+    case CODE_WATCH_GET_LOST:
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        count = lost_code_watch_count;
+        if (count > MAX_LOST_CODE_WATCHES)
+        {
+            *params->addr = NULL;
+            *params->size = ~(SIZE_T)0;
+            count = 0;
+        }
+        else if (count)
+        {
+            *params->addr = lost_code_watches[--count];
+            *params->size = host_page_size;
+        }
+        else status = STATUS_NO_MORE_ENTRIES;
+        InterlockedExchange( &lost_code_watch_count, count );
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        return status;
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
+
 /***********************************************************************
  *           unmap_extra_space
  *
@@ -3184,7 +3303,7 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
     }
     tier_release( view, host_start, host_end );
     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
-    set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
+    set_page_vprot_bits( base, size, 0, VPROT_COMMITTED | VPROT_CODEWATCH );
     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
     return STATUS_SUCCESS;
 }
@@ -6259,6 +6378,24 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
         {
             if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
                 ret = STATUS_SUCCESS;
+            /* another thread ended the code watch between this thread's write and now; protecting
+             * the page again tells that apart from a protection that the host refused */
+            else if (is_code_watch_range( page, 1 ) && !mprotect_range( page, host_page_size, 0, 0 ))
+                ret = STATUS_SUCCESS;
+        }
+        else if ((vprot & VPROT_CODEWATCH) &&
+                 (get_unix_prot( get_page_vprot( addr ) & ~(VPROT_WRITEWATCH | VPROT_CODEWATCH) ) & PROT_WRITE))
+        {
+            if (is_inside_syscall( data, (ULONG_PTR)stack ) || is_inside_signal_stack( data, stack ))
+            {
+                if (!lose_code_watch( page )) ret = STATUS_SUCCESS;
+            }
+            else
+            {
+                /* the translator drops what it translated from the page and ends the watch */
+                rec->NumberParameters = 3;
+                rec->ExceptionInformation[2] = STATUS_EXECUTABLE_MEMORY_WRITE;
+            }
         }
     }
     mutex_unlock( &virtual_mutex );
@@ -6333,10 +6470,11 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
     {
         BYTE vprot = get_host_page_vprot( addr + i );
         if (vprot & VPROT_WRITEWATCH) *has_write_watch = TRUE;
-        if (!(get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE))
+        if (!(get_unix_prot( vprot & ~(VPROT_WRITEWATCH | VPROT_CODEWATCH) ) & PROT_WRITE))
             return STATUS_INVALID_USER_BUFFER;
         /* the pool's pages of code are never writable where they are, whatever their view records */
         if (is_jit_pool_page( addr + i )) return STATUS_INVALID_USER_BUFFER;
+        if (vprot & VPROT_CODEWATCH) lose_code_watch( addr + i );
     }
     if (*has_write_watch)
         mprotect_range( addr, size, 0, VPROT_WRITEWATCH );  /* temporarily enable write access */
@@ -7289,7 +7427,7 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
         BYTE vprot;
 
         info->AllocationBase = alloc_base;
-        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, ~VPROT_WRITEWATCH );
+        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, (BYTE)~(VPROT_WRITEWATCH | VPROT_CODEWATCH) );
         info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
         info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
@@ -7620,7 +7758,7 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
         while (start != (char *)view->base + view->size && r != ref + count
                && r->addr < (char *)view->base + view->size)
         {
-            start += get_committed_size( view, start, end - start, &vprot, ~VPROT_WRITEWATCH );
+            start += get_committed_size( view, start, end - start, &vprot, (BYTE)~(VPROT_WRITEWATCH | VPROT_CODEWATCH) );
             i = 0;
             while (r + i != ref + count && r[i].addr < start) ++i;
             if (vprot & VPROT_COMMITTED) fill_working_set_info( &data, view, vprot, r, i, info );
