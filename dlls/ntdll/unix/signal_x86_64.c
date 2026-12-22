@@ -2805,23 +2805,37 @@ static int libc_addr_cb( struct dl_phdr_info *info, size_t info_size, void *arg 
 }
 #endif
 
+/***********************************************************************
+ *           init_syscall_page
+ *
+ * Sneak in a syscall dispatcher pointer at a fixed address (7ffe1000). Every process of the Unix
+ * process jumps through it: a new page for each one would take the pointer from the others for a
+ * moment.
+ */
+static int init_syscall_page(void)
+{
+    void *ptr = (char *)user_shared_data + page_size;
+
+    anon_mmap_fixed( ptr, page_size, PROT_READ | PROT_WRITE, 0 );
+    *(void **)ptr = __wine_syscall_dispatcher;
+    return TRUE;
+}
+
+
 /**********************************************************************
  *		signal_init_process
  */
 void signal_init_process( TEB *teb )
 {
+    static struct unix_once syscall_page_once = UNIX_ONCE_INIT;
     struct sigaction sig_act;
     WOW_TEB *wow_teb = get_wow_teb( teb );
-    void *ptr;
 
     if (user_shared_data->XState.Size) xstate_size = user_shared_data->XState.Size - sizeof(XSAVE_FORMAT);
     frame_size = offsetof( struct syscall_frame, xstate ) + xstate_size;
     xstate_extended_features = user_shared_data->XState.EnabledFeatures & ~(UINT64)3;
 
-    /* sneak in a syscall dispatcher pointer at a fixed address (7ffe1000) */
-    ptr = (char *)user_shared_data + page_size;
-    anon_mmap_fixed( ptr, page_size, PROT_READ | PROT_WRITE, 0 );
-    *(void **)ptr = __wine_syscall_dispatcher;
+    unix_once( &syscall_page_once, init_syscall_page );
 
     __asm__( "movw %%cs,%0" : "=m" (cs64_sel) );
     __asm__( "movw %%ss,%0" : "=m" (ds64_sel) );
