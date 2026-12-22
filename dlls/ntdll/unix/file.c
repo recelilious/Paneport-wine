@@ -2684,10 +2684,11 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 
     if (status != STATUS_NO_SUCH_FILE) io->Status = status;
 
-    mutex_unlock( &get_process()->dir_mutex );
-
+    /* before the unlock, at which a thread that has been ended leaves */
     if (needs_close) close( fd );
     if (cwd != -1) close( cwd );
+    mutex_unlock( &get_process()->dir_mutex );
+
     TRACE( "=> %x (%ld)\n", status, io->Information );
     return status;
 }
@@ -3030,6 +3031,7 @@ void init_files(void)
     if (is_old_wow64()) init_redirects();
 #endif
     /* a couple of directories that we don't want to return in directory searches */
+    ignored_files_count = 0;  /* in single-process mode this may be the second run */
     ignore_file( config_dir );
     ignore_file( "/dev" );
     ignore_file( "/proc" );

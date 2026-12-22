@@ -229,6 +229,8 @@ struct ntdll_process
     BOOL         end_seen;              /* the reaper has seen the server's report of its end */
     ULONG64      end_time;              /* and when, in milliseconds */
     BOOL         end_logged;            /* the reaper has said which of its threads remain */
+    BOOL         fds_dropped;           /* its descriptors are open on nothing any more */
+    ULONG64      interrupt_time;        /* when its threads were last interrupted to end, or 0 */
     BOOL         counters_logged;       /* the reaper has logged the counters of the session */
 };
 
@@ -251,6 +253,12 @@ extern NTSTATUS init_unix_library( void *handle, NTSTATUS (*entry)(void) );
 
 /* per-thread data for the Unix side, stored at the bottom of the signal stack */
 
+struct held_lock
+{
+    void               *lock;
+    enum unix_lock_type type;
+};
+
 struct thread_data
 {
     TEB         *teb;               /* TEB */
@@ -270,10 +278,15 @@ struct thread_data
     struct paneport_thread *paneport; /* Paneport: the thread's record for thread control */
     struct ntdll_process *process;  /* Paneport: the record of the thread's process */
     int          lock_depth;        /* Paneport: how many locks of the Unix libraries the thread holds */
+    struct held_lock locks[8];      /* Paneport: the first of them */
     int          guest_lock_depth;  /* Paneport: those below the guest code that runs, more than 0 in a callback only */
     struct list  thread_entry;      /* Paneport: entry in the record's list of threads to join */
     BOOL         left;              /* Paneport: the thread entered pthread_exit_wrapper */
     BOOL         aborted;           /* Paneport: through abort_thread, so no thread of its own joins it */
+    LONG         killed;            /* Paneport: the thread has been ended, and leaves at its next safe point */
+    LONG         parked;            /* Paneport: it waits where it may be ended, if it holds no lock */
+    BOOL         leaving;           /* Paneport: it leaves when it gives its last lock back */
+    int          signal_depth;      /* Paneport: its signal handlers that count as a lock */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -281,6 +294,8 @@ struct thread_data
 
 extern pthread_key_t thread_data_key;
 extern BOOL thread_data_key_valid;
+extern void DECLSPEC_NORETURN abort_thread( int status );
+extern void forget_unix_lock( struct thread_data *data, void *lock );
 
 static inline struct thread_data *get_thread_data(void)
 {
@@ -288,17 +303,45 @@ static inline struct thread_data *get_thread_data(void)
 }
 
 /* Counts the locks of the Unix libraries that the calling thread holds, for code of ntdll; the other
- * libraries have __wine_unix_lock_enter and __wine_unix_lock_leave (wine/unix_process.h). */
-static inline void enter_unix_lock(void)
+ * libraries have __wine_unix_lock_enter_type and __wine_unix_lock_leave_type (wine/unix_process.h). */
+static inline void enter_unix_lock_type( enum unix_lock_type type, void *lock )
 {
     struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
-    if (data) data->lock_depth++;
+    int index;
+
+    if (!data) return;
+    index = data->lock_depth++;  /* first, since a signal handler counts its own locks */
+    if (index >= ARRAY_SIZE(data->locks)) return;
+    data->locks[index].lock = lock;
+    data->locks[index].type = type;
+}
+
+static inline void leave_unix_lock_type( void *lock )
+{
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+    int index;
+
+    if (!data) return;
+    index = data->lock_depth - 1;
+    if (index < 0 || index >= ARRAY_SIZE(data->locks) || data->locks[index].lock != lock)
+        forget_unix_lock( data, lock );  /* not the last that it took */
+    data->lock_depth = index;
+    if (!index && data->leaving)
+    {
+        data->leaving = FALSE;  /* its last steps take locks too */
+        abort_thread( 0 );
+    }
+}
+
+/* steps that the thread must not leave half done */
+static inline void enter_unix_lock(void)
+{
+    enter_unix_lock_type( UNIX_LOCK_SECTION, NULL );
 }
 
 static inline void leave_unix_lock(void)
 {
-    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
-    if (data) data->lock_depth--;
+    leave_unix_lock_type( NULL );
 }
 
 /* the record of the calling thread's process */
@@ -344,7 +387,7 @@ struct teb_data
     SYSTEM_SERVICE_TABLE     *syscall_table; /* 214/0370 syscall table */
     struct syscall_frame     *syscall_frame; /* 218/0378 current syscall frame */
     int                       syscall_trace; /* 21c/0380 syscall trace flag */
-    int                       reserved;      /* 220/0384 Paneport: kept for the mark of a killed thread */
+    int                       killed;        /* 220/0384 Paneport: the thread has been ended */
     struct unix_process      *process;       /* 224/0388 Paneport: the record of the thread's process */
 };
 
@@ -353,6 +396,7 @@ C_ASSERT( sizeof(struct teb_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_table ) == 0x370 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_frame ) == 0x378 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_trace ) == 0x380 );
+C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, killed ) == 0x384 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, process ) == 0x388 );
 #else
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_table ) == 0x214 );
@@ -470,7 +514,8 @@ extern void set_process_instrumentation_callback( void *callback );
 
 extern void *get_cpu_area( struct thread_data *data, USHORT machine );
 extern NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE_T commit_size );
-extern void DECLSPEC_NORETURN abort_thread( int status );
+extern void DECLSPEC_NORETURN leave_killed_thread(void);
+extern BOOL begin_parked_wait( struct thread_data *data );
 extern void DECLSPEC_NORETURN abort_process( int status );
 extern void DECLSPEC_NORETURN exit_process( int status );
 
@@ -514,6 +559,8 @@ extern struct paneport_save_area *paneport_take_area( struct thread_data *data, 
                                                       sigset_t *mask );
 extern void paneport_defer( struct thread_data *data );
 extern LONG paneport_take_pending( struct thread_data *data, BOOL *deferred );
+extern BOOL paneport_take_kill( struct thread_data *data );
+extern void paneport_interrupt_again( struct thread_data *data, BOOL ended );
 extern BOOL paneport_enter_slowpath( struct thread_data *data );
 extern BOOL paneport_take_slowpath( struct thread_data *data );
 extern BOOL paneport_fault_at_entry( struct thread_data *data, ULONG64 pc );
@@ -552,6 +599,8 @@ extern void paneport_add_thread( struct thread_data *data );
 extern void paneport_remove_thread( struct thread_data *data );
 extern BOOL paneport_claim_thread( struct thread_data *data );
 extern void paneport_thread_left( struct thread_data *data );
+extern BOOL paneport_wait_for_threads(void);
+extern void paneport_fault_in_call( struct thread_data *data, const EXCEPTION_RECORD *rec, sigset_t *mask );
 extern void paneport_process_ended( unsigned int client, unsigned int id, unsigned int exit_code );
 extern void paneport_server_ended(void);
 extern void paneport_wake_reaper(void);
@@ -560,6 +609,7 @@ extern int paneport_start_reaper(void);
 /* the parts of a process's record that go with it, once its last thread has left */
 extern void file_reap_process( struct ntdll_process *process );
 extern void sync_reap_process( struct ntdll_process *process );
+extern BOOL server_drop_process_fds( struct ntdll_process *process );
 extern void server_reap_process( struct ntdll_process *process );
 
 /* virtual.c: the JIT code pool of Paneport's host */
@@ -883,6 +933,43 @@ static inline BOOL is_inside_syscall( struct thread_data *data, ULONG_PTR sp )
             (char *)sp <= (char *)get_syscall_frame( data ));
 }
 
+/* In single-process mode a thread that has been ended goes on while it holds a lock of the Unix
+ * libraries, or runs a call that nothing may cut off, but it never goes back to its program. The
+ * dispatchers find its mark in the TEB, and other code in the thread data, since a thread may have
+ * no TEB. */
+static inline void mark_thread_killed( struct thread_data *data )
+{
+    data->killed = TRUE;
+    if (data->teb) get_teb_data( data )->killed = TRUE;
+}
+
+/* whether the calling thread has been ended and goes on, in single-process mode */
+static inline BOOL is_thread_killed( struct thread_data *data )
+{
+    return data->killed || paneport_take_kill( data );
+}
+
+/* A signal handler of single-process mode counts as a lock of its thread: the code that the signal
+ * interrupted may be in the middle of anything, such as malloc, so no thread ends in a handler. */
+static inline void enter_signal_handler( struct thread_data *data )
+{
+    data->lock_depth++;
+    data->signal_depth++;
+}
+
+static inline void leave_signal_handler( struct thread_data *data )
+{
+    data->signal_depth--;
+    data->lock_depth--;
+}
+
+/* after a wait that begin_parked_wait allowed */
+static inline void end_parked_wait( struct thread_data *data )
+{
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    WriteNoFence( &data->parked, FALSE );
+}
+
 static inline CLIENT_ID make_client_id( ULONG pid, ULONG tid )
 {
     CLIENT_ID id = { .UniqueProcess = ULongToHandle(pid), .UniqueThread = ULongToHandle(tid) };
@@ -894,7 +981,7 @@ static inline void mutex_lock( pthread_mutex_t *mutex )
     /* Upstream's exiting process takes no lock any more, because a thread that it ended may have held
      * it. In single-process mode the lock is another process's too, and no thread ends with one. */
     if (!paneport_mode && process_exiting) return;
-    enter_unix_lock();
+    enter_unix_lock_type( UNIX_LOCK_MUTEX, mutex );
     pthread_mutex_lock( mutex );
 }
 
@@ -902,7 +989,7 @@ static inline void mutex_unlock( pthread_mutex_t *mutex )
 {
     if (!paneport_mode && process_exiting) return;
     pthread_mutex_unlock( mutex );
-    leave_unix_lock();
+    leave_unix_lock_type( mutex );
 }
 
 static inline struct async_data server_async( HANDLE handle, struct async_fileio *user, HANDLE event,

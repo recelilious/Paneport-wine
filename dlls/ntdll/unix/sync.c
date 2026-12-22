@@ -106,6 +106,25 @@ static inline ULONGLONG monotonic_counter(void)
     return ticks_from_time_t( now.tv_sec ) + now.tv_usec * 10 - server_start_time;
 }
 
+/***********************************************************************
+ *           begin_parked_wait
+ *
+ * Before a wait of the thread that the server does not know. In single-process mode the thread may be
+ * ended in place in such a wait when it holds no lock of the Unix libraries. Returns FALSE when the
+ * thread has been ended and holds one: it must not wait, and leaves when it gives the lock back.
+ */
+BOOL begin_parked_wait( struct thread_data *data )
+{
+    /* a signal that ends the thread comes either before the test, or while the wait may be ended */
+    WriteNoFence( &data->parked, TRUE );
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    if (!is_thread_killed( data )) return TRUE;
+    end_parked_wait( data );
+    if (!data->lock_depth) abort_thread( 0 );
+    data->leaving = TRUE;
+    return FALSE;
+}
+
 #ifdef __linux__
 
 #define USE_FUTEX
@@ -2435,6 +2454,7 @@ NTSTATUS WINAPI NtYieldExecution(void)
  */
 NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
+    struct thread_data *data = get_thread_data();
     unsigned int status = STATUS_SUCCESS;
 
     /* if alertable, we need to query the server */
@@ -2449,7 +2469,12 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 
     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
     {
-        for (;;) select( 0, NULL, NULL, NULL, NULL );
+        while (begin_parked_wait( data ))
+        {
+            select( 0, NULL, NULL, NULL, NULL );
+            end_parked_wait( data );
+        }
+        return STATUS_THREAD_IS_TERMINATING;
     }
     else
     {
@@ -2470,12 +2495,16 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
         for (;;)
         {
             struct timeval tv;
+            int ret;
             NtQuerySystemTime( &now );
             diff = (when - now.QuadPart + 9) / 10;
             if (diff <= 0) break;
             tv.tv_sec  = diff / 1000000;
             tv.tv_usec = diff % 1000000;
-            if (select( 0, NULL, NULL, NULL, &tv ) != -1) break;
+            if (!begin_parked_wait( data )) return STATUS_THREAD_IS_TERMINATING;
+            ret = select( 0, NULL, NULL, NULL, &tv );
+            end_parked_wait( data );
+            if (ret != -1) break;
         }
     }
     return STATUS_SUCCESS;
@@ -2923,7 +2952,7 @@ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORM
     if (status == STATUS_USER_APC)
     {
         status = NtDelayExecution( TRUE, NULL );
-        assert( status == STATUS_USER_APC );
+        assert( status == STATUS_USER_APC || status == STATUS_THREAD_IS_TERMINATING );
         goto done;
     }
     if (!timeout || timeout->QuadPart) status = server_wait_for_object( wait_handle, alertable, timeout );
@@ -3600,7 +3629,8 @@ static LONGLONG update_timeout( ULONGLONG end )
  */
 NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEGER *timeout )
 {
-    union tid_alert_entry *entry = get_tid_alert_entry( ULongToHandle(get_thread_data()->tid) );
+    struct thread_data *data = get_thread_data();
+    union tid_alert_entry *entry = get_tid_alert_entry( ULongToHandle(data->tid) );
 
     TRACE( "%p %s\n", address, debugstr_timeout( timeout ) );
 
@@ -3620,8 +3650,16 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
                 end = get_absolute_timeout( timeout );
         }
 
-        while (!InterlockedExchange( futex, 0 ))
+        while (begin_parked_wait( data ))
         {
+            if (InterlockedExchange( futex, 0 ))
+            {
+                end_parked_wait( data );
+                if (!is_thread_killed( data )) return STATUS_ALERTED;
+                /* a new thread may have the id of one that has been ended, and the alert is for that one */
+                NtAlertThreadByThreadId( ULongToHandle(data->tid) );
+                break;
+            }
             if (timeout)
             {
                 LONGLONG timeleft = update_timeout( end );
@@ -3634,9 +3672,13 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
             else
                 ret = futex_wait( futex, 0, NULL );
 
-            if (ret == -1 && errno == ETIMEDOUT) return STATUS_TIMEOUT;
+            if (ret == -1 && errno == ETIMEDOUT)
+            {
+                end_parked_wait( data );
+                return STATUS_TIMEOUT;
+            }
         }
-        return STATUS_ALERTED;
+        return STATUS_THREAD_IS_TERMINATING;
     }
 #elif defined(HAVE_KQUEUE)
     {

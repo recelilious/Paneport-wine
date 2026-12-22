@@ -189,7 +189,9 @@ done:
  */
 void iosdrv_wait_for_present(void)
 {
-    if (bridge) bridge->wait_for_present();
+    if (!bridge || !__wine_unix_begin_wait()) return;
+    bridge->wait_for_present();
+    __wine_unix_end_wait();
 }
 
 /***********************************************************************

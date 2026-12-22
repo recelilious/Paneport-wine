@@ -424,7 +424,7 @@ int send_thread_signal( struct thread *thread, int sig )
         if (ret == -1 && errno == ESRCH) /* thread got killed */
         {
             thread->unix_pid = -1;
-            thread->unix_tid = -1;
+            if (!paneport_mode) thread->unix_tid = -1;  /* else the server's right on it goes with the thread */
         }
     }
     if (debug_level && ret != -1)

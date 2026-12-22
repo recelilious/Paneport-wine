@@ -3238,6 +3238,7 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
         if (match_tz_info( tzi, &reg_tzi ))
         {
             cached_tzi = *tzi = reg_tzi;
+            if (is_thread_killed( get_thread_data() )) current_year = -1;
             mutex_unlock( &timezone_mutex );
             return;
         }
@@ -3245,6 +3246,8 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
     }
     find_reg_tz_info(tzi, current_year + 1900);
     cached_tzi = *tzi;
+    /* the server did not answer a thread that has been ended, so the next caller asks again */
+    if (is_thread_killed( get_thread_data() )) current_year = -1;
     mutex_unlock( &timezone_mutex );
 }
 

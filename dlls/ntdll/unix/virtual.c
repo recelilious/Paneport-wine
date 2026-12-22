@@ -314,7 +314,7 @@ static void lock_virtual_mutex(void)
         mutex_lock( &virtual_mutex );
         return;
     }
-    enter_unix_lock();
+    enter_unix_lock_type( UNIX_LOCK_MUTEX, &virtual_mutex );
     if (pthread_mutex_trylock( &virtual_mutex ))
     {
         pthread_mutex_lock( &virtual_mutex );
@@ -5586,9 +5586,10 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     else delete_view( view );
 
 done:
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    /* before the unlock, at which a thread that has been ended leaves */
     if (needs_close) close( unix_fd );
     if (shared_needs_close) close( shared_fd );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
 }
 
@@ -5724,8 +5725,8 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     else delete_view( view );
 
 done:
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     if (needs_close) close( unix_handle );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return res;
 }
 
@@ -6827,6 +6828,7 @@ static int map_user_shared_data(void)
 
     if ((status = NtOpenSection( &section, SECTION_ALL_ACCESS, &attr )))
     {
+        if (is_thread_killed( get_thread_data() )) return FALSE;  /* the next process maps it */
         ERR( "failed to open the USD section: %08x\n", status );
         if (paneport_mode) paneport_fatal( "the section of the shared user data could not be opened" );
         exit(1);
@@ -6834,6 +6836,7 @@ static int map_user_shared_data(void)
     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
         (user_shared_data != mmap( user_shared_data, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 )))
     {
+        if (res && is_thread_killed( get_thread_data() )) return FALSE;
         ERR( "failed to remap the process USD: %d\n", res );
         if (paneport_mode) paneport_fatal( "the shared user data could not be mapped again" );
         exit(1);
@@ -6874,6 +6877,7 @@ void virtual_init_user_shared_data(void)
 
     if ((status = NtOpenSection( &section, SECTION_ALL_ACCESS, &attr )))
     {
+        if (is_thread_killed( get_thread_data() )) return;  /* the next process does it */
         ERR( "failed to open the USD section: %08x\n", status );
         if (paneport_mode) paneport_fatal( "the section of the shared user data could not be opened" );
         exit(1);
@@ -6881,6 +6885,7 @@ void virtual_init_user_shared_data(void)
     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
         (data = mmap( NULL, sizeof(*data), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) == MAP_FAILED)
     {
+        if (res && is_thread_killed( get_thread_data() )) return;
         ERR( "failed to remap the process USD: %d\n", res );
         if (paneport_mode) paneport_fatal( "the shared user data could not be mapped for writing" );
         exit(1);
@@ -7066,6 +7071,47 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
 
 
 /***********************************************************************
+ *           check_exception_frame
+ *
+ * In single-process mode: whether the frame of an exception can be written. A program's stack pointer
+ * may be anything, and a handler that crashed on it would end every process, not only a thread.
+ * Returns FALSE when it cannot be: the thread then leaves once its signal handler has returned.
+ * The write ends a watch of its pages, as a system call's does. A signal handler calls this.
+ */
+static BOOL check_exception_frame( struct thread_data *data, char *stack, size_t size, EXCEPTION_RECORD *rec )
+{
+    char *page;
+    BYTE vprot;
+    BOOL ret = TRUE;
+
+    if (!paneport_mode) return TRUE;
+    lock_virtual_mutex();  /* no need for signal masking inside signal handler */
+    for (page = ROUND_ADDR( stack, host_page_mask ); page < stack + size; page += host_page_size)
+    {
+        vprot = get_host_page_vprot( page );
+        if (!(get_unix_prot( vprot & ~(VPROT_WRITEWATCH | VPROT_CODEWATCH) ) & PROT_WRITE) ||
+            is_jit_pool_page( page ))
+        {
+            ret = FALSE;
+            break;
+        }
+        if (vprot & VPROT_CODEWATCH) lose_code_watch( page );
+        if (vprot & VPROT_WRITEWATCH)
+        {
+            set_page_vprot_bits( page, host_page_size, 0, VPROT_WRITEWATCH );
+            mprotect_range( page, host_page_size, 0, 0 );
+        }
+    }
+    mutex_unlock( &virtual_mutex );
+    if (ret) return TRUE;
+    ERR( "exception %x at %p has no room on the stack at %p, the thread ends\n",
+         rec->ExceptionCode, rec->ExceptionAddress, stack );
+    mark_thread_killed( data );
+    return FALSE;
+}
+
+
+/***********************************************************************
  *           virtual_setup_exception
  */
 void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t size, EXCEPTION_RECORD *rec )
@@ -7078,12 +7124,19 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         if (is_inside_signal_stack( data, stack ))
         {
             ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
+            if (paneport_mode)
+            {
+                /* the other processes need a lock that the handler holds */
+                if (data->lock_depth > data->signal_depth) paneport_fatal( "a signal handler crashed" );
+                data->lock_depth = data->signal_depth = 0;
+            }
             abort_thread(1);
         }
         WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
               rec->ExceptionAddress, stack, data->teb->DeallocationStack,
               data->teb->Tib.StackLimit, data->teb->Tib.StackBase );
-        return stack - size;
+        stack -= size;
+        return check_exception_frame( data, stack, size, rec ) ? stack : NULL;
     }
 
     stack -= size;
@@ -7094,6 +7147,11 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         UINT diff = stack_info.start + host_page_size - stack;
         ERR( "stack overflow %u bytes addr %p stack %p (%p-%p-%p)\n",
              diff, rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
+        if (paneport_mode)  /* the thread leaves once its signal handler has returned */
+        {
+            mark_thread_killed( data );
+            return NULL;
+        }
         abort_thread(1);
     }
     else if (stack < stack_info.limit)
@@ -7112,7 +7170,7 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
 #elif defined(VALGRIND_MAKE_WRITABLE)
     VALGRIND_MAKE_WRITABLE( stack, size );
 #endif
-    return stack;
+    return check_exception_frame( data, stack, size, rec ) ? stack : NULL;
 }
 
 
@@ -8382,6 +8440,7 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
     struct file_view *view, *prev_view;
     sigset_t sigset;
     BYTE vprot;
+    SIZE_T committed;
 
     if (process != NtCurrentProcess())
     {
@@ -8423,7 +8482,10 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
         while (is_visible_view( view ) && start != (char *)view->base + view->size && r != ref + count
                && r->addr < (char *)view->base + view->size)
         {
-            start += get_committed_size( view, start, end - start, &vprot, (BYTE)~(VPROT_WRITEWATCH | VPROT_CODEWATCH) );
+            committed = get_committed_size( view, start, end - start, &vprot,
+                                            (BYTE)~(VPROT_WRITEWATCH | VPROT_CODEWATCH) );
+            if (!committed) goto done;  /* the server does not answer a thread that has been ended */
+            start += committed;
             i = 0;
             while (r + i != ref + count && r[i].addr < start) ++i;
             if (vprot & VPROT_COMMITTED) fill_working_set_info( &data, view, vprot, r, i, info );
@@ -8433,6 +8495,7 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
         view = RB_ENTRY_VALUE( rb_next( &view->entry ), struct file_view, entry );
     }
 
+done:
     free_fill_working_set_info_data( &data );
     if (ref != ref_buffer) free( ref );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );

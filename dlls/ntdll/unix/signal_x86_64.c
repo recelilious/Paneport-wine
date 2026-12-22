@@ -1469,6 +1469,22 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
 
 
 /***********************************************************************
+ *           call_leave_killed_thread
+ *
+ * Makes a signal handler return to leave_killed_thread, on the stack below sp. It has no caller,
+ * which ends the walk of the frames that the C library's pthread_exit does.
+ */
+static void call_leave_killed_thread( ucontext_t *sigcontext, ULONG_PTR sp )
+{
+    void **stack = (void **)sp;
+
+    *--stack = NULL;
+    RSP_sig(sigcontext) = (ULONG_PTR)stack;
+    RIP_sig(sigcontext) = (ULONG_PTR)leave_killed_thread;
+}
+
+
+/***********************************************************************
  *           setup_raise_exception
  */
 static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcontext,
@@ -1481,6 +1497,16 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     NTSTATUS status;
     XSAVE_AREA_HEADER *src_xs;
     void *callback;
+
+    if (paneport_mode && !data->teb)
+    {
+        /* the thread runs no program and cannot go on: this ends its process */
+        send_debug_event( data, rec, context, FALSE );
+        if (data->lock_depth > data->signal_depth)
+            paneport_fatal( "a thread without a program crashed with a lock held" );
+        call_leave_killed_thread( sigcontext, (RSP_sig(sigcontext) - 128 /* red zone */) & ~15 );
+        return;
+    }
 
     status = send_debug_event( data, rec, context, TRUE );
     if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
@@ -1495,7 +1521,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     rsp = is_16bit(sigcontext) ? get_wow_teb(data->teb)->SystemReserved1[0] : RSP_sig(sigcontext);
     rsp &= ~(ULONG_PTR)15;
     stack_size = rsp - ((rsp - sizeof(*stack) - xstate_size) & ~(ULONG_PTR)63);
-    stack = virtual_setup_exception( data, (void *)rsp, stack_size, rec );
+    if (!(stack = virtual_setup_exception( data, (void *)rsp, stack_size, rec ))) return;
     stack->rec               = *rec;
     stack->context           = *context;
     stack->machine_frame.rip = context->Rip;
@@ -1672,8 +1698,11 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "call " __ASM_NAME("trace_usercall") "\n\t"
                    "movq %r12,%rdi\n\t"        /* user_rsp */
                    "movq %r15,%rcx\n"          /* func */
+                   "1:\tleaq 0x70(%rsp),%rsp\n\t" /* %rsp > frame means no longer inside syscall */
+                   "cmpl $0,0x384(%r13)\n\t"  /* thread_data->killed */
+                   "jnz 2f\n\t"
                    /* switch to user stack */
-                   "1:\tmovq %rdi,%rsp\n\t"    /* user_rsp */
+                   "movq %rdi,%rsp\n\t"       /* user_rsp */
                    "movq 0x98(%r14),%rbp\n\t"  /* prev_frame->rbp */
                    "ldmxcsr 0xd8(%r14)\n\t"    /* prev_frame->xsave.MxCsr */
 #if defined(__linux__) || defined(__FreeBSD__)
@@ -1702,7 +1731,10 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "xor %r13,%r13\n\t"
                    "xor %r14,%r14\n\t"
                    "xor %r15,%r15\n\t"
-                   "jmpq *%rcx" )          /* func */
+                   "jmpq *%rcx\n"          /* func */
+                   "2:\tleaq -0x70(%rsp),%rsp\n\t"
+                   "pushq $0\n\t"            /* no caller */
+                   "jmp " __ASM_NAME("leave_killed_thread") )
 
 
 /***********************************************************************
@@ -1788,6 +1820,14 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     NTSTATUS status;
 
     if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame) return STATUS_STACK_OVERFLOW;
+
+    if (is_thread_killed( data ) && data->lock_depth)
+    {
+        data->leaving = TRUE;
+        *ret_ptr = NULL;
+        *ret_len = 0;
+        return STATUS_THREAD_IS_TERMINATING;
+    }
 
     stack->args              = stack->args_data;
     stack->len               = len;
@@ -2122,6 +2162,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
     }
     if ((frame = get_syscall_frame( data )))
     {
+        if (paneport_mode) paneport_fault_in_call( data, rec, &sigcontext->uc_sigmask );
         TRACE_(seh)( "returning to user mode ip=%016lx ret=%08x\n", frame->rip, rec->ExceptionCode );
         RAX_sig(sigcontext) = rec->ExceptionCode;
         R13_sig(sigcontext) = (ULONG_PTR)data->teb;
@@ -2413,6 +2454,7 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionInformation[0] = 0;
         break;
     }
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec, &context.c )) return;
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
 
@@ -2488,6 +2530,7 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
             }
         }
     }
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec, &context.c )) return;
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
 
@@ -2528,6 +2571,7 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                              .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
     save_context( data, &context, sigcontext );
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec, &context.c )) return;
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
 
@@ -2616,6 +2660,62 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         wait_suspend( &context.c );
         restore_context( data, &context, sigcontext );
     }
+}
+
+
+/***********************************************************************
+ *           end_paneport_handler
+ *
+ * The last step of each signal handler in single-process mode. A thread that has been ended goes
+ * to its end from here when it would go back to its program, or when it waits where it may be ended
+ * and holds no lock. It does so once the handler has returned.
+ */
+static void end_paneport_handler( struct thread_data *data, ucontext_t *sigcontext )
+{
+    ULONG_PTR rsp = RSP_sig(sigcontext);
+
+    if (!is_thread_killed( data )) return;
+    if (data->teb && !is_inside_signal_stack( data, (void *)rsp ) && !is_inside_syscall( data, rsp ))
+        rsp = (ULONG_PTR)get_syscall_frame( data );
+    else if (data->parked && !data->lock_depth)
+        rsp = (rsp - 128 /* red zone */) & ~15;
+    else
+        return;
+
+    call_leave_killed_thread( sigcontext, rsp );
+    CS_sig(sigcontext)   = cs64_sel;
+    SS_sig(sigcontext)   = ds64_sel;
+    EFL_sig(sigcontext) &= ~(0x100|0x400|0x40000);
+    init_handler( sigcontext );  /* the handler may have set the state of the program's code */
+}
+
+
+/**********************************************************************
+ *           paneport_handler
+ *
+ * The handler of single-process mode for the signals of a thread's faults, of its suspension and of
+ * its end. See enter_signal_handler.
+ */
+static void paneport_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+{
+    ucontext_t *sigcontext = _sigcontext;
+    struct thread_data *data = init_handler( sigcontext );
+
+    if (signal == SIGQUIT) mark_thread_killed( data );
+    else
+    {
+        enter_signal_handler( data );
+        switch (signal)
+        {
+        case SIGFPE:  fpe_handler( signal, siginfo, sigcontext ); break;
+        case SIGABRT: abrt_handler( signal, siginfo, sigcontext ); break;
+        case SIGUSR1: usr1_handler( signal, siginfo, sigcontext ); break;
+        case SIGTRAP: trap_handler( signal, siginfo, sigcontext ); break;
+        default:      segv_handler( signal, siginfo, sigcontext ); break;
+        }
+        leave_signal_handler( data );
+    }
+    end_paneport_handler( data, sigcontext );
 }
 
 
@@ -2878,6 +2978,16 @@ void signal_init_process( TEB *teb )
     sig_act.sa_sigaction = sigsys_handler;
     if (sigaction( SIGSYS, &sig_act, NULL ) == -1) goto error;
 #endif
+
+    if (paneport_mode)
+    {
+        static const int signals[] = { SIGFPE, SIGABRT, SIGQUIT, SIGUSR1, SIGTRAP, SIGSEGV, SIGILL, SIGBUS };
+        unsigned int i;
+
+        sig_act.sa_sigaction = paneport_handler;
+        for (i = 0; i < ARRAY_SIZE(signals); i++)
+            if (sigaction( signals[i], &sig_act, NULL ) == -1) goto error;
+    }
 
 #ifdef __linux__
     if (syscall_dispatch_enabled)
@@ -3215,6 +3325,8 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_CFI(".cfi_remember_state\n\t")
                    __ASM_CFI_CFA_IS_AT2(rcx, 0xa8, 0x01) /* frame->syscall_cfa */
                    "leaq 0x70(%rcx),%rsp\n\t"      /* %rsp > frame means no longer inside syscall */
+                   "cmpl $0,0x384(%r13)\n\t"       /* thread_data->killed */
+                   "jnz " __ASM_LOCAL_LABEL("leave_killed") "\n\t"
 #if defined(__linux__) || defined(__FreeBSD__)
                    "movb $1,0x340(%r13)\n\t"       /* amd64_thread_data()->syscall_dispatch */
                    "movw 0x338(%r13),%dx\n"        /* amd64_thread_data()->fs */
@@ -3373,7 +3485,13 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_LOCAL_LABEL("bad_syscall") ":\n\t"
                    "movl $0xc000001c,%eax\n\t"     /* STATUS_INVALID_SYSTEM_SERVICE */
                    "movq %rsp,%rcx\n\t"
-                   "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
+                   "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n"
+
+                   /* a thread of single-process mode that has been ended; %rcx is its syscall frame */
+                   __ASM_LOCAL_LABEL("leave_killed") ":\n\t"
+                   "movq %rcx,%rsp\n\t"
+                   "pushq $0\n\t"               /* no caller */
+                   "jmp " __ASM_NAME("leave_killed_thread") )
 
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
                    "movq %rsp,%rcx\n\t"
@@ -3495,6 +3613,10 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "movq %r8,%rdi\n\t"             /* args */
                    "callq *(%r10,%rdx,8)\n\t"
                    "movq %rsp,%rcx\n\t"
+                   __ASM_CFI_CFA_IS_AT2(rcx, 0xa8, 0x01) /* frame->syscall_cfa */
+                   "leaq 0x70(%rcx),%rsp\n\t"      /* %rsp > frame means no longer inside syscall */
+                   "cmpl $0,0x384(%r13)\n\t"       /* thread_data->killed */
+                   "jnz " __ASM_LOCAL_LABEL("leave_killed") "\n\t"
                    "ldmxcsr 0xd8(%rcx)\n\t"        /* frame->xsave.MxCsr */
                    "movdqa 0x1c0(%rcx),%xmm6\n\t"
                    "movdqa 0x1d0(%rcx),%xmm7\n\t"

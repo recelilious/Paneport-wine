@@ -832,10 +832,10 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         enter_unix_lock();
         if ((status = paneport_new_process( role, &new_process, &client )))
         {
-            leave_unix_lock();
             free( objattr );
             free( handles );
             free( jobs );
+            leave_unix_lock();
             goto done;
         }
     }
@@ -1012,17 +1012,14 @@ done:
     if (process_handle) NtClose( process_handle );
     if (thread_handle) NtClose( thread_handle );
     if (socketfd[0] != -1) close( socketfd[0] );
-    if (new_process)
-    {
-        paneport_drop_process( new_process );
-        leave_unix_lock();
-    }
+    if (new_process) paneport_drop_process( new_process );
     if (unixdir != -1) close( unixdir );
     free( argv );
     free( startup_info );
     free( winedebug );
     free( unix_name );
     free( nt_name.Buffer );
+    if (new_process) leave_unix_lock();
     return status;
 }
 
@@ -1045,11 +1042,21 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
     SERVER_END_REQ;
     if (self)
     {
+        struct thread_data *data = get_thread_data();
+
         if (!handle)
         {
             process_exiting = TRUE;
-            if (paneport_mode) paneport_wake_reaper();
+            if (paneport_mode)
+            {
+                paneport_wake_reaper();
+                /* The program's last steps, such as its DLLs' own ends, run without the other threads:
+                 * these leave the calls that they are in first. A lock that this thread holds could keep
+                 * one of them there, so with a lock there are no last steps. */
+                if (data->lock_depth || !paneport_wait_for_threads()) abort_process( exit_code );
+            }
         }
+        else if (data->signal_depth) mark_thread_killed( data );  /* it leaves after the handler */
         else if (process_exiting) exit_process( exit_code );
         else abort_process( exit_code );
     }

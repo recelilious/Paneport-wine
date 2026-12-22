@@ -793,10 +793,21 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
 static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcontext,
                                    EXCEPTION_RECORD *rec, CONTEXT *context )
 {
-    CHPE_V2_CPU_AREA_INFO *chpe = data->teb->ChpeV2CpuAreaInfo;
+    CHPE_V2_CPU_AREA_INFO *chpe;
     struct exc_stack_layout *stack;
     void *stack_ptr = (void *)(SP_sig(sigcontext) & ~15);
 
+    if (paneport_mode && !data->teb)
+    {
+        /* the thread runs no program and cannot go on: this ends its process */
+        send_debug_event( data, rec, context, FALSE );
+        if (data->lock_depth > data->signal_depth)
+            paneport_fatal( "a thread without a program crashed with a lock held" );
+        PC_sig(sigcontext) = (ULONG_PTR)leave_killed_thread;
+        return;
+    }
+
+    chpe = data->teb->ChpeV2CpuAreaInfo;
     if (!chpe || !chpe->InSimulation)
     {
         NTSTATUS status = send_debug_event( data, rec, context, TRUE );
@@ -810,7 +821,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     /* fix up instruction pointer in context for EXCEPTION_BREAKPOINT */
     if (rec->ExceptionCode == EXCEPTION_BREAKPOINT) context->Pc -= 4;
 
-    stack = virtual_setup_exception( data, stack_ptr, sizeof(*stack), rec );
+    if (!(stack = virtual_setup_exception( data, stack_ptr, sizeof(*stack), rec ))) return;
     stack->rec = *rec;
     stack->context = *context;
     context_init_empty_xstate( &stack->context, stack->redzone );
@@ -932,26 +943,33 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "stp x1, x2, [x29, #0xb0]\n\t"
 
                    "ldr x7, [x4, #0x378]\n\t"     /* thread_data->syscall_frame */
-                   "sub x1, sp, #0x330\n\t"       /* sizeof(struct syscall_frame) */
-                   "str x1, [x4, #0x378]\n\t"     /* thread_data->syscall_frame */
+                   /* The new frame lies above the stack pointer before anything uses it: the code of
+                    * an interruption may run on this stack at any time. */
+                   "sub sp, sp, #0x330\n\t"       /* sizeof(struct syscall_frame) */
+                   "mov x1, sp\n\t"
                    "add x8, x29, #0xd0\n\t"
                    "stp x7, x8, [x1, #0x110]\n\t" /* frame->prev_frame,syscall_cfa */
+                   "str x1, [x4, #0x378]\n\t"     /* thread_data->syscall_frame */
                    "ldr w11, [x4, #0x380]\n\t"    /* thread_data->syscall_trace */
-                   "cbnz x11, 2f\n\t"
-                   /* switch to user stack */
-                   "1:mov sp, x0\n\t"             /* user_sp */
-                   __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") ":\n\t"
-                   "br x3\n"
-                   "2:\tmov x20, x0\n\t"          /* user_sp */
+                   "cbz w11, 1f\n\t"
+                   "mov x20, x0\n\t"              /* user_sp */
                    "mov x21, x3\n\t"              /* func */
-                   "mov sp, x1\n\t"
+                   "mov x22, x4\n\t"              /* teb */
                    "ldr x1, [x20]\n\t"            /* args */
                    "ldp w2, w0, [x20, #8]\n\t"    /* len, id */
                    "str x0, [x29, #0xc0]\n\t"     /* id */
                    "bl " __ASM_NAME("trace_usercall") "\n\t"
                    "mov x0, x20\n\t"              /* user_sp */
                    "mov x3, x21\n\t"
-                   "b 1b" )
+                   "mov x4, x22\n"
+                   "1:\tldr w11, [x4, #0x384]\n"  /* thread_data->killed */
+                   __ASM_LOCAL_LABEL("call_user_mode_callback_tested") ":\n\t"
+                   "cbnz w11, 2f\n\t"
+                   /* switch to user stack */
+                   "mov sp, x0\n\t"               /* user_sp */
+                   __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") ":\n\t"
+                   "br x3\n"
+                   "2:\tbl " __ASM_NAME("leave_killed_thread") )
 
 
 /***********************************************************************
@@ -1055,6 +1073,14 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
 
     if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame) return STATUS_STACK_OVERFLOW;
 
+    if (is_thread_killed( data ) && data->lock_depth)
+    {
+        data->leaving = TRUE;
+        *ret_ptr = NULL;
+        *ret_len = 0;
+        return STATUS_THREAD_IS_TERMINATING;
+    }
+
     stack->args = stack->args_data;
     stack->len  = len;
     stack->id   = id;
@@ -1138,6 +1164,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
     }
     if ((frame = get_syscall_frame( data )))
     {
+        if (paneport_mode) paneport_fault_in_call( data, rec, &context->uc_sigmask );
         TRACE( "returning to user mode ip=%p ret=%08x\n", (void *)frame->pc, rec->ExceptionCode );
         REGn_sig(0, context)  = rec->ExceptionCode;
         REGn_sig(18, context) = (ULONG_PTR)data->teb;
@@ -1175,6 +1202,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         if (ESR_ELx_ISS_DFSC(esr) == ESR_ELx_ISS_DFSC_ALIGN_FAULT)
         {
             rec.ExceptionCode = EXCEPTION_DATATYPE_MISALIGNMENT;
+            if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec )) return;
             save_context( &context, sigcontext );
             setup_raise_exception( data, sigcontext, &rec, &context );
             return;
@@ -1228,6 +1256,7 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         }
     }
 
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec )) return;
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -1289,7 +1318,9 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
             rec.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
             rec.NumberParameters = 1;
             rec.ExceptionInformation[0] = context.X[0];
+            if (paneport_mode && is_inside_syscall( data, SP_sig(sigcontext) )) break;
             NtRaiseException( &rec, &context, FALSE );
+            if (is_thread_killed( data )) return;  /* the process ends, and the thread after the handler */
             break;
         case 0xf004:
             rec.ExceptionCode = EXCEPTION_INT_DIVIDE_BY_ZERO;
@@ -1298,6 +1329,7 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         break;
     }
 
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec )) return;
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
 
@@ -1358,6 +1390,7 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionCode = EXCEPTION_FLT_INVALID_OPERATION;
         break;
     }
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec )) return;
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -1395,6 +1428,7 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                              .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
 
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec )) return;
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -1414,6 +1448,51 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     if (is_inside_syscall( data, SP_sig(sigcontext) )) abort_thread(0);
     user_mode_abort_thread( 0, get_syscall_frame( data ));
 }
+
+
+#ifdef __APPLE__
+
+/***********************************************************************
+ *           is_user_context
+ *
+ * Whether a signal came in code of the program, or in the last steps of a dispatcher towards it,
+ * after the dispatcher's test of the thread's mark.
+ */
+static BOOL is_user_context( struct thread_data *data, ucontext_t *sigcontext )
+{
+    extern const ULONG_PTR call_user_mode_callback_tested_ptr;
+    extern const ULONG_PTR call_user_mode_callback_user_stack_ptr;
+    extern const ULONG_PTR __wine_syscall_dispatcher_tested_ptr;
+    extern const ULONG_PTR __wine_syscall_dispatcher_user_stack;
+    extern const ULONG_PTR __wine_unix_call_dispatcher_tested_ptr;
+    extern const ULONG_PTR __wine_unix_call_dispatcher_user_stack;
+    ULONG_PTR pc = PC_sig(sigcontext);
+
+    if (!data->teb || is_inside_signal_stack( data, (void *)SP_sig(sigcontext) )) return FALSE;
+    if (!is_inside_syscall( data, SP_sig(sigcontext) )) return TRUE;
+    return ((pc >= call_user_mode_callback_tested_ptr && pc <= call_user_mode_callback_user_stack_ptr) ||
+            (pc >= __wine_syscall_dispatcher_tested_ptr && pc <= __wine_syscall_dispatcher_user_stack) ||
+            (pc >= __wine_unix_call_dispatcher_tested_ptr && pc <= __wine_unix_call_dispatcher_user_stack));
+}
+
+
+/***********************************************************************
+ *           end_paneport_handler
+ *
+ * The last step of each signal handler in single-process mode. A thread that has been ended goes
+ * to its end from here when it would go back to its program, or when it waits where it may be ended
+ * and holds no lock. It does so once the handler has returned, so that the kernel sees no handler
+ * left open.
+ */
+static void end_paneport_handler( struct thread_data *data, ucontext_t *sigcontext )
+{
+    if (!is_thread_killed( data )) return;
+    if (is_user_context( data, sigcontext )) SP_sig(sigcontext) = (ULONG_PTR)get_syscall_frame( data );
+    else if (!data->parked || data->lock_depth) return;
+    PC_sig(sigcontext) = (ULONG_PTR)leave_killed_thread;
+}
+
+#endif
 
 
 /***********************************************************************
@@ -1611,13 +1690,14 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         }
         switch (paneport_take_interrupt( data, sigcontext ))
         {
-        case -1:
-            return;
-        case SIGQUIT:
-            quit_handler( SIGQUIT, siginfo, sigcontext );
-            return;
         case SIGUSR1:
+            enter_signal_handler( data );
             usr1_handler( SIGUSR1, siginfo, sigcontext );
+            leave_signal_handler( data );
+            /* fall through */
+        case SIGQUIT:  /* thread control has set the thread's mark */
+        case -1:
+            end_paneport_handler( data, sigcontext );
             return;
         }
     }
@@ -1666,6 +1746,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     sigcontext->uc_mcontext->__ns.__fpcr = frame->fpcr;
     sigcontext->uc_mcontext->__ns.__fpsr = frame->fpsr;
     memcpy( sigcontext->uc_mcontext->__ns.__v, frame->v, sizeof(frame->v) );
+    if (paneport_mode) end_paneport_handler( data, sigcontext );
 #endif
 }
 
@@ -1722,6 +1803,7 @@ static uint32_t paneport_guest_fault( pp_guest_fault_t *fault, void *user_data )
         return PP_GUEST_FAULT_HANDLED;
     paneport_check_fault_stack( data, sigcontext, SP_sig( sigcontext ), PC_sig( sigcontext ) );
 
+    enter_signal_handler( data );
     switch (fault->signal)
     {
     case SIGSEGV:
@@ -1741,8 +1823,11 @@ static uint32_t paneport_guest_fault( pp_guest_fault_t *fault, void *user_data )
         abrt_handler( fault->signal, fault->signal_info, fault->context );
         break;
     default:
+        leave_signal_handler( data );
         return PP_GUEST_FAULT_DECLINED;
     }
+    leave_signal_handler( data );
+    end_paneport_handler( data, sigcontext );
     return PP_GUEST_FAULT_HANDLED;
 }
 
@@ -2091,6 +2176,10 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "mov sp, x22\n"
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
+                   __ASM_TSD_TEB("x16")
+                   "ldr w16, [x16, #0x384]\n"   /* thread_data->killed */
+                   __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_tested") ":\n\t"
+                   "cbnz w16, 3f\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
                    "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
@@ -2143,6 +2232,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "mov sp, x17\n\t"
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_user_stack") ":\n\t"
                    "br x16\n"
+                   "3:\tbl " __ASM_NAME("leave_killed_thread") "\n"
 
                    __ASM_LOCAL_LABEL("trace_syscall") ":\n\t"
                    "stp x0, x1, [sp, #-0x40]!\n\t"
@@ -2224,6 +2314,10 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "ldr x16, [x0, x1, lsl 3]\n\t"
                    "mov x0, x2\n\t"             /* args */
                    "blr x16\n\t"
+                   __ASM_TSD_TEB("x16")
+                   "ldr w16, [x16, #0x384]\n"   /* thread_data->killed */
+                   __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_tested") ":\n\t"
+                   "cbnz w16, 1f\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "cbnz w16, " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n\t"
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
@@ -2232,7 +2326,8 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    /* switch to user stack */
                    "mov sp, x16\n\t"
                    __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_user_stack") ":\n\t"
-                   "br x17" )
+                   "br x17\n"
+                   "1:\tbl " __ASM_NAME("leave_killed_thread") )
 
 __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_kernel_stack_ptr"),
                       __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_kernel_stack") )
@@ -2246,5 +2341,12 @@ __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_user_stack"),
 
 __ASM_GLOBAL_POINTER( __ASM_NAME("call_user_mode_callback_user_stack_ptr"),
                       __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") )
+
+__ASM_GLOBAL_POINTER( __ASM_NAME("call_user_mode_callback_tested_ptr"),
+                      __ASM_LOCAL_LABEL("call_user_mode_callback_tested") )
+__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_tested_ptr"),
+                      __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_tested") )
+__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_tested_ptr"),
+                      __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_tested") )
 
 #endif  /* __aarch64__ */

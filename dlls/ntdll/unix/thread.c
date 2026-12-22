@@ -1443,8 +1443,14 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
 
     if (!access) access = THREAD_ALL_ACCESS;
 
+    /* a thread that is ended from here on leaves once the new thread runs, or nothing is left of it */
+    enter_unix_lock();
+
     if ((status = create_server_thread( handle, &data, access, attr, start, param, flags, FALSE )))
+    {
+        leave_unix_lock();
         return status;
+    }
 
     if ((status = virtual_alloc_teb( data ))) goto done;
     teb = data->teb;
@@ -1468,9 +1474,9 @@ done:
         NtClose( *handle );
         close( data->request_fd );
         virtual_free_thread_data( data );
-        return status;
     }
-    if (attr_list) status = update_attr_list( attr_list, *handle, &teb->ClientId, teb );
+    leave_unix_lock();
+    if (!status && attr_list) status = update_attr_list( attr_list, *handle, &teb->ClientId, teb );
     return status;
 }
 
@@ -1485,17 +1491,18 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
     NTSTATUS status;
     ULONG flags = THREAD_CREATE_FLAGS_BYPASS_PROCESS_FREEZE;
 
-    if ((status = create_server_thread( handle, &data, access, attr, start, param, flags, TRUE )))
-        return status;
-
-    if ((status = spawn_thread( data )))
+    enter_unix_lock();  /* as in NtCreateThreadEx */
+    if (!(status = create_server_thread( handle, &data, access, attr, start, param, flags, TRUE )))
     {
-        NtClose( *handle );
-        virtual_free_thread_data( data );
-        return status;
+        if (id) *id = make_client_id( data->process->pid, data->tid );
+        if ((status = spawn_thread( data )))
+        {
+            NtClose( *handle );
+            close( data->request_fd );
+            virtual_free_thread_data( data );
+        }
     }
-
-    if (id) *id = make_client_id( data->process->pid, data->tid );
+    leave_unix_lock();
     return status;
 }
 
@@ -1508,9 +1515,31 @@ void abort_thread( int status )
     struct thread_data *data = get_thread_data();
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+    /* only a broken connection to the server gets here so: the other processes need the lock */
+    if (paneport_mode && data->lock_depth) paneport_fatal( "a thread that holds a lock lost its server" );
     if (InterlockedDecrement( &data->process->nb_threads ) <= 0) abort_process( status );
     data->aborted = TRUE;
     pthread_exit_wrapper( status );
+}
+
+
+/***********************************************************************
+ *           leave_killed_thread
+ *
+ * Takes the calling thread out in single-process mode, instead of going back to its program: the
+ * server has ended the thread, or the thread ends itself. One that still holds a lock of the Unix
+ * libraries is in a callback that runs under the lock. The callback returns with an error then, and
+ * the thread leaves when it gives its last lock back.
+ */
+void leave_killed_thread(void)
+{
+    struct thread_data *data = get_thread_data();
+
+    mark_thread_killed( data );
+    if (!data->lock_depth) abort_thread( 0 );
+    data->leaving = TRUE;
+    if (data->teb) NtCallbackReturn( NULL, 0, STATUS_THREAD_IS_TERMINATING );
+    paneport_fatal( "a thread that has ended holds a lock outside of a callback" );
 }
 
 
@@ -1521,6 +1550,7 @@ void abort_process( int status )
 {
     if (paneport_mode)
     {
+        if (get_thread_data()->lock_depth) leave_killed_thread();
         /* the host's process goes on: the server reports the process's end with its exit code, and
          * the reaper takes away what the process leaves, once its last thread is gone */
         process_exiting = TRUE;
@@ -1538,6 +1568,8 @@ static DECLSPEC_NORETURN void exit_thread( int status )
 {
     struct ntdll_process *process = get_process();
     struct thread_data *data;
+
+    if (paneport_mode && get_thread_data()->lock_depth) leave_killed_thread();
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
 

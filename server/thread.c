@@ -184,6 +184,28 @@ static const struct fd_ops thread_fd_ops =
 
 static struct list thread_list = LIST_INIT(thread_list);
 
+/* In single-process mode a thread is known on Apple's systems by the name of its port in the one
+ * task. The server keeps a send right on it from the thread's first request until it has seen the
+ * thread's end, so that the name stands for no other port in between, whatever the thread does
+ * with its own right. */
+static void set_unix_tid( struct thread *thread, int unix_tid )
+{
+#ifdef __APPLE__
+    if (paneport_mode && mach_port_mod_refs( mach_task_self(), unix_tid, MACH_PORT_RIGHT_SEND, 1 ))
+        unix_tid = -1;
+#endif
+    thread->unix_tid = unix_tid;
+}
+
+static void release_unix_tid( struct thread *thread )
+{
+#ifdef __APPLE__
+    if (!paneport_mode || thread->unix_tid == -1) return;
+    mach_port_deallocate( mach_task_self(), thread->unix_tid );
+    thread->unix_tid = -1;
+#endif
+}
+
 #if defined(__linux__) && defined(RLIMIT_NICE)
 static int nice_limit;
 
@@ -1662,6 +1684,7 @@ void kill_thread( struct thread *thread, int violent_death )
     signal_sync( thread->sync );
     if (violent_death) send_thread_signal( thread, SIGQUIT );
     cleanup_thread( thread );
+    release_unix_tid( thread );
     remove_process_thread( thread->process, thread );
     release_object( thread );
 }
@@ -1800,7 +1823,7 @@ DECL_HANDLER(init_first_thread)
     if (!init_thread( current, req->reply_fd, req->wait_fd )) return;
 
     current->unix_pid = process->unix_pid = req->unix_pid;
-    current->unix_tid = req->unix_tid;
+    set_unix_tid( current, req->unix_tid );
 
     if (!process->parent_id)
         process->affinity = current->affinity = get_thread_affinity( current );
@@ -1838,7 +1861,7 @@ DECL_HANDLER(init_thread)
     }
 
     current->unix_pid = current->process->unix_pid;
-    current->unix_tid = req->unix_tid;
+    set_unix_tid( current, req->unix_tid );
     current->teb      = req->teb;
     current->entry_point = req->entry;
 
