@@ -5830,6 +5830,50 @@ void virtual_free_thread_data( struct thread_data *data )
 }
 
 
+/***********************************************************************
+ *           virtual_reap_process
+ *
+ * Free up to max_views views of a process of single-process mode, once no thread of it is left.
+ * Returns TRUE while some remain: the caller, which belongs to no process, comes back for them, so
+ * that the threads of the other processes wait for a part of the work at most.
+ */
+BOOL virtual_reap_process( struct ntdll_process *process, unsigned int max_views )
+{
+    unsigned int owner = process->unix_process.slot;
+    struct wine_rb_entry *ptr, *next;
+    struct builtin_module *builtin;
+    struct file_view *view;
+    sigset_t sigset;
+    BOOL ret;
+
+    assert( owner );  /* the views without an owner stay as long as the Unix process */
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (ptr = rb_head( views_tree.root ); ptr && max_views; ptr = next)
+    {
+        next = rb_next( ptr );
+        view = WINE_RB_ENTRY_VALUE( ptr, struct file_view, entry );
+        if (view->owner != owner) continue;
+        if ((view->protect & SEC_IMAGE) && (builtin = get_builtin_module( view->base )))
+        {
+            builtin->refcount = 1;  /* every reference was the process's */
+            release_builtin_module( view->base );
+        }
+        delete_view( view );
+        max_views--;
+    }
+    if (!(ret = owner_stats[owner].views != 0))
+    {
+        process->teb_memory = NULL;
+        process->tebs_left = 0;
+        process->free_tebs = NULL;
+        list_init( &process->teb_threads );
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return ret;
+}
+
+
 /* LDT support */
 
 #if defined(__i386__) || defined(__x86_64__)
