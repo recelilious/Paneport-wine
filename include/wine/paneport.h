@@ -45,8 +45,8 @@ extern "C" {
 #endif
 
 /* The version of these declarations: 2 added the query of a process, 3 the session's
- * addresses, 4 the folders of a session. */
-#define WINE_PANEPORT_ENTRY_VERSION 4
+ * addresses, 4 the folders of a session, 6 the programs that a program starts. */
+#define WINE_PANEPORT_ENTRY_VERSION 6
 
 /* The architecture of a session's programs. */
 #define WINE_PANEPORT_ARCH_X86_64 1
@@ -101,16 +101,38 @@ struct wine_paneport_session
                                    wine_<module>.framework folders; else NULL */
     const char *nls_folder;     /* framework layout: absolute path of the folder of the NLS files,
                                    which must be named nls; else NULL */
+    const char *install_folder; /* the folder of the title's files as an absolute Windows path in
+                                   UTF-8: the root of drive D: on the Direct path; or NULL,
+                                   and then the two lists are empty */
+    const char *blocked_programs;
+                                /* the programs that no program of the session may start: paths
+                                   relative to install_folder, each NUL-terminated, ending with an
+                                   empty string, compared without case; or NULL */
+    const char *helper_programs;
+                                /* the programs that run as helpers, which don't keep the session:
+                                   the same form; or NULL */
 };
 
-/* The sizes of a session without the members of versions 3 and 4. */
+/* The sizes of a session without the members of versions 3, 4 and 6. */
 #define WINE_PANEPORT_SESSION_SIZE_V2 offsetof(struct wine_paneport_session, address_limit)
 #define WINE_PANEPORT_SESSION_SIZE_V3 offsetof(struct wine_paneport_session, layout)
+#define WINE_PANEPORT_SESSION_SIZE_V4 offsetof(struct wine_paneport_session, install_folder)
+
+/*
+ * What a launched program is to the session, which ends when the last process that keeps it has
+ * ended. A title's program keeps it, and so does every process that one of the session's processes
+ * starts, unless it is a helper. The Dock host starts the title and does not keep the session; as
+ * long as no process that keeps it has run, the session ends with the launched program.
+ */
+#define WINE_PANEPORT_PROGRAM_TITLE     0
+#define WINE_PANEPORT_PROGRAM_DOCK_HOST 1
 
 /* A launch of a Windows program as a process of the session. */
 struct wine_paneport_launch
 {
-    uint32_t    struct_size;    /* sizeof(struct wine_paneport_launch) */
+    uint32_t    struct_size;    /* sizeof(struct wine_paneport_launch); a host of version 5 or
+                                   before passes WINE_PANEPORT_LAUNCH_SIZE_V1, and launches a
+                                   title's program */
     int32_t     stdin_fd;       /* the program's standard input, or -1 for /dev/null */
     int32_t     stdout_fd;      /* its standard output, or -1 for /dev/null */
     int32_t     stderr_fd;      /* its standard error, or -1 for /dev/null */
@@ -120,7 +142,12 @@ struct wine_paneport_launch
     const char *program;        /* relative to program_folder, or a Windows path */
     const char *arguments;      /* strings, each NUL-terminated, ending with an empty string;
                                    or NULL */
+    uint32_t    kind;           /* WINE_PANEPORT_PROGRAM_TITLE or _DOCK_HOST */
+    uint32_t    reserved;       /* 0 */
 };
+
+/* The size of a launch without the members of version 6. */
+#define WINE_PANEPORT_LAUNCH_SIZE_V1 offsetof(struct wine_paneport_launch, kind)
 
 /* The names under which ntdll's Unix library exports the entry points. */
 #define WINE_PANEPORT_SESSION_START     "__wine_paneport_session_start"
