@@ -47,6 +47,7 @@
 void iosdrv_lock(void);
 void iosdrv_unlock(void);
 void iosdrv_block_signals( sigset_t *old_set );
+void iosdrv_wait_for_present(void);
 void iosdrv_report_present(void);
 int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
 void iosdrv_compose(void);
@@ -220,6 +221,11 @@ static void set_colorspace( void *handle, void *colorspace )
  * Only the main thread sets the layer's properties (layer_ios.m). A view whose properties the
  * layer does not have waits here until the GPU is done with the layer, as the main thread never
  * waits, asks for them and gets no drawable until the layer has them.
+ *
+ * Under a frame rate cap the thread waits for its turn before it has a drawable, and with its
+ * signals open: a program that ends in that wait, where it spends most of its time, then leaves no
+ * drawable behind for which a detach would wait. Only a view that would get a drawable takes a
+ * turn, so that a hidden swapchain takes none from the one that is shown.
  */
 static void *next_drawable( void *handle )
 {
@@ -228,6 +234,12 @@ static void *next_drawable( void *handle )
     CAMetalLayer *layer;
     unsigned int present_generation;
     sigset_t old_set;
+    int presents;
+
+    iosdrv_lock();
+    presents = iosdrv_layer_get() && view->device && layer_owner() == view && iosdrv_layer_has( view->request );
+    iosdrv_unlock();
+    if (presents) iosdrv_wait_for_present();
 
     /* no thread ends inside QuartzCore, which the host's main thread uses too */
     iosdrv_block_signals( &old_set );
