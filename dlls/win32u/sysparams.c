@@ -300,7 +300,7 @@ UINT system_dpi;
 #define display_dc      (get_win32u_process()->sysparams.screen_dc)
 #define display_dc_lock (get_win32u_process()->sysparams.dc_lock)
 
-/* one lock for all processes, because they share a part of what it guards */
+/* one lock for all processes, although what it guards belongs to each of them alone */
 static pthread_mutex_t user_mutex;
 static unsigned int user_lock_thread, user_lock_rec;
 

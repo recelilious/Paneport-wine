@@ -320,8 +320,8 @@ static int init_system_info(void)
 }
 
 /* Runs at the first use of USER or GDI in each process. What all processes share, which is the
- * system information, the font lists (font_init) and the system parameters (sysparams_init), is made
- * in the first one, each part under a guard of its own. */
+ * system information, the font options and backend (font_init), the gamma ramp and the system DPI
+ * (sysparams_init), is made in the first one, each part under a guard of its own. */
 static int init_user(void)
 {
     static struct unix_once once = UNIX_ONCE_INIT;
