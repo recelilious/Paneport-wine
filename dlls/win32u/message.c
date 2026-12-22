@@ -4,7 +4,7 @@
  * Copyright 2001 Alexandre Julliard
  * Copyright 2008 Maarten Lankhorst
  * Changed for Paneport on 2026-11-15: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20.
- * Changed for Paneport on 2026-12-22: keeps the double click tracking of each Windows process apart.
+ * Changed for Paneport on 2026-12-22: keeps the double click tracking of each Windows process apart, and stops the message waits of a thread that is being ended.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3272,13 +3272,13 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
 /***********************************************************************
  *           process_sent_messages
  *
- * Process all pending sent messages.
+ * Process all pending sent messages. Returns FALSE on error.
  */
-static void process_sent_messages(void)
+static BOOL process_sent_messages(void)
 {
     struct peek_message_filter filter = {.flags = PM_REMOVE | PM_QS_SENDMESSAGE};
     MSG msg;
-    peek_message( &msg, &filter );
+    return peek_message( &msg, &filter ) >= 0;
 }
 
 /***********************************************************************
@@ -3643,7 +3643,9 @@ BOOL WINAPI NtUserGetMessage( MSG *msg, HWND hwnd, UINT first, UINT last )
     filter.flags = PM_REMOVE | (mask << 16);
     while (!(ret = peek_message( msg, &filter )))
     {
-        wait_objects( 1, &server_queue, INFINITE, mask & (QS_SENDMESSAGE | QS_SMRESULT), mask, 0 );
+        /* no message comes anymore for a thread that is being ended while it holds a lock */
+        if (wait_objects( 1, &server_queue, INFINITE, mask & (QS_SENDMESSAGE | QS_SMRESULT), mask, 0 ) == WAIT_FAILED &&
+            is_thread_terminating()) return -1;
     }
     if (ret < 0) return -1;
 
@@ -3765,7 +3767,8 @@ static NTSTATUS post_dde_message_call( HWND hwnd, UINT msg, WPARAM wparam, LPARA
 /***********************************************************************
  *           wait_message_reply
  *
- * Wait until a sent message gets replied to.
+ * Wait until a sent message gets replied to. No reply comes anymore for a thread that is being
+ * ended while it holds a lock: its calls to the server and its waits fail then.
  */
 static void wait_message_reply( UINT flags )
 {
@@ -3792,11 +3795,12 @@ static void wait_message_reply( UINT flags )
         if (wake_bits & QS_SENDMESSAGE)
         {
             /* Process the sent message immediately */
-            process_sent_messages();
+            if (!process_sent_messages() && is_thread_terminating()) return;
             continue;
         }
 
-        wait_message( 1, &server_queue, INFINITE, wake_mask, wake_mask, 0 );
+        if (wait_message( 1, &server_queue, INFINITE, wake_mask, wake_mask, 0 ) == WAIT_FAILED &&
+            is_thread_terminating()) return;
     }
 }
 
