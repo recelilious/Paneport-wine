@@ -5012,7 +5012,7 @@ static DWORD load_entry( struct sysparam_entry *entry, void *data, DWORD size )
     if (!(count = query_reg_ascii_value( volatile_key, entry->regval, value, sizeof(buffer) )))
         count = query_reg_ascii_value( base_key, entry->regval, value, sizeof(buffer) );
     /* all processes use the entry, so a thread that cannot ask must not say that there is no value */
-    if (!count && is_thread_terminating()) return 0;
+    if (!count && __wine_unix_thread_killed()) return 0;
     if (count > size)
     {
         count = size;
@@ -6010,7 +6010,7 @@ static int init_system_dpi(void)
     }
     if (!dpi) dpi = USER_DEFAULT_SCREEN_DPI;
     system_dpi = dpi;
-    return !is_thread_terminating();
+    return !__wine_unix_thread_killed();
 }
 
 void sysparams_init(void)

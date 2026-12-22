@@ -3645,7 +3645,7 @@ BOOL WINAPI NtUserGetMessage( MSG *msg, HWND hwnd, UINT first, UINT last )
     {
         /* no message comes anymore for a thread that is being ended while it holds a lock */
         if (wait_objects( 1, &server_queue, INFINITE, mask & (QS_SENDMESSAGE | QS_SMRESULT), mask, 0 ) == WAIT_FAILED &&
-            is_thread_terminating()) return -1;
+            __wine_unix_thread_killed()) return -1;
     }
     if (ret < 0) return -1;
 
@@ -3795,12 +3795,12 @@ static void wait_message_reply( UINT flags )
         if (wake_bits & QS_SENDMESSAGE)
         {
             /* Process the sent message immediately */
-            if (!process_sent_messages() && is_thread_terminating()) return;
+            if (!process_sent_messages() && __wine_unix_thread_killed()) return;
             continue;
         }
 
         if (wait_message( 1, &server_queue, INFINITE, wake_mask, wake_mask, 0 ) == WAIT_FAILED &&
-            is_thread_terminating()) return;
+            __wine_unix_thread_killed()) return;
     }
 }
 

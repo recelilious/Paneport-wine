@@ -623,7 +623,7 @@ static int d3dkmt_init_vulkan(void)
     d3dkmt_vulkan_instance = vulkan_instance_create( &extensions );
     if (!d3dkmt_vulkan_instance) WARN( "Failed to create the vulkan instance\n" );
     /* without a driver it fails for good, but not when the thread is being ended */
-    return d3dkmt_vulkan_instance || !is_thread_terminating();
+    return d3dkmt_vulkan_instance || !__wine_unix_thread_killed();
 }
 
 static struct vulkan_instance *get_d3dkmt_vulkan_instance(void)

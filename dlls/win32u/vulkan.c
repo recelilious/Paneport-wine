@@ -3084,7 +3084,7 @@ static int vulkan_driver_init(void)
 
     status = user_driver->pVulkanInit( WINE_VULKAN_DRIVER_VERSION, vulkan_handle, &funcs );
     /* the display driver may have to be loaded for this, which a thread that is being ended cannot do */
-    if (is_thread_terminating()) return FALSE;
+    if (__wine_unix_thread_killed()) return FALSE;
 
     if (status == STATUS_NOT_IMPLEMENTED) driver_funcs = &nulldrv_funcs;
     else if (status) ERR( "Failed to initialize the driver vulkan functions, status %#x\n", status );
@@ -3202,7 +3202,7 @@ static int vulkan_init_once(void)
 failed:
     if (res) ERR( "Failed to initialize instance extensions, res %d\n", res );
     free( properties );
-    return !is_thread_terminating();
+    return !__wine_unix_thread_killed();
 }
 
 /***********************************************************************

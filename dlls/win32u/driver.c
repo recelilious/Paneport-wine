@@ -1079,7 +1079,7 @@ static BOOL load_display_driver(void)
     {
         /* the driver is the session's, and must not become the null driver for the failure of a
          * thread that is being ended; the next thread loads it */
-        if (is_thread_terminating()) return FALSE;
+        if (__wine_unix_thread_killed()) return FALSE;
 
         winstation = NtUserGetProcessWindowStation();
         if (!NtUserGetObjectInformation( winstation, UOI_FLAGS, &flags, sizeof(flags), NULL )

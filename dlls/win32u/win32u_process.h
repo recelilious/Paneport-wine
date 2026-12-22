@@ -44,7 +44,11 @@ struct font_handle_entry
 /* In single-process mode several Windows processes share this library and its globals, so what
  * belongs to one of them lives here. Each file keeps its upstream names for its members, as macros
  * that go through the calling thread's process; the members have other names than the macros, so
- * that the code that works on a given process, such as the one that frees it, can name them. */
+ * that the code that works on a given process, such as the one that frees it, can name them.
+ *
+ * A thread that has been ended goes on while it holds a lock, and all its calls fail. What the
+ * processes share must not keep the result of such a call, so the code that sets a value for all of
+ * them asks __wine_unix_thread_killed() first and leaves the value to the next thread. */
 struct win32u_process
 {
     /* syscall.c */
@@ -309,9 +313,6 @@ static inline struct win32u_process *get_win32u_process(void)
 #define grab_pointer        (get_win32u_process()->sysparams.grab)
 #define grab_fullscreen     (get_win32u_process()->sysparams.grab_screen)
 #define thunk_lock_callback (get_win32u_process()->sysparams.thunk_callback)
-
-/* process.c */
-extern BOOL is_thread_terminating(void);
 
 /* font.c */
 extern void init_font_process( struct font_process *fonts );

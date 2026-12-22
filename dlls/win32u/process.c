@@ -35,20 +35,6 @@
 #include "win32u_private.h"
 #include "ntuser_private.h"
 
-/***********************************************************************
- *           is_thread_terminating
- *
- * Whether the calls of the calling thread fail because the thread is being ended by force, which
- * happens while it holds a lock. What the processes share must not keep the result of such a call.
- */
-BOOL is_thread_terminating(void)
-{
-    THREAD_BASIC_INFORMATION info;
-
-    return NtQueryInformationThread( GetCurrentThread(), ThreadBasicInformation, &info, sizeof(info),
-                                     NULL ) == STATUS_THREAD_IS_TERMINATING;
-}
-
 static void init_recursive_mutex( pthread_mutex_t *mutex )
 {
     pthread_mutexattr_t attr;
