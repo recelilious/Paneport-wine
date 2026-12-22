@@ -51,6 +51,7 @@ void iosdrv_wait_for_present(void);
 void iosdrv_report_present(void);
 int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
 struct iosdrv_process *iosdrv_get_process(void);
+int iosdrv_process_ended( const struct iosdrv_process *process );
 void iosdrv_compose(void);
 void *iosdrv_layer_get(void);
 void iosdrv_layer_wait(void);
@@ -63,10 +64,12 @@ int iosdrv_view_has_layer(void);
 int iosdrv_view_owns_layer( const void *view );
 void iosdrv_wait_presents(void);
 int iosdrv_presents_pending(void);
+void iosdrv_free_views( struct iosdrv_process *process );
 
 /* A swapchain's claim on the layer. It exists only once everything that it needs does, and lasts
- * until release_view. The newest view whose top-level window is visible has the layer, so that a
- * second swapchain takes it and gives it back. The driver presents no window while one has it. */
+ * until release_view or the end of its process. The newest view whose top-level window is visible
+ * has the layer, so that a second swapchain takes it and gives it back. The driver presents no
+ * window while one has it. */
 struct view
 {
     struct view   *older;
@@ -95,7 +98,8 @@ static struct view *layer_owner(void)
 {
     struct view *view;
 
-    for (view = views; view; view = view->older) if (iosdrv_window_visible( view->hwnd )) return view;
+    for (view = views; view; view = view->older)
+        if (!iosdrv_process_ended( view->process ) && iosdrv_window_visible( view->hwnd )) return view;
     return NULL;
 }
 
@@ -179,6 +183,29 @@ static void release_view( void *handle )
     [view->device release];
     CGColorSpaceRelease( view->colorspace );
     free( view );
+}
+
+/* Frees the views that a process left, once its last thread has left. Lock held, on a thread that
+ * has no autorelease pool. */
+void iosdrv_free_views( struct iosdrv_process *process )
+{
+    struct view *view, **link = &views;
+
+    @autoreleasepool
+    {
+        while ((view = *link))
+        {
+            if (view->process != process)
+            {
+                link = &view->older;
+                continue;
+            }
+            *link = view->older;
+            [view->device release];
+            CGColorSpaceRelease( view->colorspace );
+            free( view );
+        }
+    }
 }
 
 static void set_properties( void *handle, void *device, unsigned long pixel_format, double width, double height )

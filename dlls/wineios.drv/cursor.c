@@ -52,6 +52,7 @@ struct cursor
 
 /* guarded by iosdrv_mutex */
 static struct list cursors = LIST_INIT( cursors );
+static struct iosdrv_process *shown_process;  /* whose cursor the layer shows, or NULL */
 
 /* A thread reads the cursor's place from the server and then waits for the lock, where a newer place
  * can overtake it. Each takes a number before it reads, and an older one than the last is dropped. */
@@ -76,6 +77,25 @@ static void free_cursor( struct cursor *cursor )
     list_remove( &cursor->entry );
     iosdrv_cursor_image_release( cursor->image );
     free( cursor );
+}
+
+/* The layer has the picture until another cursor takes its place, which the next window under the
+ * mouse brings when the mouse moves. Lock held. */
+void iosdrv_end_cursor( struct iosdrv_process *process )
+{
+    if (shown_process != process) return;
+    iosdrv_cursor_set_image( NULL, 0, 0, 0, 0 );
+    shown_process = NULL;
+}
+
+/* Lock held */
+void iosdrv_free_cursors( struct iosdrv_process *process )
+{
+    struct cursor *cursor, *next;
+
+    iosdrv_end_cursor( process );
+    LIST_FOR_EACH_ENTRY_SAFE( cursor, next, &cursors, struct cursor, entry )
+        if (cursor->process == process) free_cursor( cursor );
 }
 
 static BITMAPINFO *create_info( int width, int height, int bit_count )
@@ -307,8 +327,12 @@ void iosdrv_SetCursor( HWND hwnd, HCURSOR handle )
             list_add_head( &cursors, &cursor->entry );
         }
     }
-    if (cursor) iosdrv_cursor_set_image( cursor->image, cursor->hot_x, cursor->hot_y, cursor->width, cursor->height );
-    else iosdrv_cursor_set_image( NULL, 0, 0, 0, 0 );
+    if (!process->ended)
+    {
+        if (cursor) iosdrv_cursor_set_image( cursor->image, cursor->hot_x, cursor->hot_y, cursor->width, cursor->height );
+        else iosdrv_cursor_set_image( NULL, 0, 0, 0, 0 );
+        shown_process = cursor ? cursor->process : NULL;
+    }
     iosdrv_unlock();
 }
 

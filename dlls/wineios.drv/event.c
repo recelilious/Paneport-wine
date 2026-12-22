@@ -76,6 +76,20 @@ static void threads_lock(void)
     threads_set = old_set;
 }
 
+static BOOL threads_trylock(void)
+{
+    sigset_t old_set;
+
+    iosdrv_block_signals( &old_set );
+    if (!unix_mutex_trylock( &threads_mutex ))
+    {
+        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+        return FALSE;
+    }
+    threads_set = old_set;
+    return TRUE;
+}
+
 static void threads_unlock(void)
 {
     sigset_t old_set = threads_set;
@@ -171,6 +185,13 @@ BOOL iosdrv_init_thread(void)
 }
 
 
+static void free_thread_data( struct thread_data *data )
+{
+    close( data->read_fd );
+    close( data->write_fd );
+    free( data );
+}
+
 /***********************************************************************
  *           ThreadDetach   (IOSDRV.@)
  */
@@ -182,21 +203,48 @@ void iosdrv_ThreadDetach(void)
     threads_lock();
     list_remove( &data->entry );
     threads_unlock();
-    close( data->read_fd );
-    close( data->write_fd );
-    free( data );
+    free_thread_data( data );
     pthread_setspecific( thread_data_key, NULL );
 }
 
+/* Frees what the threads left that did not come to iosdrv_ThreadDetach, as a killed one does not. */
+BOOL iosdrv_free_threads( struct iosdrv_process *process )
+{
+    struct thread_data *data, *next;
 
-void iosdrv_wake_threads(void)
+    if (!threads_trylock()) return FALSE;
+    LIST_FOR_EACH_ENTRY_SAFE( data, next, &threads, struct thread_data, entry )
+    {
+        if (data->process != process) continue;
+        list_remove( &data->entry );
+        free_thread_data( data );
+    }
+    threads_unlock();
+    return TRUE;
+}
+
+
+/* The threads of every process, with the list's lock held. A full pipe already wakes its thread. */
+static void wake_threads(void)
 {
     struct thread_data *data;
 
-    /* a full pipe already wakes its thread */
-    threads_lock();
     LIST_FOR_EACH_ENTRY( data, &threads, struct thread_data, entry ) (void)!write( data->write_fd, "", 1 );
+}
+
+void iosdrv_wake_threads(void)
+{
+    threads_lock();
+    wake_threads();
     threads_unlock();
+}
+
+BOOL iosdrv_try_wake_threads(void)
+{
+    if (!threads_trylock()) return FALSE;
+    wake_threads();
+    threads_unlock();
+    return TRUE;
 }
 
 
@@ -250,7 +298,7 @@ BOOL iosdrv_ProcessEvents( DWORD mask )
     if (!data) return FALSE;
     while (read( data->read_fd, buffer, sizeof(buffer) ) > 0) /* nothing */;
 
-    if (iosdrv_take_display_change( &activation )) handle_display_change();
+    if (iosdrv_take_display_change( data->process, &activation )) handle_display_change();
     /* after the windows were fitted to the monitor, whose posts thus come first */
     if (activation >= 0) iosdrv_post_activation( activation );
 
@@ -261,7 +309,7 @@ BOOL iosdrv_ProcessEvents( DWORD mask )
     }
 
     /* after the pipe was emptied, so that a wake that comes meanwhile is not lost */
-    iosdrv_process_input();
+    iosdrv_process_input( data->process );
 
     /* the pipe is empty, so the server may wait for it again */
     return TRUE;

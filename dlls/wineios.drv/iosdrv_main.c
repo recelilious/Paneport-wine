@@ -115,6 +115,11 @@ struct iosdrv_process *iosdrv_get_process(void)
     return make_process( get_unix_process() );
 }
 
+BOOL iosdrv_process_ended( const struct iosdrv_process *process )
+{
+    return __atomic_load_n( &process->ended, __ATOMIC_ACQUIRE );
+}
+
 /***********************************************************************
  *           __wine_unix_process_init
  *
@@ -124,6 +129,52 @@ struct iosdrv_process *iosdrv_get_process(void)
 DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *process )
 {
     return make_process( process ) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+/***********************************************************************
+ *           __wine_unix_process_reap
+ *
+ * The server destroys the windows of a process that ends, but the driver's DestroyWindow does not
+ * run for them, and nothing gives back the process's swapchain views, cursors and display mode.
+ *
+ * At the end that Windows programs see, all of these leave the screen, and a thread of another
+ * process that has a window presents what is left. The memory stays then: a thread of the process
+ * may still be in the driver with a pointer to it, finds the process ended and changes nothing. It
+ * goes once the last thread has left.
+ *
+ * There is nothing to stop before that: each wait of a thread in the driver has an end of its own.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *process, enum unix_process_reap step )
+{
+    struct iosdrv_process *state = __atomic_load_n( &process->libs[UNIX_PROCESS_DISPLAY], __ATOMIC_ACQUIRE );
+    int ret;
+
+    if (!state || step == UNIX_PROCESS_REAP_STOP) return 1;
+    if (!iosdrv_trylock()) return 0;
+
+    /* a thread can have come here for the first time after its process's end */
+    if (step == UNIX_PROCESS_REAP_ENDED || !state->ended)
+    {
+        __atomic_store_n( &state->ended, TRUE, __ATOMIC_RELEASE );
+        iosdrv_end_cursor( state );
+        iosdrv_end_display( state );
+    }
+    if (step == UNIX_PROCESS_REAP_ENDED)
+    {
+        ret = iosdrv_try_wake_threads();
+        iosdrv_unlock();
+        return ret;
+    }
+
+    iosdrv_free_views( state );
+    iosdrv_free_windows( state );
+    iosdrv_free_cursors( state );
+    ret = iosdrv_free_threads( state );
+    iosdrv_unlock();
+    if (!ret) return 0;
+    process->libs[UNIX_PROCESS_DISPLAY] = NULL;
+    free( state );
+    return 1;
 }
 
 

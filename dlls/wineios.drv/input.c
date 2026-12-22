@@ -317,13 +317,16 @@ static BOOL drain_input(void)
  *
  * The cursor's layer follows last and without input_mutex, since a present can hold iosdrv_mutex
  * for long, and the keys must not wait for that.
+ *
+ * A thread that runs on after the end of its process takes nothing: the server no longer listens to
+ * it, and the events are for the others.
  */
-void iosdrv_process_input(void)
+void iosdrv_process_input( struct iosdrv_process *process )
 {
     BOOL mouse = FALSE;
     sigset_t old_set;
 
-    if (!bridge) return;
+    if (!bridge || iosdrv_process_ended( process )) return;
 
     __atomic_store_n( &drain_wanted, 1, __ATOMIC_SEQ_CST );
     iosdrv_block_signals( &old_set );
