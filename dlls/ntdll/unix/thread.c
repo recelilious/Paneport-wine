@@ -4,6 +4,7 @@
  * Copyright 1996, 2003 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, a process's end closes its descriptors and ends its last thread instead of the host's process.
  * Changed for Paneport on 2026-12-04: the last chance of NtRaiseException names the exception and its first parameters in every case.
+ * Changed for Paneport on 2026-12-22: in single-process mode, a thread that sets its own priority gets the class of service that fits.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2555,6 +2556,8 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
+        if (!status && paneport_mode && handle == GetCurrentThread())
+            paneport_set_thread_class( *base_priority );
         return status;
     }
 
