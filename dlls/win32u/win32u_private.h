@@ -2,6 +2,7 @@
  * Unix call wrappers
  *
  * Copyright 2021 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-22: takes the names of what each Windows process owns from win32u_process.h.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31,6 +32,7 @@
 #include "wine/unixlib.h"
 #include "wine/debug.h"
 #include "wine/server.h"
+#include "win32u_process.h"
 
 
 /* clipboard.c */
@@ -111,7 +113,6 @@ extern void update_current_mouse_window( HWND hwnd, INT hittest, POINT pos );
 extern BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset );
 extern BOOL clip_fullscreen_window( HWND hwnd, BOOL reset );
 extern USHORT map_scan_to_kbd_vkey( USHORT scan, HKL layout, UINT *mapped );
-extern void destroy_thread_pointers(void);
 extern BOOL process_pointer_message( MSG *msg, UINT hw_id, const struct hardware_msg_data *msg_data );
 extern void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg );
 extern NTSTATUS send_hardware_input( HWND hwnd, UINT flags, const INPUT *input, LPARAM lparam );
@@ -371,8 +372,6 @@ extern HKEY hkcu_key;
 
 /* driver.c */
 extern const struct user_driver_funcs *user_driver;
-
-extern ULONG_PTR zero_bits;
 
 static inline BOOL set_ntstatus( NTSTATUS status )
 {

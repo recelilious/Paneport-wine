@@ -10,6 +10,7 @@
  * Copyright 1998 Ulrich Weigand
  * Copyright 2001 Eric Pouech
  * Copyright 2002 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the caret and the pointer options of each Windows process apart.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2955,9 +2956,8 @@ INT WINAPI NtUserScheduleDispatchNotification( HWND hwnd )
     return 0;
 }
 
-void destroy_thread_pointers(void)
+void destroy_thread_pointers( struct user_thread_info *thread_info )
 {
-    struct user_thread_info *thread_info = get_user_thread_info();
     struct pointer *pointer, *next;
 
     LIST_FOR_EACH_ENTRY_SAFE( pointer, next, &thread_info->known_pointers, struct pointer, entry )

@@ -2,6 +2,7 @@
  * GDI Device Context functions
  *
  * Copyright 1993 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the DC attributes of each Windows process apart, under a counted lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -42,8 +43,6 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(dc);
 
-static pthread_mutex_t dc_attr_lock = PTHREAD_MUTEX_INITIALIZER;
-
 struct dc_attr_bucket
 {
     struct list entry;
@@ -52,7 +51,8 @@ struct dc_attr_bucket
     DC_ATTR *next_unused;
 };
 
-static struct list dc_attr_buckets = LIST_INIT( dc_attr_buckets );
+#define dc_attr_lock    (get_win32u_process()->dc.attr_lock)
+#define dc_attr_buckets (get_win32u_process()->dc.attr_buckets)
 
 static BOOL DC_DeleteObject( HGDIOBJ handle );
 
@@ -89,7 +89,7 @@ static DC_ATTR *alloc_dc_attr(void)
     struct dc_attr_bucket *bucket;
     DC_ATTR *dc_attr = NULL;
 
-    pthread_mutex_lock( &dc_attr_lock );
+    unix_mutex_lock( &dc_attr_lock );
 
     LIST_FOR_EACH_ENTRY( bucket, &dc_attr_buckets, struct dc_attr_bucket, entry )
     {
@@ -124,7 +124,7 @@ static DC_ATTR *alloc_dc_attr(void)
 
     if (dc_attr) memset( dc_attr, 0, sizeof( *dc_attr ));
 
-    pthread_mutex_unlock( &dc_attr_lock );
+    unix_mutex_unlock( &dc_attr_lock );
 
     return dc_attr;
 }
@@ -134,7 +134,7 @@ static void free_dc_attr( DC_ATTR *dc_attr )
 {
     struct dc_attr_bucket *bucket;
 
-    pthread_mutex_lock( &dc_attr_lock );
+    unix_mutex_lock( &dc_attr_lock );
 
     LIST_FOR_EACH_ENTRY( bucket, &dc_attr_buckets, struct dc_attr_bucket, entry )
     {
@@ -144,7 +144,7 @@ static void free_dc_attr( DC_ATTR *dc_attr )
         break;
     }
 
-    pthread_mutex_unlock( &dc_attr_lock );
+    unix_mutex_unlock( &dc_attr_lock );
 }
 
 

@@ -3,6 +3,7 @@
  *
  * Copyright 1993 Alexandre Julliard
  * Copyright 2022 Jacek Caban
+ * Changed for Paneport on 2026-12-22: links the thread records of a Windows process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -132,9 +133,16 @@ struct user_thread_info
     struct mouse_tracking_info   *mouse_tracking_info;    /* NtUserTrackMouseEvent handling */
     struct opengl_thread_data    *opengl_data;            /* OpenGL private thread data */
     struct list                   known_pointers;         /* list of known pointers */
+    struct list                   entry;                  /* in the process's list of thread records */
 };
 
+/* syscall.c */
 extern struct user_thread_info *get_user_thread_info(void);
+extern void free_user_thread_info( struct user_thread_info *info );
+extern void release_user_thread_info(void);
+
+/* input.c */
+extern void destroy_thread_pointers( struct user_thread_info *info );
 
 struct hook_extra_info
 {
@@ -174,7 +182,6 @@ extern void spy_exit_message( INT flag, HWND hwnd, UINT msg,
                               LRESULT lreturn, WPARAM wparam, LPARAM lparam );
 
 /* class.c */
-extern HINSTANCE user32_module;
 WNDPROC alloc_winproc( WNDPROC func, BOOL ansi );
 DWORD get_class_long( HWND hwnd, INT offset, BOOL ansi );
 ULONG_PTR get_class_long_ptr( HWND hwnd, INT offset, BOOL ansi );

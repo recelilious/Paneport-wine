@@ -5,6 +5,7 @@
  * Copyright 2019 Zhiyi Zhang for CodeWeavers
  * Copyright 2021 Jacek Caban for CodeWeavers
  * Changed for Paneport on 2026-12-13: has the call that reads a gamepad slot of the host's bridge.
+ * Changed for Paneport on 2026-12-22: splits what the session shares from what each Windows process owns, and counts the locks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -7567,18 +7568,13 @@ static void thread_detach(void)
     struct user_thread_info *thread_info = get_user_thread_info();
 
     destroy_thread_windows();
-    destroy_thread_pointers();
     user_driver->pThreadDetach();
-
-    free( thread_info->rawinput );
 
     cleanup_imm_thread();
     cleanup_opengl_thread();
     NtClose( thread_info->server_queue );
     if (thread_info->idle_event) NtClose( thread_info->idle_event );
-    free( thread_info->session_data );
-    free( thread_info->mouse_tracking_info );
-    free( thread_info );
+    release_user_thread_info();
 
     exiting_thread_id = 0;
 }

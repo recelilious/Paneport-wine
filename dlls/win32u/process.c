@@ -1,0 +1,91 @@
+/*
+ * The start and the end of a Windows process in win32u, for Paneport
+ *
+ * Copyright 2026 recelilious and the Paneport contributors
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ *
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+#if 0
+#pragma makedep unix
+#endif
+
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdlib.h>
+
+#include "ntstatus.h"
+#include "windef.h"
+#include "winbase.h"
+#include "winternl.h"
+#include "win32u_private.h"
+#include "ntuser_private.h"
+
+static void init_recursive_mutex( pthread_mutex_t *mutex )
+{
+    pthread_mutexattr_t attr;
+
+    pthread_mutexattr_init( &attr );
+    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+    pthread_mutex_init( mutex, &attr );
+    pthread_mutexattr_destroy( &attr );
+}
+
+
+static void init_once( struct unix_once *once )
+{
+    pthread_mutex_init( &once->mutex, NULL );
+}
+
+
+/***********************************************************************
+ *           __wine_unix_process_init
+ *
+ * Makes the state of a process that loads the library. It holds what must be there before the first
+ * call; init_user does the rest at the process's first use of GDI or USER, as upstream does.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process )
+{
+    struct win32u_process *process;
+
+    if (!(process = calloc( 1, sizeof(*process) ))) return STATUS_NO_MEMORY;
+
+#ifdef _WIN64
+    if (NtCurrentTeb()->WowTebOffset)
+    {
+        SYSTEM_BASIC_INFORMATION info;
+
+        NtQuerySystemInformation( SystemEmulationBasicInformation, &info, sizeof(info), NULL );
+        process->addr_limit = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
+    }
+#endif
+    pthread_mutex_init( &process->threads_lock, NULL );
+    list_init( &process->threads );
+
+    init_once( &process->classes.init_once );
+    init_once( &process->classes.builtin_once );
+    list_init( &process->classes.list );
+    pthread_mutex_init( &process->classes.winprocs_lock, NULL );
+    process->classes.winprocs_used = NTUSER_NB_PROCS;
+
+    init_recursive_mutex( &process->gdi.lock );
+    pthread_mutex_init( &process->dc.attr_lock, NULL );
+    list_init( &process->dc.attr_buckets );
+
+    unix_process->libs[UNIX_PROCESS_WIN32U] = process;
+    return STATUS_SUCCESS;
+}
