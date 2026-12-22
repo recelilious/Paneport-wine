@@ -9,7 +9,7 @@
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
- * Changed for Paneport on 2026-12-22: keeps the state of a process in its record, and points each thread's data and TEB at it.
+ * Changed for Paneport on 2026-12-22: keeps the state of a process in its record, points each thread's data and TEB at it, gives each view of memory the process that owns it, so that a program reaches its own memory and what all processes share, frees the memory of a process of single-process mode that has ended, keeps the range that the host reserved around 0x140000000 for the main images that prefer it, and counts the waits for the lock of the memory.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
  *
  * This library is free software; you can redistribute it and/or
@@ -1634,6 +1634,7 @@ struct jit_image_slot
     size_t  size;       /* size of the image's view */
     size_t  code_size;  /* size of the host pages that hold its native code */
     BOOL    used;       /* whether a view has it now */
+    unsigned int owner; /* and the process of the view then */
 };
 
 static struct jit_pool_region jit_pool[JIT_POOL_MAX_REGIONS];
@@ -2304,6 +2305,7 @@ static struct jit_image_slot *jit_pool_alloc_image( size_t size, const struct st
 
 found:
     slot->used = TRUE;
+    slot->owner = get_process()->unix_process.slot;
     slot->code_size = 0;
     jit_pool_stats.image_bytes += (size_t)count << JIT_POOL_GRANULE_SHIFT;
     if (jit_pool_stats.image_bytes > jit_pool_stats.image_peak_bytes)
@@ -2347,6 +2349,29 @@ static void jit_pool_release_image( void *base, size_t size )
     jit_pool_stats.image_bytes -= min( jit_pool_stats.image_bytes, count << JIT_POOL_GRANULE_SHIFT );
     jit_pool_stats.image_code_bytes -= min( jit_pool_stats.image_code_bytes, slot->code_size );
     slot->used = FALSE;
+}
+
+
+/***********************************************************************
+ *           jit_pool_check_images
+ *
+ * Check that no slot is in use for a process that has no view left. Such a slot would be lost to
+ * its file for good, so it is given back, and the host's log says so.
+ * virtual_mutex must be held by caller.
+ */
+static void jit_pool_check_images( const struct ntdll_process *process )
+{
+    unsigned int i;
+
+    for (i = 0; i < jit_image_slot_count; i++)
+    {
+        const struct jit_image_slot *slot = &jit_image_slots[i];
+
+        if (!slot->used || slot->owner != process->unix_process.slot) continue;
+        paneport_pool_log( TRUE, "jit pool: the slot of an image at %p was still in use when process %04x ended",
+                           slot->base, (unsigned int)process->pid );
+        jit_pool_release_image( slot->base, slot->size );
+    }
 }
 
 
@@ -6232,6 +6257,7 @@ BOOL virtual_reap_process( struct ntdll_process *process, unsigned int max_views
         process->free_tebs = NULL;
         list_init( &process->teb_threads );
         close_session_ranges( owner );
+        jit_pool_check_images( process );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return ret;
