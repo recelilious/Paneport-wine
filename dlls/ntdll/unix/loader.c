@@ -2286,7 +2286,12 @@ BOOL paneport_init_paths( const struct wine_paneport_session *session )
 static int init_paneport_session(void)
 {
 #ifdef RLIMIT_NOFILE
+    struct rlimit rlimit;
+
+    /* the threads of all processes, the server and the host share it */
     set_max_limit( RLIMIT_NOFILE );
+    if (!getrlimit( RLIMIT_NOFILE, &rlimit ))
+        paneport_log( PP_WINE_LOG_INFO, "descriptors: at most %llu", (unsigned long long)rlimit.rlim_cur );
 #endif
     dbg_init_options();
     virtual_init();
