@@ -213,7 +213,7 @@ static void *working_set_limit   = (void *)0x7fff0000;
 
 static void *host_addr_space_limit;  /* top of the host virtual address space */
 
-static struct file_view *arm64ec_view;
+static struct file_view *arm64ec_view;  /* one map for all processes, since they share the addresses */
 
 #if defined(__APPLE__) && defined(__aarch64__)
 /* On Apple Silicon the kernel reserves the low 4GB (including the Windows
@@ -3749,12 +3749,17 @@ static void *get_host_addr_space_limit(void)
 
 /***********************************************************************
  *           is_emulated_code
+ *
+ * Signal handlers call it too, so it takes no lock. The current process decides whether there is
+ * anything to emulate: the code of a native process beside it has no bits in the map either.
  */
 BOOL is_emulated_code( ULONG_PTR ptr )
 {
-    const UINT64 *map = arm64ec_view->base;
+    const struct file_view *view = ReadPointerAcquire( (void *const volatile *)&arm64ec_view );
+    const UINT64 *map;
     ULONG_PTR page = ptr / page_size;
-    if (!is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
+    if (!view || !is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
+    map = view->base;
     return !((map[page / 64] >> (page & 63)) & 1);
 }
 
@@ -3765,17 +3770,19 @@ BOOL is_emulated_code( ULONG_PTR ptr )
 static void alloc_arm64ec_map(void)
 {
     unsigned int status;
+    struct file_view *view;
     SIZE_T size = ((ULONG_PTR)address_space_limit + page_size) >> (page_shift + 3);  /* one bit per page */
 
     size = ROUND_SIZE( 0, size, host_page_mask );
-    status = map_view( &arm64ec_view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+    status = map_view( &view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
     if (status)
     {
         ERR( "failed to allocate ARM64EC map: %08x\n", status );
         if (paneport_mode) paneport_fatal( "the ARM64EC code map could not be allocated" );
         exit(1);
     }
-    if (peb) peb->EcCodeBitMap = arm64ec_view->base;
+    share_view( view );
+    InterlockedExchangePointer( (void **)&arm64ec_view, view );
 }
 
 
@@ -3794,6 +3801,8 @@ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
     if (size <= offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer )) return;
     if (!cfg->CHPEMetadataPointer) return;
     if (!arm64ec_view) alloc_arm64ec_map();
+    /* the process may have got its PEB before it, or another process, made the map */
+    if (peb && !peb->EcCodeBitMap) peb->EcCodeBitMap = arm64ec_view->base;
     commit_arm64ec_map( view );
     metadata = (void *)(base + (cfg->CHPEMetadataPointer - nt->OptionalHeader.ImageBase));
     *entry_point = redirect_arm64ec_rva( base, nt->OptionalHeader.AddressOfEntryPoint, metadata );
