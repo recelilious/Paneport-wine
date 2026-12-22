@@ -3,7 +3,7 @@
  *
  * Copyright 2005 Juan Lang
  * Copyright 2008 Henri Verbeet
- * Changed for Paneport on 2026-12-22: brought back from the parent of 441ef40813cc for today's interface, iOS, own certificates and ALPN.
+ * Changed for Paneport on 2026-12-22: brought back from the parent of 441ef40813cc for today's interface, iOS, own certificates and a client's ALPN.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -77,8 +77,7 @@ struct mac_session
     struct schan_buffers out;
     BYTE *pending;               /* what Secure Transport wrote while the program gave no room for it */
     SIZE_T pending_size;
-    CFArrayRef protocols;        /* the program's application protocols, best first */
-    CFStringRef selected;        /* the one that a server chose */
+    BOOL protocols;              /* whether the client offers application protocols */
     CFArrayRef peer_chain;
 };
 
@@ -217,8 +216,6 @@ static NTSTATUS schan_get_enabled_protocols( void *args )
 static void free_session(struct mac_session *s)
 {
     if (s->context) CFRelease( s->context );
-    if (s->protocols) CFRelease( s->protocols );
-    if (s->selected) CFRelease( s->selected );
     if (s->peer_chain) CFRelease( s->peer_chain );
     pthread_mutex_destroy( &s->mutex );
     free( s->pending );
@@ -295,25 +292,6 @@ static NTSTATUS schan_set_session_target( void *args )
     return STATUS_SUCCESS;
 }
 
-/* A server takes the first of its protocols that the client offers. Without a common one it names none. */
-static void select_protocol(struct mac_session *s)
-{
-    CFArrayRef offered = NULL, answer;
-    CFIndex i;
-
-    if (!s->protocols || SSLCopyALPNProtocols( s->context, &offered ) || !offered) return;
-    for (i = 0; i < CFArrayGetCount( s->protocols ) && !s->selected; i++)
-    {
-        const void *protocol = CFArrayGetValueAtIndex( s->protocols, i );
-
-        if (!CFArrayContainsValue( offered, CFRangeMake( 0, CFArrayGetCount( offered ) ), protocol )) continue;
-        if (!(answer = CFArrayCreate( NULL, &protocol, 1, &kCFTypeArrayCallBacks ))) break;
-        if (!SSLSetALPNProtocols( s->context, answer )) s->selected = CFRetain( protocol );
-        CFRelease( answer );
-    }
-    CFRelease( offered );
-}
-
 static NTSTATUS schan_handshake( void *args )
 {
     const struct handshake_params *params = args;
@@ -337,12 +315,8 @@ static NTSTATUS schan_handshake( void *args )
     }
     else
     {
-        for (;;)
-        {
-            err = SSLHandshake( s->context );
-            if (err == errSSLClientHelloReceived) select_protocol( s );
-            else if (err != errSSLPeerAuthCompleted) break;
-        }
+        do err = SSLHandshake( s->context );
+        while (err == errSSLPeerAuthCompleted);
 
         if (!err) status = SEC_E_OK;
         else if (err == errSSLWouldBlock) status = SEC_I_CONTINUE_NEEDED;
@@ -438,7 +412,10 @@ static const struct cipher_suite *get_cipher_suite(struct mac_session *s)
     OSStatus status;
     unsigned int i;
 
-    if ((status = SSLGetNegotiatedCipher( s->context, &suite )))
+    pthread_mutex_lock( &s->mutex );
+    status = SSLGetNegotiatedCipher( s->context, &suite );
+    pthread_mutex_unlock( &s->mutex );
+    if (status)
     {
         WARN( "SSLGetNegotiatedCipher failed: %d\n", (int)status );
         return NULL;
@@ -454,7 +431,9 @@ static DWORD get_protocol(struct mac_session *s, DWORD *version)
     SSLProtocol protocol;
     DWORD flags;
 
+    pthread_mutex_lock( &s->mutex );
     if (SSLGetNegotiatedProtocolVersion( s->context, &protocol )) protocol = kSSLProtocolUnknown;
+    pthread_mutex_unlock( &s->mutex );
     switch (protocol)
     {
     case kTLSProtocol1:  *version = 0x301; flags = SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_0_SERVER; break;
@@ -742,6 +721,11 @@ static NTSTATUS schan_set_application_protocols( void *args )
     CFMutableArrayRef protocols;
     OSStatus status;
 
+    if (s->server)
+    {
+        FIXME( "Secure Transport does not read a client's application protocols\n" );
+        return STATUS_NOT_SUPPORTED;
+    }
     if (sizeof(extension_len) + sizeof(extension) + sizeof(list_len) > params->buflen) return STATUS_INVALID_PARAMETER;
     offset += sizeof(extension_len);
     memcpy( &extension, params->buffer + offset, sizeof(extension) );
@@ -762,13 +746,10 @@ static NTSTATUS schan_set_application_protocols( void *args )
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* A server answers with one protocol, once it has seen the client's. */
-    if (s->server) status = SSLSetSessionOption( s->context, kSSLSessionOptionBreakOnClientHello, true );
-    else status = SSLSetALPNProtocols( s->context, protocols );
+    status = SSLSetALPNProtocols( s->context, protocols );
+    CFRelease( protocols );
     if (status) WARN( "failed to set the application protocols: %d\n", (int)status );
-
-    if (s->protocols) CFRelease( s->protocols );
-    s->protocols = protocols;
+    s->protocols = !status;
     return STATUS_SUCCESS;
 }
 
@@ -777,13 +758,14 @@ static NTSTATUS schan_get_application_protocol( void *args )
     const struct get_application_protocol_params *params = args;
     struct mac_session *s = session_from_handle( params->session );
     SecPkgContext_ApplicationProtocol *protocol = params->protocol;
-    CFStringRef selected = s->selected;
+    CFStringRef selected = NULL;
     CFArrayRef answer = NULL;
     CFIndex size = 0;
 
     memset( protocol, 0, sizeof(*protocol) );
     if (!s->protocols) return SEC_E_OK;
-    if (!s->server && !SSLCopyALPNProtocols( s->context, &answer ) && answer && CFArrayGetCount( answer ) == 1)
+    pthread_mutex_lock( &s->mutex );
+    if (!SSLCopyALPNProtocols( s->context, &answer ) && answer && CFArrayGetCount( answer ) == 1)
         selected = CFArrayGetValueAtIndex( answer, 0 );
     if (selected && CFStringGetBytes( selected, CFRangeMake( 0, CFStringGetLength( selected ) ), kCFStringEncodingASCII,
                                       0, false, protocol->ProtocolId, sizeof(protocol->ProtocolId), &size ) &&
@@ -795,6 +777,7 @@ static NTSTATUS schan_get_application_protocol( void *args )
         TRACE( "returning %s\n", wine_dbgstr_an( (const char *)protocol->ProtocolId, size ) );
     }
     if (answer) CFRelease( answer );
+    pthread_mutex_unlock( &s->mutex );
     return SEC_E_OK;
 }
 
