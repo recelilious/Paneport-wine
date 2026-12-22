@@ -1,6 +1,7 @@
 # Changed for Paneport on 2026-11-23: builds the Unix side of single-process mode, unix/paneport.c.
 # Changed for Paneport on 2026-12-21: builds the lookup cache of the Unix side, unix/lookup_cache.c.
 # Changed for Paneport on 2026-12-22: builds the records of the processes, unix/unix_process.c.
+# Changed for Paneport on 2026-12-22: builds the Steam token for the Dock host, steam_token.c and unix/steam_token.c.
 EXTRADEFS = -D_NTSYSTEM_ -D_ACRTIMP= -DWINBASEAPI=
 MODULE    = ntdll.dll
 UNIXLIB   = ntdll.so
@@ -47,6 +48,7 @@ SOURCES = \
 	signal_arm64ec.c \
 	signal_i386.c \
 	signal_x86_64.c \
+	steam_token.c \
 	string.c \
 	sync.c \
 	thread.c \
@@ -70,6 +72,7 @@ SOURCES = \
 	unix/signal_i386.c \
 	unix/signal_x86_64.c \
 	unix/socket.c \
+	unix/steam_token.c \
 	unix/sync.c \
 	unix/syscall.c \
 	unix/system.c \

@@ -12,6 +12,8 @@
  * Changed for Paneport on 2026-12-18: counts the flushes of the instruction cache that NtFlushInstructionCache made and the bytes that they covered.
  * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
  * Changed for Paneport on 2026-12-22: declares the record of a Windows process, which holds what upstream keeps in globals for the one process, points each thread's data and TEB at it, counts the locks that a thread holds, and declares the start and the end of the processes of single-process mode.
+ * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
+ * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_paneport_take_steam_token.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -750,6 +752,8 @@ extern NTSTATUS unixcall_get_current_teb( void *args );
 extern NTSTATUS unixcall_jit_write_protect( void *args );
 extern NTSTATUS unixcall_jit_get_write_address( void *args );
 extern NTSTATUS unixcall_jit_get_code_limit( void *args );
+extern NTSTATUS unixcall_code_watch( void *args );
+extern NTSTATUS unixcall_paneport_take_steam_token( void *args );
 #ifdef _WIN64
 extern NTSTATUS wow64_wine_dbg_write( void *args );
 extern NTSTATUS wow64_wine_server_call( void *args );

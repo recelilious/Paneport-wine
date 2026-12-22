@@ -4,6 +4,8 @@
 #Zw one too.
 #Changed for Paneport on 2026-11-15: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, and adds __wine_jit_write_protect.
 #Changed for Paneport on 2026-11-28: adds __wine_jit_get_write_address and __wine_jit_get_code_limit.
+#Changed for Paneport on 2026-12-22: adds __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
+#Changed for Paneport on 2026-12-22: adds __wine_paneport_take_steam_token.
 
 @ stdcall A_SHAFinal(ptr ptr)
 @ stdcall A_SHAInit(ptr)
@@ -1795,3 +1797,7 @@
 @ cdecl -norelay -arch=arm64,arm64ec __wine_jit_write_protect(long)
 @ cdecl -norelay -arch=arm64,arm64ec __wine_jit_get_write_address(ptr long ptr)
 @ cdecl -norelay -arch=arm64,arm64ec __wine_jit_get_code_limit(ptr)
+@ cdecl -norelay -arch=arm64,arm64ec __wine_watch_code(ptr ptr)
+@ cdecl -norelay -arch=arm64,arm64ec __wine_unwatch_code(ptr long)
+@ cdecl -norelay -arch=arm64,arm64ec __wine_get_lost_code_watch(ptr ptr)
+@ cdecl -norelay -arch=win64 __wine_paneport_take_steam_token(ptr long ptr)

@@ -4,6 +4,8 @@
  * Copyright (C) 2020 Alexandre Julliard
  * Changed for Paneport on 2026-11-15: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, and adds __wine_jit_write_protect.
  * Changed for Paneport on 2026-11-28: adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
+ * Changed for Paneport on 2026-12-22: adds the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
+ * Changed for Paneport on 2026-12-22: adds the Unix call of __wine_paneport_take_steam_token.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -100,6 +102,27 @@ struct jit_get_code_limit_params
     SIZE_T *limit;
 };
 
+enum code_watch_op
+{
+    CODE_WATCH_SET,
+    CODE_WATCH_CLEAR,
+    CODE_WATCH_GET_LOST,
+};
+
+struct code_watch_params
+{
+    enum code_watch_op op;
+    void             **addr;
+    SIZE_T            *size;
+};
+
+struct paneport_take_steam_token_params
+{
+    void  *buffer;
+    ULONG  capacity;
+    ULONG *size;
+};
+
 enum ntdll_unix_funcs
 {
     unix_load_so_dll,
@@ -116,6 +139,8 @@ enum ntdll_unix_funcs
     unix_jit_write_protect,
     unix_jit_get_write_address,
     unix_jit_get_code_limit,
+    unix_code_watch,
+    unix_paneport_take_steam_token,
 };
 
 extern unixlib_handle_t __wine_unixlib_handle;
