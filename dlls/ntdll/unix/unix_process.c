@@ -1406,7 +1406,8 @@ void paneport_wait_for_reaper(void)
             if (ReadAcquire( &slot->state ) == WINE_PANEPORT_PROCESS_EXITED) ending = TRUE;
         }
         mutex_unlock( &process_slots_mutex );
-        if (!ending || get_milliseconds() >= end) return;
+        /* a thread that has been ended would wait for its own process, and the stop for it */
+        if (!ending || get_milliseconds() >= end || is_thread_killed( get_thread_data() )) return;
         usleep( 2000 );
     }
 }
