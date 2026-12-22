@@ -592,9 +592,9 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
     {
         if (!(pid = fork()))  /* grandchild */
         {
-            close( fd[0] );
+            const PEB *peb = get_process()->peb_ptr;
 
-            PEB *peb = get_process()->peb_ptr;
+            close( fd[0] );
 
             if ((peb && peb->ProcessParameters &&
                  params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
