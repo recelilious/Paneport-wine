@@ -146,7 +146,7 @@ static struct opengl_context *get_current_context( TEB *teb, struct opengl_drawa
     return context;
 }
 
-static void unmap_vk_buffer( struct buffer *buffer )
+static VkResult unmap_vk_memory( struct buffer *buffer )
 {
     VkMemoryUnmapInfoKHR unmap_info =
     {
@@ -154,9 +154,13 @@ static void unmap_vk_buffer( struct buffer *buffer )
         .memory = buffer->vk_memory,
         .flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT,
     };
-    VkResult vr;
 
-    vr = buffer->vk_device->p_vkUnmapMemory2KHR( buffer->vk_device->vk_device, &unmap_info );
+    return buffer->vk_device->p_vkUnmapMemory2KHR( buffer->vk_device->vk_device, &unmap_info );
+}
+
+static void unmap_vk_buffer( struct buffer *buffer )
+{
+    VkResult vr = unmap_vk_memory( buffer );
     if (vr) ERR( "VkMemoryUnmapInfoKHR failed: %x\n", vr);
 }
 
@@ -174,6 +178,25 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *process )
     rb_init( &state->buffers.map, compare_buffer_name );
     process->libs[UNIX_PROCESS_OPENGL] = state;
     return STATUS_SUCCESS;
+}
+
+/* Frees the buffers of a process that has ended, on a thread that belongs to none, which must not write
+ * to the debug log. The memory in the process's views goes with the views, so a mapping there gives
+ * way to reserved pages, as unmap_vk_buffer leaves them: another thread's memory must not land there. */
+static void free_process_buffers( struct opengl_process *process )
+{
+    struct buffer *buffer;
+    void *next;
+
+    RB_FOR_EACH_ENTRY_DESTRUCTOR( buffer, next, &process->buffers.map, struct buffer, entry )
+    {
+        if (buffer->vk_memory)
+        {
+            if (buffer->map_ptr) unmap_vk_memory( buffer );
+            buffer->vk_device->p_vkFreeMemory( buffer->vk_device->vk_device, buffer->vk_memory, NULL );
+        }
+        free( buffer );
+    }
 }
 
 /* from here on, for the threads of a process */
@@ -521,6 +544,26 @@ static void release_vk_devices( struct opengl_process *process )
         vk_instance = NULL;
     }
     vk_funcs = NULL;
+}
+
+/***********************************************************************
+ *           __wine_unix_process_reap
+ *
+ * A process that ends does not detach from the library. What it shows is win32u's, and what a thread of
+ * it waits for in the host's OpenGL ends by itself, so all is left to the time after its last thread.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *process, enum unix_process_reap step )
+{
+    struct opengl_process *state = process->libs[UNIX_PROCESS_OPENGL];
+
+    if (!state || step != UNIX_PROCESS_REAP_FREE) return 1;
+    if (!unix_mutex_trylock( &vk_lock )) return 0;
+    free_process_buffers( state );
+    release_vk_devices( state );
+    unix_mutex_unlock( &vk_lock );
+    process->libs[UNIX_PROCESS_OPENGL] = NULL;
+    free( state );
+    return 1;
 }
 
 static void init_client_context( TEB *teb, struct opengl_client_context *client, const struct opengl_context *ctx )
