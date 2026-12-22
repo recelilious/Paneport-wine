@@ -65,6 +65,8 @@ struct iosdrv_process
     struct list mode_entry;      /* in the list of the processes that set a display mode (display.c) */
     UINT        mode_ratio;      /* the last mode that it set, as the driver keeps the current one */
     UINT        mode_frequency;
+    SIZE        old_size;        /* the monitor's old size, while a thread of it tells the windows of
+                                  * a change, else 0 (event.c) */
 };
 
 /* messages that the driver posts to its windows */
@@ -109,7 +111,7 @@ extern BOOL iosdrv_process_ended( const struct iosdrv_process *process );
 
 /* display.c */
 extern BOOL iosdrv_init_display(void);
-extern BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation );
+extern BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation, SIZE *unfinished );
 extern void iosdrv_end_display( struct iosdrv_process *process );
 extern BOOL iosdrv_active_wanted(void);
 extern void iosdrv_compose_later(void);  /* lock held */
