@@ -1662,10 +1662,11 @@ static void unix_timer_loop(void *args)
     NtQueryPerformanceCounter(&last, NULL);
     next.QuadPart = last.QuadPart + stream->period;
 
-    while(!stream->please_quit){
+    /* a thread that has been ended gets no delay any more, and would run this loop without a rest */
+    while(!stream->please_quit && !__wine_unix_thread_killed()){
         NtSetEvent(stream->event, NULL);
         if(stream->output) output_check();
-        NtDelayExecution(FALSE, &delay);
+        if(NtDelayExecution(FALSE, &delay)) break;
         NtQueryPerformanceCounter(&last, NULL);
 
         adjust = next.QuadPart - last.QuadPart;
