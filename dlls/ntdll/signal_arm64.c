@@ -4,6 +4,7 @@
  * Copyright 2010-2013 André Hentschel
  * Changed for Paneport on 2026-11-15 and 2026-11-16: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, without its use of TPIDR_EL0.
  * Changed for Paneport on 2026-11-27: takes the TEB from the thread's TSD instead of x18.
+ * Changed for Paneport on 2026-12-22: a frame that unwinds to itself ends the walk as an invalid frame.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -114,7 +115,7 @@ __ASM_GLOBAL_FUNC( RtlCaptureContext,
 static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT *dispatch, CONTEXT *context )
 {
     DISPATCHER_CONTEXT_NONVOLREG_ARM64 *nonvol_regs;
-    DWORD64 pc = context->Pc;
+    DWORD64 pc = context->Pc, sp = context->Sp;
     int i;
 
     dispatch->ScopeIndex = 0;
@@ -135,6 +136,14 @@ static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT *dispatch, CONTEX
         WARN( "exception data not found for pc %p, lr %p\n", (void *)pc, (void *)context->Lr );
         return STATUS_INVALID_DISPOSITION;
     }
+
+    /* Paneport: code without unwind data, such as the emulator's generated code, counts as a leaf
+     * function, which returns to lr with the same stack. If it made a call, lr is the address that
+     * the walk is already at, and the walk would stay there for ever. The callers end it at this
+     * frame as they do at one outside the stacks. An error status would not end it, since its
+     * exception is raised on the same stack. */
+    if (dispatch->ControlPcIsUnwound && context->Pc == dispatch->ControlPc && context->Sp == sp)
+        dispatch->EstablisherFrame = ~(ULONG_PTR)0;
     return STATUS_SUCCESS;
 }
 

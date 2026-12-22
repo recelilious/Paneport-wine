@@ -393,8 +393,8 @@ NTSTATUS unix_midi_init(void *args)
     CFStringRef name = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("wineMIDIClient.%d"), getpid());
     struct midi_init_params *params = args;
     struct midi_process *midi;
+    UINT i, dest_count, src_count;
     OSStatus sc;
-    UINT i;
 
     if (!get_audio_process())
     {
@@ -417,13 +417,16 @@ NTSTATUS unix_midi_init(void *args)
         return STATUS_SUCCESS;
     }
 
-    num_dests = MAX_MIDI_SYNTHS + MIDIGetNumberOfDestinations();
-    num_srcs = MIDIGetNumberOfSources();
+    dest_count = MAX_MIDI_SYNTHS + MIDIGetNumberOfDestinations();
+    src_count = MIDIGetNumberOfSources();
 
-    TRACE("num_dests %d num_srcs %d\n", num_dests, num_srcs);
+    TRACE("num_dests %d num_srcs %d\n", dest_count, src_count);
 
-    dests = calloc(num_dests, sizeof(*dests));
-    srcs = calloc(num_srcs, sizeof(*srcs));
+    /* the end of the process goes by the counts, and may come between any two of these */
+    dests = calloc(dest_count, sizeof(*dests));
+    srcs = calloc(src_count, sizeof(*srcs));
+    num_dests = dest_count;
+    num_srcs = src_count;
 
     if (num_srcs > 0)
     {
@@ -512,19 +515,21 @@ NTSTATUS unix_midi_init(void *args)
 
 NTSTATUS unix_midi_release(void *args)
 {
+    MIDIClientRef client = midi_client;
+    void *old_dests = dests, *old_srcs = srcs;
+
     /* stop the notify_wait thread */
     notify_post(get_midi_process(), NULL);
 
-    if (midi_client) MIDIClientDispose(midi_client); /* MIDIClientDispose will close all ports */
-
-    free(srcs);
-    free(dests);
-
-    /* the end of the process looks at these too */
+    /* the end of the process looks at these too, and may come at any time: what goes is forgotten first */
     midi_client = 0;
+    if (client) MIDIClientDispose(client); /* MIDIClientDispose will close all ports */
+
     num_dests = num_srcs = 0;
     dests = NULL;
     srcs = NULL;
+    free(old_srcs);
+    free(old_dests);
 
     return STATUS_SUCCESS;
 }

@@ -2,6 +2,7 @@
  * i386 signal handling routines
  *
  * Copyright 1999 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: finds the entry points of the PE ntdll in the record of the process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
