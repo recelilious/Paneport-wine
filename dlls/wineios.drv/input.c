@@ -311,9 +311,9 @@ static BOOL drain_input(void)
  * during the drain is seen by the next call. Only one thread drains; the others leave a note and
  * go on, since a thread that waited for the mutex could be the one that must run a hook for the
  * drain's own thread, or the same thread again. The owner looks at the note after it unlocked, so
- * that a note left while it ended is never lost. It still has the signals blocked then: thread
- * control ends a thread with a signal, and one that was ended before the look would leave the note
- * to nobody.
+ * that a note left while it ended is never lost. It still has the signals blocked then, and counts
+ * one lock more: thread control ends a thread with a signal, a killed thread also leaves where it
+ * gives its last lock back, and one that ended before the look would leave the note to nobody.
  *
  * The cursor's layer follows last and without input_mutex, since a present can hold iosdrv_mutex
  * for long, and the keys must not wait for that.
@@ -327,12 +327,14 @@ void iosdrv_process_input(void)
 
     __atomic_store_n( &drain_wanted, 1, __ATOMIC_SEQ_CST );
     iosdrv_block_signals( &old_set );
+    __wine_unix_lock_enter();
     do
     {
-        if (pthread_mutex_trylock( &input_mutex )) break;
+        if (!unix_mutex_trylock( &input_mutex )) break;
         while (__atomic_exchange_n( &drain_wanted, 0, __ATOMIC_SEQ_CST )) mouse |= drain_input();
-        pthread_mutex_unlock( &input_mutex );
+        unix_mutex_unlock( &input_mutex );
     } while (__atomic_load_n( &drain_wanted, __ATOMIC_SEQ_CST ));
+    __wine_unix_lock_leave();
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 
     if (mouse) iosdrv_update_cursor_position( TRUE );

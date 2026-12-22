@@ -46,6 +46,7 @@
 #include "wine/debug.h"
 #include "wine/gdi_driver.h"
 #include "wine/server.h"
+#include "wine/unix_process.h"
 #include "unixlib.h"
 
 /* messages that the driver posts to its windows */
@@ -70,7 +71,9 @@ enum iosdrv_window_messages
 extern pthread_mutex_t iosdrv_mutex;
 
 /* Every thread takes the lock with these. Thread control ends and suspends a guest thread through
- * a signal, which they block while the thread holds the lock: the host's main thread waits for it. */
+ * a signal, which they block while the thread holds the lock: the host's main thread waits for it.
+ * They count the lock as wine/unix_process.h says, so that a thread of a process that ends does not
+ * leave with it: every process of the session needs it. A thread of the host is not counted. */
 extern void iosdrv_lock(void);
 extern BOOL iosdrv_trylock(void);
 extern void iosdrv_unlock(void);

@@ -59,7 +59,7 @@ static struct list threads = LIST_INIT( threads );  /* guarded by threads_mutex 
 static pthread_mutex_t threads_mutex = PTHREAD_MUTEX_INITIALIZER;
 static sigset_t threads_set;  /* the mask of the thread that holds the lock, guarded by it */
 static pthread_key_t thread_data_key;
-static pthread_once_t thread_data_once = PTHREAD_ONCE_INIT;
+static struct unix_once thread_data_once = UNIX_ONCE_INIT;
 
 /* Thread control ends and suspends a guest thread with a signal, which must not come while it
  * holds the lock: the host's main thread takes it too. */
@@ -68,7 +68,7 @@ static void threads_lock(void)
     sigset_t old_set;
 
     iosdrv_block_signals( &old_set );
-    pthread_mutex_lock( &threads_mutex );
+    unix_mutex_lock( &threads_mutex );
     threads_set = old_set;
 }
 
@@ -76,18 +76,18 @@ static void threads_unlock(void)
 {
     sigset_t old_set = threads_set;
 
-    pthread_mutex_unlock( &threads_mutex );
+    unix_mutex_unlock( &threads_mutex );
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 }
 
-static void create_thread_data_key(void)
+static int create_thread_data_key(void)
 {
-    pthread_key_create( &thread_data_key, NULL );
+    return !pthread_key_create( &thread_data_key, NULL );
 }
 
 static struct thread_data *get_thread_data(void)
 {
-    pthread_once( &thread_data_once, create_thread_data_key );
+    if (!unix_once( &thread_data_once, create_thread_data_key )) return NULL;
     return pthread_getspecific( thread_data_key );
 }
 
@@ -116,6 +116,7 @@ BOOL iosdrv_init_thread(void)
     int i, fds[2];
 
     if (data) return TRUE;
+    if (!unix_once( &thread_data_once, create_thread_data_key )) return FALSE;
     if (!(data = malloc( sizeof(*data) ))) return FALSE;
     if (pipe( fds ))
     {
@@ -148,9 +149,14 @@ BOOL iosdrv_init_thread(void)
     list_add_tail( &threads, &data->entry );
     threads_unlock();
 
-    /* the host sends one event per press, so the server makes the repeats of a held key */
-    if (!InterlockedExchange( &repeat_set, 1 ))
+    /* the host sends one event per press, so the server makes the repeats of a held key, for the
+     * windows of every process. The note comes last, since the thread can end in the call: another
+     * one then makes it, and a second call changes nothing. */
+    if (!ReadNoFence( &repeat_set ))
+    {
         NtUserCallOneParam( TRUE, NtUserCallOneParam_SetKeyboardAutoRepeat );
+        InterlockedExchange( &repeat_set, 1 );
+    }
 
     /* the host wakes the threads once per drain, and may have done so while none had a pipe */
     (void)!write( data->write_fd, "", 1 );

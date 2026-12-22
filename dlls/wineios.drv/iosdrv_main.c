@@ -55,7 +55,7 @@ void iosdrv_lock(void)
     sigset_t old_set;
 
     iosdrv_block_signals( &old_set );
-    pthread_mutex_lock( &iosdrv_mutex );
+    unix_mutex_lock( &iosdrv_mutex );
     lock_set = old_set;
 }
 
@@ -65,7 +65,7 @@ BOOL iosdrv_trylock(void)
     sigset_t old_set;
 
     iosdrv_block_signals( &old_set );
-    if (pthread_mutex_trylock( &iosdrv_mutex ))
+    if (!unix_mutex_trylock( &iosdrv_mutex ))
     {
         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
         return FALSE;
@@ -78,11 +78,12 @@ void iosdrv_unlock(void)
 {
     sigset_t old_set = lock_set;
 
-    pthread_mutex_unlock( &iosdrv_mutex );
+    unix_mutex_unlock( &iosdrv_mutex );
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 }
 
-/* Waits for a condition with the lock held, which other threads take meanwhile. */
+/* Waits for a condition with the lock held, which other threads take meanwhile. It stays counted for
+ * this thread, which has it again afterwards. */
 int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline )
 {
     sigset_t old_set = lock_set;
