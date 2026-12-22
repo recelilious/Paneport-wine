@@ -3,6 +3,7 @@
  *
  * Copyright (C) 1999 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: creates temporary files relative to the directory's fd instead of changing the current directory.
+ * Changed for Paneport on 2026-12-22: in a 32-bit process, compares the base of a 32-bit image with the low half of its host address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1683,7 +1684,10 @@ DECL_HANDLER(map_image_view)
                 current->process->machine = req->machine;
         }
 
-        if (view->base != (mapping->image.map_addr ? mapping->image.map_addr : mapping->image.base) + req->offset)
+        /* the client may have the addresses of a 32-bit process in a window at a multiple of 4 GiB */
+        if ((is_machine_64bit( mapping->image.machine ) || is_machine_64bit( current->process->machine )
+             ? view->base : (unsigned int)view->base) !=
+            (mapping->image.map_addr ? mapping->image.map_addr : mapping->image.base) + req->offset)
             set_error( STATUS_IMAGE_NOT_AT_BASE );
         if (req->machine != current->process->machine)
         {

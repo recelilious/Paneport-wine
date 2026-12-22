@@ -2,6 +2,7 @@
  * Definitions for Wine Unix libraries
  *
  * Copyright (C) 2021 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: includes wine/wow64window.h, so that the Unix libraries' calls for 32-bit processes know the window.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31,6 +32,9 @@ typedef UINT64 unixlib_handle_t;
 typedef UINT64 unixlib_module_t;
 
 #ifdef WINE_UNIX_LIB
+
+/* the thunks of the Unix libraries for 32-bit processes convert pointers with ULongToPtr */
+#include <wine/wow64window.h>
 
 typedef NTSTATUS (*unixlib_entry_t)( void *args );
 

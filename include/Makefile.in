@@ -1,6 +1,7 @@
 # Changed for Paneport on 2026-11-23: lists the headers of single-process mode, wine/paneport.h and wine/server_paneport.h.
 # Changed for Paneport on 2026-12-03: lists wine/unix_paneport.h, which the display driver and win32u use.
 # Changed for Paneport on 2026-12-22: lists wine/unix_process.h, which every Unix library with state of a process uses.
+# Changed for Paneport on 2026-12-22: lists wine/wow64window.h, the window of a 32-bit process.
 SOURCES = \
 	accctrl.h \
 	access.idl \
@@ -1168,6 +1169,7 @@ SOURCES = \
 	wine/wingdi16.h \
 	wine/winnet16.h \
 	wine/winuser16.h \
+	wine/wow64window.h \
 	winerror.h \
 	winevt.h \
 	wingdi.h \

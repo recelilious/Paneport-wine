@@ -2,6 +2,7 @@
  * WoW64 process (and thread) functions
  *
  * Copyright 2021 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: takes the image name and the group affinity of a new process's attributes as pointers of the 32-bit process, in its window.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -162,7 +163,7 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const 
                 UNICODE_STRING path;
 
                 path.Length = ret->Attributes[i].Size;
-                path.Buffer = ret->Attributes[i].ValuePtr;
+                path.Buffer = ret->Attributes[i].ValuePtr = ULongToPtr( attr32->Attributes[i].Value );
                 InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
                 if (get_file_redirect( &attr ))
                 {
@@ -203,7 +204,7 @@ static PS_ATTRIBUTE_LIST *ps_attributes_32to64( PS_ATTRIBUTE_LIST **attr, const 
             break;
         case PS_ATTRIBUTE_GROUP_AFFINITY:
             {
-                GROUP_AFFINITY32 *aff32 = ret->Attributes[i].ValuePtr;
+                GROUP_AFFINITY32 *aff32 = ULongToPtr( attr32->Attributes[i].Value );
                 GROUP_AFFINITY *aff64;
                 ret->Attributes[i].Size     = sizeof(GROUP_AFFINITY);
                 ret->Attributes[i].ValuePtr = Wow64AllocateTemp( ret->Attributes[i].Size );

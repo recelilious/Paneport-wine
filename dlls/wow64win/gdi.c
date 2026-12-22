@@ -2,6 +2,7 @@
  * WoW64 GDI functions
  *
  * Copyright 2021 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-22: translates the pointer to the bitmap of a pen with a DIB pattern.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1716,7 +1717,8 @@ NTSTATUS WINAPI wow64_NtGdiExtCreatePen( UINT *args )
     ULONG brush_style = get_ulong( &args );
     ULONG color = get_ulong( &args );
     ULONG_PTR client_hatch = get_ulong( &args );
-    ULONG_PTR hatch = get_ulong( &args );
+    ULONG hatch32 = get_ulong( &args );
+    ULONG_PTR hatch = brush_style == BS_DIBPATTERNPT ? (ULONG_PTR)ULongToPtr( hatch32 ) : hatch32;
     DWORD style_count = get_ulong( &args );
     const DWORD *style_bits = get_ptr( &args );
     ULONG dib_size = get_ulong( &args );

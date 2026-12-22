@@ -134,6 +134,28 @@ void paneport_pool_log( BOOL error, const char *format, ... )
 
 
 /***********************************************************************
+ *           paneport_window_log
+ *
+ * Hands a line about the addresses of a 32-bit program to the host's log, as an error when the
+ * program cannot start, and as information otherwise. Never in a signal handler. Leaves errno as
+ * it was.
+ */
+void paneport_window_log( BOOL error, const char *format, ... )
+{
+    char buffer[512];
+    va_list args;
+    int saved_errno = errno;
+
+    if (!bridge) return;
+    va_start( args, format );
+    vsnprintf( buffer, sizeof(buffer), format, args );
+    va_end( args );
+    bridge->log( error ? PP_WINE_LOG_ERROR : PP_WINE_LOG_INFO, buffer );
+    errno = saved_errno;
+}
+
+
+/***********************************************************************
  *           paneport_fatal
  *
  * Ends the app after a failure that the session cannot survive, since single-process mode
@@ -1126,6 +1148,36 @@ BOOL paneport_take_slowpath( struct thread_data *data )
 
 
 /***********************************************************************
+ *           paneport_add_guest_reservation
+ *
+ * Registers the window of a 32-bit process with the host, so that a fault inside it takes the
+ * guest path on any thread, also on one that carries no mark. Returns whether the host has it.
+ */
+BOOL paneport_add_guest_reservation( ULONG_PTR base, ULONG_PTR size, ULONG64 *handle )
+{
+    uint64_t value;
+    int32_t ret = bridge->add_reservation( base, size, &value );
+
+    if (ret)
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "wow64 window: the host refused the guest reservation (%d)", ret );
+        return FALSE;
+    }
+    *handle = value;
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           paneport_remove_guest_reservation
+ */
+void paneport_remove_guest_reservation( ULONG64 handle )
+{
+    bridge->remove_reservation( handle );
+}
+
+
+/***********************************************************************
  *           paneport_set_guest_fault_handler
  */
 int paneport_set_guest_fault_handler( pp_guest_fault_handler_t handler )
@@ -2042,7 +2094,8 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         host_bridge->version < PP_WINE_BRIDGE_VERSION)
         return PP_WINE_E_INVALID_ARGUMENT;
     if (!session || session->struct_size < WINE_PANEPORT_SESSION_SIZE_V2 ||
-        session->architecture != WINE_PANEPORT_ARCH_X86_64 ||
+        (session->architecture != WINE_PANEPORT_ARCH_X86_64 &&
+         session->architecture != WINE_PANEPORT_ARCH_I386) ||
         !session->prefix_folder || session->prefix_folder[0] != '/')
         return PP_WINE_E_INVALID_ARGUMENT;
 
