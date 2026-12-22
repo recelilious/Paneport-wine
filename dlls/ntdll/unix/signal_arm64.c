@@ -5,7 +5,7 @@
  * Changed for Paneport on 2026-11-15, 2026-11-16 and 2026-11-22: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, takes the TEB from x18 again instead of TPIDR_EL0, and keeps Wine 11.20's prologues of the syscall and Unix call dispatchers, without the request's global variables.
  * Changed for Paneport on 2026-11-23: in single-process mode, takes faults from the host's signal dispatcher and delivers thread control through SIGUSR2.
  * Changed for Paneport on 2026-11-27 and 2026-12-04: keeps the TEB in the thread's TSD and takes it from there instead of x18, checks the TSD's layout, and in single-process mode sets the syscall frame only for the SIGUSR2 of the system call return's slowpath, which raises it until it does, ends the app for a fault signal that came off the signal stack, and lets a fault signal that came at thread control's trampoline go to the faulting instruction again.
- * Changed for Paneport on 2026-12-22: in single-process mode, installs its handlers once for all processes.
+ * Changed for Paneport on 2026-12-22: in single-process mode, installs its handlers once for all processes, and keeps how many locks lie below the guest code of a callback.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1050,6 +1050,8 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     struct syscall_frame *frame = get_syscall_frame( data );
     ULONG64 sp = (frame->sp - offsetof( struct callback_stack_layout, args_data[len] ) - 16) & ~15;
     struct callback_stack_layout *stack = (struct callback_stack_layout *)sp;
+    int guest_lock_depth;
+    NTSTATUS status;
 
     if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame) return STATUS_STACK_OVERFLOW;
 
@@ -1060,7 +1062,13 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     stack->sp   = frame->sp;
     stack->pc   = frame->pc;
     memcpy( stack->args_data, args, len );
-    return call_user_mode_callback( sp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
+
+    /* the guest code of the callback runs on top of the locks that the thread holds now */
+    guest_lock_depth = data->guest_lock_depth;
+    data->guest_lock_depth = data->lock_depth;
+    status = call_user_mode_callback( sp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
+    data->guest_lock_depth = guest_lock_depth;
+    return status;
 }
 
 

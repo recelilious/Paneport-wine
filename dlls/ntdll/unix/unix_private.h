@@ -231,6 +231,7 @@ struct thread_data
     struct paneport_thread *paneport; /* Paneport: the thread's record for thread control */
     struct ntdll_process *process;  /* Paneport: the record of the thread's process */
     int          lock_depth;        /* Paneport: how many locks of the Unix libraries the thread holds */
+    int          guest_lock_depth;  /* Paneport: those below the guest code that runs, more than 0 in a callback only */
     struct list  thread_entry;      /* Paneport: entry in the record's list of threads to join */
     BOOL         left;              /* Paneport: the thread entered pthread_exit_wrapper */
     BOOL         aborted;           /* Paneport: through abort_thread, so no thread of its own joins it */
@@ -481,6 +482,10 @@ extern BOOL paneport_init_paths( const struct wine_paneport_session *session );
 extern void paneport_start_process(void);
 extern char *paneport_server_library_path(void);
 extern char *paneport_nls_dir(void);
+
+/* a test mode: whether guest code runs with a lock of the Unix libraries held, outside a callback */
+extern BOOL paneport_check_locks;
+extern void paneport_check_lock_depth( const char *when, const char *name, unsigned int id );
 
 /* unix_process.c: the processes of single-process mode, their start and their end */
 

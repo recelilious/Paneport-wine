@@ -78,6 +78,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
 BOOL paneport_mode = FALSE;
+BOOL paneport_check_locks = FALSE;  /* PANEPORT_CHECK_LOCKS, a test mode */
 unsigned int paneport_umask = 022;  /* read once, before the server thread starts */
 
 static const pp_wine_bridge_t *bridge;
@@ -524,6 +525,25 @@ static void log_jit_pool(void)
      * for these, whose names the harness's child reads */
     paneport_log( PP_WINE_LOG_INFO, "jit pool: icache_flushes %llu icache_flush_bytes %llu",
                   (unsigned long long)stats.icache_flushes, (unsigned long long)stats.icache_flush_bytes );
+}
+
+
+/***********************************************************************
+ *           paneport_check_lock_depth
+ *
+ * In the test mode that PANEPORT_CHECK_LOCKS turns on: tells of a system call that starts or ends
+ * while the thread holds more locks of the Unix libraries than the callback in which its guest code
+ * runs, if any. A lock at the start is left over from a Unix call or a signal handler.
+ */
+void paneport_check_lock_depth( const char *when, const char *name, unsigned int id )
+{
+    struct thread_data *data = get_thread_data();
+    int held = data->lock_depth - data->guest_lock_depth;
+
+    if (!held) return;
+    data->lock_depth = data->guest_lock_depth;  /* each is told once */
+    paneport_log( PP_WINE_LOG_ERROR, "lock check: thread %04x holds %d locks too many at the %s of %s (%04x)",
+                  (unsigned int)data->tid, held, when, name ? name : "a system call", id );
 }
 
 
@@ -1940,7 +1960,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
 {
     struct wine_paneport_server_args args;
     wine_paneport_server_init_t server_init;
-    char *library, *nls_dir;
+    char *library, *nls_dir, *check_locks;
     int config_fd, server_fd;
     int32_t ret;
 
@@ -1963,6 +1983,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
     paneport_mode = TRUE;
     unix_mutex_unlock( &paneport_mutex );
     init_thread_data_key();
+    paneport_check_locks = (check_locks = getenv( "PANEPORT_CHECK_LOCKS" )) && !strcmp( check_locks, "1" );
 
 #ifdef __aarch64__
     if (!check_tsd())

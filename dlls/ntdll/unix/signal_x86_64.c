@@ -2,6 +2,7 @@
  * x86-64 signal handling routines
  *
  * Copyright 1999, 2005 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps how many locks lie below the guest code of a callback.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1783,6 +1784,8 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     struct syscall_frame *frame = get_syscall_frame( data );
     ULONG64 rsp = (frame->rsp - offsetof( struct callback_stack_layout, args_data[len] )) & ~15;
     struct callback_stack_layout *stack = (struct callback_stack_layout *)rsp;
+    int guest_lock_depth;
+    NTSTATUS status;
 
     if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame) return STATUS_STACK_OVERFLOW;
 
@@ -1792,7 +1795,13 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     stack->machine_frame.rip = frame->rip;
     stack->machine_frame.rsp = frame->rsp;
     memcpy( stack->args_data, args, len );
-    return call_user_mode_callback( rsp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
+
+    /* the guest code of the callback runs on top of the locks that the thread holds now */
+    guest_lock_depth = data->guest_lock_depth;
+    data->guest_lock_depth = data->lock_depth;
+    status = call_user_mode_callback( rsp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
+    data->guest_lock_depth = guest_lock_depth;
+    return status;
 }
 
 

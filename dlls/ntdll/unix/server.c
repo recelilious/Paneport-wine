@@ -1603,7 +1603,7 @@ static void init_teb_data( struct thread_data *data )
     struct teb_data *teb_data = get_teb_data( data );
 
     teb_data->syscall_table = KeServiceDescriptorTable;
-    teb_data->syscall_trace = TRACE_ON(syscall);
+    teb_data->syscall_trace = TRACE_ON(syscall) || paneport_check_locks;
 }
 
 

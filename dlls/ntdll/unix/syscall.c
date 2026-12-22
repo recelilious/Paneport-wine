@@ -2,6 +2,7 @@
  * Unix interface for NT system calls
  *
  * Copyright 2025, 2026 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: tests at the start and the end of each system call that no lock is held, in a test mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -280,6 +281,7 @@ void trace_syscall( UINT id, ULONG_PTR *args, ULONG len )
     UINT idx = (id >> 12) & 3, num = id & 0xfff;
     const char **names = syscall_names[idx];
 
+    if (paneport_check_locks) paneport_check_lock_depth( "start", names ? names[num] : NULL, id );
     if (names && names[num])
         TRACE( "\1SysCall  %s(", names[num] );
     else
@@ -299,6 +301,7 @@ void trace_sysret( UINT id, ULONG_PTR retval )
     UINT idx = (id >> 12) & 3, num = id & 0xfff;
     const char **names = syscall_names[idx];
 
+    if (paneport_check_locks) paneport_check_lock_depth( "end", names ? names[num] : NULL, id );
     if (names && names[num])
         TRACE( "\1SysRet   %s() retval=%08lx\n", names[num], retval );
     else
