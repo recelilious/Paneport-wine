@@ -2,6 +2,7 @@
  * DNS support
  *
  * Copyright 2006 Hans Leidekker
+ * Changed for Paneport on 2026-12-22: calls to a missing Unix library fail with an error.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -144,4 +145,6 @@ enum unix_funcs
     unix_funcs_count
 };
 
-#define RESOLV_CALL( func, params ) WINE_UNIX_CALL( unix_ ## func, params )
+/* The iOS app of Paneport ships no Unix library for this module. */
+#define RESOLV_CALL( func, params ) \
+    (__wine_unixlib_handle ? WINE_UNIX_CALL( unix_ ## func, params ) : ERROR_NOT_SUPPORTED)
