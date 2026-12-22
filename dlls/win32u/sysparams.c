@@ -43,9 +43,11 @@ WINE_DEFAULT_DEBUG_CHANNEL(system);
 
 #define WINE_ENUM_PHYSICAL_SETTINGS  ((DWORD) -3)
 
-static LONG dpi_context; /* process DPI awareness context */
-
-static HKEY video_key, enum_key, control_key, config_key, volatile_base_key;
+#define video_key         (get_win32u_process()->sysparams.video)
+#define enum_key          (get_win32u_process()->sysparams.device_enum)
+#define control_key       (get_win32u_process()->sysparams.control)
+#define config_key        (get_win32u_process()->sysparams.config)
+#define volatile_base_key (get_win32u_process()->sysparams.volatile_base)
 
 static const char devicemap_video_keyA[] = "\\Registry\\Machine\\HARDWARE\\DEVICEMAP\\VIDEO";
 static const char enum_keyA[] = "\\Registry\\Machine\\System\\CurrentControlSet\\Enum";
@@ -120,7 +122,7 @@ struct source
     char path[MAX_PATH];
     unsigned int id;
     struct gpu *gpu;
-    HKEY key;
+    HKEY key; /* only while its process updates the devices */
     UINT dpi;
     UINT depth; /* emulated depth */
     UINT state_flags;
@@ -168,10 +170,6 @@ static INT64 last_query_display_time;
 static UINT64 monitor_update_serial;
 static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
 
-BOOL emulate_modeset = FALSE;
-BOOL decorated_mode = TRUE;
-UINT64 thunk_lock_callback = 0;
-
 #define VIRTUAL_HMONITOR ((HMONITOR)(UINT_PTR)(0x10000 + 1))
 static struct monitor virtual_monitor =
 {
@@ -196,6 +194,7 @@ enum parameter_key
     AUDIODESC_KEY,
     NB_PARAM_KEYS
 };
+C_ASSERT( NB_PARAM_KEYS == ARRAY_SIZE( ((struct sysparams_process *)0)->param_keys ));
 
 static const char *parameter_key_names[NB_PARAM_KEYS] =
 {
@@ -249,8 +248,6 @@ struct sysparam_rgb_entry
 {
     struct sysparam_entry hdr;
     COLORREF              val;
-    HBRUSH                brush;
-    HPEN                  pen;
 };
 
 struct sysparam_binary_entry
@@ -297,12 +294,13 @@ union sysparam_all_entry
 
 static const struct ratio no_dpi;
 UINT system_dpi;
-static RECT work_area;
-static DWORD process_layout = ~0u;
+#define work_area      (get_win32u_process()->sysparams.work_rect)
+#define process_layout (get_win32u_process()->sysparams.layout)
 
-static HDC display_dc;
-static pthread_mutex_t display_dc_lock = PTHREAD_MUTEX_INITIALIZER;
+#define display_dc      (get_win32u_process()->sysparams.screen_dc)
+#define display_dc_lock (get_win32u_process()->sysparams.dc_lock)
 
+/* one lock for all processes, because they share a part of what it guards */
 static pthread_mutex_t user_mutex;
 static unsigned int user_lock_thread, user_lock_rec;
 
@@ -334,16 +332,26 @@ static struct ratio min_ratio( struct ratio x, struct ratio y )
     return x.num * y.den <= y.num * x.den ? x : y;
 }
 
+void user_lock_init(void)
+{
+    pthread_mutexattr_t attr;
+
+    pthread_mutexattr_init( &attr );
+    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+    pthread_mutex_init( &user_mutex, &attr );
+    pthread_mutexattr_destroy( &attr );
+}
+
 void user_lock(void)
 {
-    pthread_mutex_lock( &user_mutex );
+    unix_mutex_lock( &user_mutex );
     if (!user_lock_rec++) user_lock_thread = GetCurrentThreadId();
 }
 
 void user_unlock(void)
 {
     if (!--user_lock_rec) user_lock_thread = 0;
-    pthread_mutex_unlock( &user_mutex );
+    unix_mutex_unlock( &user_mutex );
 }
 
 void user_check_not_lock(void)
@@ -847,6 +855,10 @@ static void clear_display_devices(void)
     struct source *source;
     struct monitor *monitor;
     struct gpu *gpu;
+
+    /* when the caller does not get to fill the lists again, the next one does */
+    last_query_display_time = 0;
+    monitor_update_serial = 0;
 
     if (list_head( &monitors ) == &virtual_monitor.entry)
     {
@@ -2283,6 +2295,15 @@ static void free_gpu_infos( struct list *infos )
 
 static void release_display_manager_ctx( struct device_manager_ctx *ctx )
 {
+    struct source *source;
+
+    /* the keys are handles of this process, but any process may release the sources */
+    LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
+    {
+        if (source->key) NtClose( source->key );
+        source->key = 0;
+    }
+
     if (ctx->mutex)
     {
         release_display_device_init_mutex( ctx->mutex );
@@ -2870,9 +2891,9 @@ static UINT64 get_monitor_update_serial(void)
 
 void reset_monitor_update_serial(void)
 {
-    pthread_mutex_lock( &display_lock );
+    unix_mutex_lock( &display_lock );
     monitor_update_serial = 0;
-    pthread_mutex_unlock( &display_lock );
+    unix_mutex_unlock( &display_lock );
 }
 
 static BOOL lock_display_devices( BOOL force )
@@ -2891,7 +2912,7 @@ static BOOL lock_display_devices( BOOL force )
 
     init_display_driver(); /* make sure to load the driver before anything else */
 
-    pthread_mutex_lock( &display_lock );
+    unix_mutex_lock( &display_lock );
 
     serial = get_monitor_update_serial();
     if (!force && monitor_update_serial >= serial) return TRUE;
@@ -2921,14 +2942,14 @@ static BOOL lock_display_devices( BOOL force )
     if (!ret)
     {
         ERR( "Failed to read display config.\n" );
-        pthread_mutex_unlock( &display_lock );
+        unix_mutex_unlock( &display_lock );
     }
     return ret;
 }
 
 static void unlock_display_devices(void)
 {
-    pthread_mutex_unlock( &display_lock );
+    unix_mutex_unlock( &display_lock );
 }
 
 BOOL update_display_cache( BOOL force )
@@ -2947,9 +2968,9 @@ static LONG gamma_serial;
 BOOL use_default_gamma_ramp(void)
 {
     BOOL ret;
-    pthread_mutex_lock( &display_lock );
+    unix_mutex_lock( &display_lock );
     ret = !gamma_serial;
-    pthread_mutex_unlock( &display_lock );
+    unix_mutex_unlock( &display_lock );
     return ret;
 }
 
@@ -2957,20 +2978,20 @@ BOOL get_float_gamma_ramp( float *data, LONG *serial )
 {
     BOOL ret;
 
-    pthread_mutex_lock( &display_lock );
+    unix_mutex_lock( &display_lock );
     memcpy( data, gamma_ramp, sizeof(gamma_ramp) );
     ret = *serial != gamma_serial;
     *serial = gamma_serial;
-    pthread_mutex_unlock( &display_lock );
+    unix_mutex_unlock( &display_lock );
 
     return ret;
 }
 
 BOOL get_global_gamma_ramp( void *data )
 {
-    pthread_mutex_lock( &display_lock );
+    unix_mutex_lock( &display_lock );
     memcpy( data, gamma_ramp_i, sizeof(gamma_ramp_i) );
-    pthread_mutex_unlock( &display_lock );
+    unix_mutex_unlock( &display_lock );
     return TRUE;
 }
 
@@ -2979,7 +3000,7 @@ BOOL set_global_gamma_ramp( void *data )
     const WORD *ramp = data;
     int i;
 
-    pthread_mutex_lock( &display_lock );
+    unix_mutex_lock( &display_lock );
 
     if (!memcmp( gamma_ramp_i, ramp, sizeof(gamma_ramp_i) )) goto done;
     for (i = 0; i < GAMMA_RAMP_SIZE; ++i)
@@ -2993,11 +3014,11 @@ BOOL set_global_gamma_ramp( void *data )
     TRACE( "new gamma serial: %u\n", gamma_serial );
 
 done:
-    pthread_mutex_unlock( &display_lock );
+    unix_mutex_unlock( &display_lock );
     return TRUE;
 }
 
-static void init_default_gamma_ramp(void)
+static int init_default_gamma_ramp(void)
 {
     unsigned int i;
 
@@ -3011,18 +3032,19 @@ static void init_default_gamma_ramp(void)
         gamma_ramp[i * 4 + 1] = gamma_ramp_i[i + GAMMA_RAMP_SIZE] / 65535.f;
         gamma_ramp[i * 4 + 2] = gamma_ramp_i[i + 2 * GAMMA_RAMP_SIZE] / 65535.f;
     }
+    return 1;
 }
 
 static HDC get_display_dc(void)
 {
-    pthread_mutex_lock( &display_dc_lock );
+    unix_mutex_lock( &display_dc_lock );
     if (!display_dc)
     {
         HDC dc;
 
-        pthread_mutex_unlock( &display_dc_lock );
+        unix_mutex_unlock( &display_dc_lock );
         dc = NtGdiOpenDCW( NULL, NULL, NULL, 0, TRUE, NULL, NULL, NULL );
-        pthread_mutex_lock( &display_dc_lock );
+        unix_mutex_lock( &display_dc_lock );
         if (display_dc)
             NtGdiDeleteObjectApp( dc );
         else
@@ -3033,28 +3055,27 @@ static HDC get_display_dc(void)
 
 HBITMAP get_display_bitmap(void)
 {
-    static RECT old_virtual_rect;
-    static HBITMAP hbitmap;
+    struct sysparams_process *params = &get_win32u_process()->sysparams;
     RECT virtual_rect;
     HBITMAP ret;
 
     virtual_rect = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
-    pthread_mutex_lock( &display_dc_lock );
-    if (!EqualRect( &old_virtual_rect, &virtual_rect ))
+    unix_mutex_lock( &display_dc_lock );
+    if (!EqualRect( &params->screen_rect, &virtual_rect ))
     {
-        if (hbitmap) NtGdiDeleteObjectApp( hbitmap );
-        hbitmap = NtGdiCreateBitmap( virtual_rect.right - virtual_rect.left,
-                                     virtual_rect.bottom - virtual_rect.top, 1, 32, NULL );
-        old_virtual_rect = virtual_rect;
+        if (params->screen_bitmap) NtGdiDeleteObjectApp( params->screen_bitmap );
+        params->screen_bitmap = NtGdiCreateBitmap( virtual_rect.right - virtual_rect.left,
+                                                   virtual_rect.bottom - virtual_rect.top, 1, 32, NULL );
+        params->screen_rect = virtual_rect;
     }
-    ret = hbitmap;
-    pthread_mutex_unlock( &display_dc_lock );
+    ret = params->screen_bitmap;
+    unix_mutex_unlock( &display_dc_lock );
     return ret;
 }
 
 static void release_display_dc( HDC hdc )
 {
-    pthread_mutex_unlock( &display_dc_lock );
+    unix_mutex_unlock( &display_dc_lock );
 }
 
 /* display_lock must be held, keep in sync with server/window.c */
@@ -3256,7 +3277,7 @@ UINT get_thread_dpi_awareness_context(void)
     UINT context;
 
     if (!info->client_info || !(context = info->client_info->dpi_context))
-        context = ReadNoFence( &dpi_context );
+        context = ReadNoFence( &get_win32u_process()->sysparams.dpi_awareness );
     return context ? context : NTUSER_DPI_UNAWARE;
 }
 
@@ -4959,8 +4980,8 @@ static BOOL set_server_keyboard_repeat( int enable, int delay, int speed )
 /* retrieve the cached base keys for a given entry */
 static BOOL get_base_keys( enum parameter_key index, HKEY *base_key, HKEY *volatile_key )
 {
-    static HKEY base_keys[NB_PARAM_KEYS];
-    static HKEY volatile_keys[NB_PARAM_KEYS];
+    HKEY *base_keys = get_win32u_process()->sysparams.param_keys;
+    HKEY *volatile_keys = get_win32u_process()->sysparams.volatile_keys;
     HKEY key;
 
     if (!base_keys[index] && base_key)
@@ -4994,6 +5015,8 @@ static DWORD load_entry( struct sysparam_entry *entry, void *data, DWORD size )
 
     if (!(count = query_reg_ascii_value( volatile_key, entry->regval, value, sizeof(buffer) )))
         count = query_reg_ascii_value( base_key, entry->regval, value, sizeof(buffer) );
+    /* all processes use the entry, so a thread that cannot ask must not say that there is no value */
+    if (!count && is_thread_terminating()) return 0;
     if (count > size)
     {
         count = size;
@@ -5306,24 +5329,12 @@ static BOOL set_rgb_entry( union sysparam_all_entry *entry, UINT int_param, void
 {
     WCHAR bufW[32];
     char buf[32];
-    HBRUSH brush;
-    HPEN pen;
 
     snprintf( buf, sizeof(buf), "%u %u %u", GetRValue(int_param), GetGValue(int_param), GetBValue(int_param) );
     asciiz_to_unicode( bufW, buf );
     if (!save_entry_string( &entry->hdr, bufW, flags )) return FALSE;
     entry->rgb.val = int_param;
     entry->hdr.loaded = TRUE;
-    if ((brush = InterlockedExchangePointer( (void **)&entry->rgb.brush, 0 )))
-    {
-        make_gdi_object_system( brush, FALSE );
-        NtGdiDeleteObjectApp( brush );
-    }
-    if ((pen = InterlockedExchangePointer( (void **)&entry->rgb.pen, 0 )))
-    {
-        make_gdi_object_system( pen, FALSE );
-        NtGdiDeleteObjectApp( pen );
-    }
     return TRUE;
 }
 
@@ -5500,22 +5511,23 @@ static void get_text_metr_size( HDC hdc, LOGFONTW *lf, TEXTMETRICW *metric, UINT
 
 DWORD get_dialog_base_units(void)
 {
-    static int cx, cy;
+    /* the system font depends on the code page of the process */
+    struct sysparams_process *params = &get_win32u_process()->sysparams;
 
-    if (!cx)
+    if (!params->base_unit_x)
     {
         HDC hdc;
 
         if ((hdc = NtUserGetDC( 0 )))
         {
-            cx = get_char_dimensions( hdc, NULL, &cy );
+            params->base_unit_x = get_char_dimensions( hdc, NULL, &params->base_unit_y );
             NtUserReleaseDC( 0, hdc );
         }
-        TRACE( "base units = %d,%d\n", cx, cy );
+        TRACE( "base units = %d,%d\n", params->base_unit_x, params->base_unit_y );
     }
 
-    return MAKELONG( muldiv( cx, get_system_dpi(), USER_DEFAULT_SCREEN_DPI ),
-                     muldiv( cy, get_system_dpi(), USER_DEFAULT_SCREEN_DPI ));
+    return MAKELONG( muldiv( params->base_unit_x, get_system_dpi(), USER_DEFAULT_SCREEN_DPI ),
+                     muldiv( params->base_unit_y, get_system_dpi(), USER_DEFAULT_SCREEN_DPI ));
 }
 
 /* adjust some of the raw values found in the registry */
@@ -5814,8 +5826,10 @@ enum spi_index
     SPI_INDEX_COUNT
 };
 
-/* indicators whether system parameter value is loaded */
-static char spi_loaded[SPI_INDEX_COUNT];
+/* indicators whether system parameter value is loaded; the work area is kept in the DPI of the
+ * thread that asked first, so that each process needs its own */
+#define spi_loaded (get_win32u_process()->sysparams.loaded_params)
+C_ASSERT( SPI_INDEX_COUNT == ARRAY_SIZE( ((struct sysparams_process *)0)->loaded_params ));
 
 static struct sysparam_rgb_entry system_colors[] =
 {
@@ -5853,6 +5867,8 @@ static struct sysparam_rgb_entry system_colors[] =
     RGB_ENTRY( COLOR_MENUBAR, RGB(212, 208, 200), "MenuBar" )
 #undef RGB_ENTRY
 };
+C_ASSERT( ARRAY_SIZE( system_colors ) == ARRAY_SIZE( ((struct sysparams_process *)0)->color_brushes ));
+C_ASSERT( ARRAY_SIZE( system_colors ) == ARRAY_SIZE( ((struct sysparams_process *)0)->color_pens ));
 
 /* entries that are initialized by default in the registry */
 static union sysparam_all_entry * const default_entries[] =
@@ -5977,25 +5993,44 @@ static char *get_app_compat_flags( const WCHAR *appname )
     return compat_flags;
 }
 
+/* the system DPI is the session's; the first process reads it through its own keys */
+static int init_system_dpi(void)
+{
+    UINT dpi = 0;
+    HKEY hkey;
+
+    get_dword_entry( (union sysparam_all_entry *)&entry_LOGPIXELS, 0, &dpi, 0 );
+    if (!dpi)  /* check fallback key */
+    {
+        if ((hkey = reg_open_ascii_key( config_key, "Software\\Fonts" )))
+        {
+            char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
+            KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+
+            if (query_reg_ascii_value( hkey, "LogPixels", value, sizeof(buffer) ) && value->Type == REG_DWORD)
+                dpi = *(const DWORD *)value->Data;
+            NtClose( hkey );
+        }
+    }
+    if (!dpi) dpi = USER_DEFAULT_SCREEN_DPI;
+    system_dpi = dpi;
+    return !is_thread_terminating();
+}
+
 void sysparams_init(void)
 {
+    static struct unix_once gamma_once = UNIX_ONCE_INIT, dpi_once = UNIX_ONCE_INIT;
     WCHAR buffer[MAX_PATH+16], *p, *appname;
     char *app_compat_flags = NULL;
     DWORD i, dispos, dpi_scaling;
     WCHAR layout[KL_NAMELENGTH];
-    pthread_mutexattr_t attr;
     HKEY hkey, appkey = 0;
     DWORD len;
 
     static const WCHAR oneW[] = {'1',0};
     static const WCHAR x11driverW[] = {'\\','X','1','1',' ','D','r','i','v','e','r',0};
 
-    pthread_mutexattr_init( &attr );
-    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
-    pthread_mutex_init( &user_mutex, &attr );
-    pthread_mutexattr_destroy( &attr );
-
-    init_default_gamma_ramp();
+    unix_once( &gamma_once, init_default_gamma_ramp );
 
     if ((hkey = reg_create_ascii_key( hkcu_key, "Keyboard Layout\\Preload", 0, NULL )))
     {
@@ -6020,20 +6055,7 @@ void sysparams_init(void)
 
     config_key = reg_create_ascii_key( NULL, config_keyA, 0, NULL );
 
-    get_dword_entry( (union sysparam_all_entry *)&entry_LOGPIXELS, 0, &system_dpi, 0 );
-    if (!system_dpi)  /* check fallback key */
-    {
-        if ((hkey = reg_open_ascii_key( config_key, "Software\\Fonts" )))
-        {
-            char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
-            KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
-
-            if (query_reg_ascii_value( hkey, "LogPixels", value, sizeof(buffer) ) && value->Type == REG_DWORD)
-                system_dpi = *(const DWORD *)value->Data;
-            NtClose( hkey );
-        }
-    }
-    if (!system_dpi) system_dpi = USER_DEFAULT_SCREEN_DPI;
+    unix_once( &dpi_once, init_system_dpi );
 
     /* FIXME: what do the DpiScalingVer flags mean? */
     get_dword_entry( (union sysparam_all_entry *)&entry_DPISCALINGVER, 0, &dpi_scaling, 0 );
@@ -7382,24 +7404,58 @@ COLORREF get_sys_color( int index )
     return ret;
 }
 
+static void delete_system_object( HGDIOBJ handle )
+{
+    make_gdi_object_system( handle, FALSE );
+    NtGdiDeleteObjectApp( handle );
+}
+
 HBRUSH get_55aa_brush(void)
 {
     static const WORD pattern[] = { 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa };
-    static HBRUSH brush_55aa;
+    HBRUSH *brush_55aa = &get_win32u_process()->sysparams.pattern_brush;
 
-    if (!brush_55aa)
+    if (!*brush_55aa)
     {
         HBITMAP bitmap = NtGdiCreateBitmap( 8, 8, 1, 1, pattern );
         HBRUSH brush = NtGdiCreatePatternBrushInternal( bitmap, FALSE, FALSE );
         NtGdiDeleteObjectApp( bitmap );
         make_gdi_object_system( brush, TRUE );
-        if (InterlockedCompareExchangePointer( (void **)&brush_55aa, brush, 0 ))
-        {
-            make_gdi_object_system( brush, FALSE );
-            NtGdiDeleteObjectApp( brush );
-        }
+        if (InterlockedCompareExchangePointer( (void **)brush_55aa, brush, 0 ))
+            delete_system_object( brush );
     }
-    return brush_55aa;
+    return *brush_55aa;
+}
+
+static HGDIOBJ create_color_brush( COLORREF color )
+{
+    return NtGdiCreateSolidBrush( color, NULL );
+}
+
+static HGDIOBJ create_color_pen( COLORREF color )
+{
+    return NtGdiCreatePen( PS_SOLID, 1, color, NULL );
+}
+
+/* Get the process's brush or pen of a system color. Another process may have changed the color since
+ * the object was made, which is then made again. */
+static HGDIOBJ get_color_object( LONG64 *object, COLORREF color, HGDIOBJ (*create)( COLORREF color ) )
+{
+    LONG64 prev = ReadNoFence64( object ), new;
+    HGDIOBJ handle;
+
+    if (prev && (COLORREF)(prev >> 32) == color) return UlongToHandle( prev );
+
+    if (!(handle = create( color ))) return 0;
+    make_gdi_object_system( handle, TRUE );
+    new = (LONG64)color << 32 | HandleToUlong( handle );
+    if (InterlockedCompareExchange64( object, new, prev ) != prev)
+    {
+        delete_system_object( handle );
+        return UlongToHandle( ReadNoFence64( object ));
+    }
+    if (prev) delete_system_object( UlongToHandle( prev ));
+    return handle;
 }
 
 HBRUSH get_sys_color_brush( unsigned int index )
@@ -7407,34 +7463,24 @@ HBRUSH get_sys_color_brush( unsigned int index )
     if (index == COLOR_55AA_BRUSH) return get_55aa_brush();
     if (index >= ARRAY_SIZE( system_colors )) return 0;
 
-    if (!system_colors[index].brush)
-    {
-        HBRUSH brush = NtGdiCreateSolidBrush( get_sys_color( index ), NULL );
-        make_gdi_object_system( brush, TRUE );
-        if (InterlockedCompareExchangePointer( (void **)&system_colors[index].brush, brush, 0 ))
-        {
-            make_gdi_object_system( brush, FALSE );
-            NtGdiDeleteObjectApp( brush );
-        }
-    }
-    return system_colors[index].brush;
+    return get_color_object( &get_win32u_process()->sysparams.color_brushes[index],
+                             get_sys_color( index ), create_color_brush );
 }
 
 HPEN get_sys_color_pen( unsigned int index )
 {
     if (index >= ARRAY_SIZE( system_colors )) return 0;
 
-    if (!system_colors[index].pen)
-    {
-        HPEN pen = NtGdiCreatePen( PS_SOLID, 1, get_sys_color( index ), NULL );
-        make_gdi_object_system( pen, TRUE );
-        if (InterlockedCompareExchangePointer( (void **)&system_colors[index].pen, pen, 0 ))
-        {
-            make_gdi_object_system( pen, FALSE );
-            NtGdiDeleteObjectApp( pen );
-        }
-    }
-    return system_colors[index].pen;
+    return get_color_object( &get_win32u_process()->sysparams.color_pens[index],
+                             get_sys_color( index ), create_color_pen );
+}
+
+static void delete_color_object( LONG64 *object )
+{
+    LONG64 prev = ReadNoFence64( object );
+
+    if (prev && InterlockedCompareExchange64( object, 0, prev ) == prev)
+        delete_system_object( UlongToHandle( prev ));
 }
 
 /**********************************************************************
@@ -7459,8 +7505,12 @@ BOOL WINAPI NtUserSetSysColors( INT count, const INT *colors, const COLORREF *va
     if (IS_INTRESOURCE(colors)) return FALSE; /* stupid app passes a color instead of an array */
 
     for (i = 0; i < count; i++)
-        if (colors[i] >= 0 && colors[i] < ARRAY_SIZE( system_colors ))
-            set_entry( &system_colors[colors[i]], values[i], 0, 0 );
+    {
+        if (colors[i] < 0 || colors[i] >= ARRAY_SIZE( system_colors )) continue;
+        if (!set_entry( &system_colors[colors[i]], values[i], 0, 0 )) continue;
+        delete_color_object( &get_win32u_process()->sysparams.color_brushes[colors[i]] );
+        delete_color_object( &get_win32u_process()->sysparams.color_pens[colors[i]] );
+    }
 
     /* Send WM_SYSCOLORCHANGE message to all windows */
     send_message_timeout( HWND_BROADCAST, WM_SYSCOLORCHANGE, 0, 0,
@@ -7481,7 +7531,7 @@ BOOL WINAPI NtUserSetProcessDpiAwarenessContext( ULONG context, ULONG unknown )
         return FALSE;
     }
 
-    if (InterlockedCompareExchange( &dpi_context, context, 0 ))
+    if (InterlockedCompareExchange( &get_win32u_process()->sysparams.dpi_awareness, context, 0 ))
     {
         RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
         return FALSE;
@@ -7504,7 +7554,7 @@ ULONG WINAPI NtUserGetProcessDpiAwarenessContext( HANDLE process )
         return NTUSER_DPI_UNAWARE;
     }
 
-    context = ReadNoFence( &dpi_context );
+    context = ReadNoFence( &get_win32u_process()->sysparams.dpi_awareness );
     if (!context) return NTUSER_DPI_UNAWARE;
     return context;
 }
@@ -7553,7 +7603,7 @@ BOOL WINAPI NtUserSetAdditionalForegroundBoostProcesses( HWND hwnd, DWORD count,
     return FALSE;
 }
 
-static DWORD exiting_thread_id;
+#define exiting_thread_id (get_win32u_process()->sysparams.exiting_tid)
 
 /**********************************************************************
  *           is_exiting_thread

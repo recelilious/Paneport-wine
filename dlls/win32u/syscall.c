@@ -175,6 +175,7 @@ NTSTATUS __wine_unix_lib_init(void)
     KeAddSystemServiceTable( syscalls, NULL, ARRAY_SIZE(syscalls), arguments, 1 );
     ntdll_add_syscall_debug_info( 1, syscall_names, usercall_names );
     pthread_key_create( &user_thread_info_key, NULL );
+    user_lock_init();
     return STATUS_SUCCESS;
 }
 

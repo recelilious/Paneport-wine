@@ -74,6 +74,31 @@ struct win32u_process
         struct list     attr_buckets;  /* the pools of DC_ATTR, which are memory of the process */
     } dc;
 
+    /* sysparams.c. The values of the system parameters are the session's, but the registry keys that
+     * they are read through and the GDI objects that are made for them are the process's. */
+    struct sysparams_process
+    {
+        LONG            dpi_awareness;     /* the DPI awareness context of the process */
+        DWORD           layout;
+        HKEY            video, device_enum, control, config, volatile_base;
+        HKEY            param_keys[11];    /* one for each enum parameter_key */
+        HKEY            volatile_keys[11];
+        BOOL            modeset;           /* the options that a program can have of its own */
+        BOOL            decorated;
+        UINT64          thunk_callback;    /* a function of the process's user32 */
+        RECT            work_rect;         /* in the DPI of the thread that asked first */
+        char            loaded_params[1];  /* one for each enum spi_index */
+        pthread_mutex_t dc_lock;           /* guards the next three */
+        HDC             screen_dc;
+        HBITMAP         screen_bitmap;
+        RECT            screen_rect;       /* the size of screen_bitmap */
+        LONG64          color_brushes[31]; /* one for each system color: the handle in the low half, */
+        LONG64          color_pens[31];    /* the color that it was made for in the high half */
+        HBRUSH          pattern_brush;
+        int             base_unit_x, base_unit_y;
+        DWORD           exiting_tid;
+    } sysparams;
+
     /* window.c */
     struct
     {
@@ -102,8 +127,14 @@ static inline struct win32u_process *get_win32u_process(void)
     return get_unix_process()->libs[UNIX_PROCESS_WIN32U];
 }
 
-#define zero_bits      (get_win32u_process()->addr_limit)
-#define user32_module  (get_win32u_process()->classes.user32)
-#define shared_session (get_win32u_process()->session.header)
+#define zero_bits           (get_win32u_process()->addr_limit)
+#define user32_module       (get_win32u_process()->classes.user32)
+#define shared_session      (get_win32u_process()->session.header)
+#define emulate_modeset     (get_win32u_process()->sysparams.modeset)
+#define decorated_mode      (get_win32u_process()->sysparams.decorated)
+#define thunk_lock_callback (get_win32u_process()->sysparams.thunk_callback)
+
+/* process.c */
+extern BOOL is_thread_terminating(void);
 
 #endif /* __WINE_WIN32U_PROCESS_H */

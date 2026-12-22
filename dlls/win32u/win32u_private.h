@@ -161,9 +161,6 @@ extern void track_scroll_bar( HWND hwnd, int scrollbar, POINT pt );
 
 /* sysparams.c */
 extern UINT system_dpi;
-extern BOOL emulate_modeset;
-extern BOOL decorated_mode;
-extern UINT64 thunk_lock_callback;
 extern HBRUSH get_55aa_brush(void);
 extern DWORD get_dialog_base_units(void);
 extern LONG get_char_dimensions( HDC hdc, TEXTMETRICW *metric, int *height );
@@ -201,6 +198,7 @@ extern MONITORINFO monitor_info_from_window( HWND hwnd, UINT flags );
 extern struct ratio monitor_dpi_from_rect( RECT rect, struct ratio dpi, struct ratio *raw_dpi );
 extern BOOL update_display_cache( BOOL force );
 extern void reset_monitor_update_serial(void);
+extern void user_lock_init(void);
 extern void user_lock(void);
 extern void user_unlock(void);
 extern void user_check_not_lock(void);

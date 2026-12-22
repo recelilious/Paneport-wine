@@ -35,6 +35,20 @@
 #include "win32u_private.h"
 #include "ntuser_private.h"
 
+/***********************************************************************
+ *           is_thread_terminating
+ *
+ * Whether the calls of the calling thread fail because the thread is being ended by force, which
+ * happens while it holds a lock. What the processes share must not keep the result of such a call.
+ */
+BOOL is_thread_terminating(void)
+{
+    THREAD_BASIC_INFORMATION info;
+
+    return NtQueryInformationThread( GetCurrentThread(), ThreadBasicInformation, &info, sizeof(info),
+                                     NULL ) == STATUS_THREAD_IS_TERMINATING;
+}
+
 static void init_recursive_mutex( pthread_mutex_t *mutex )
 {
     pthread_mutexattr_t attr;
@@ -85,6 +99,11 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     init_recursive_mutex( &process->gdi.lock );
     pthread_mutex_init( &process->dc.attr_lock, NULL );
     list_init( &process->dc.attr_buckets );
+
+    process->sysparams.layout    = ~0u;
+    process->sysparams.decorated = TRUE;
+    pthread_mutex_init( &process->sysparams.dc_lock, NULL );
+
     pthread_mutex_init( &process->windows.clients_lock, NULL );
     list_init( &process->windows.used_clients );
     list_init( &process->windows.unused_clients );
