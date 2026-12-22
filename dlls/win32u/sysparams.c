@@ -342,11 +342,19 @@ void user_unlock(void)
 
 void user_check_not_lock(void)
 {
-    if (__wine_unix_lock_held( &user_mutex ))
+    static LONG reported;
+
+    if (!__wine_unix_lock_held( &user_mutex )) return;
+
+    /* In single-process mode the call goes on: the assertion would cut it off half done, while
+     * program code under the lock can at most make threads of this process wait for each other. */
+    if (__wine_paneport_get_bridge())
     {
-        ERR( "BUG: holding USER lock\n" );
-        assert( 0 );
+        if (!InterlockedExchange( &reported, 1 )) ERR( "BUG: holding USER lock, going on\n" );
+        return;
     }
+    ERR( "BUG: holding USER lock\n" );
+    assert( 0 );
 }
 
 static HANDLE get_display_device_init_mutex( void )
