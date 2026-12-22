@@ -2082,5 +2082,3 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_stop(void)
     server_lib_stop();
     return PP_WINE_OK;
 }
-
-

@@ -563,7 +563,7 @@ static BOOL reap_process( struct process_slot *slot, BOOL last )
     BOOL left = !ReadAcquire( &process->live_threads );
 
     join_threads( process, left );
-    if (!ended && !process->exiting) return FALSE;
+    if (!ended && !ReadAcquire( &process->exiting )) return FALSE;
 
     if (ended && !process->end_seen)
     {
