@@ -11,7 +11,7 @@
  * Changed for Paneport on 2026-12-09: declares paneport_pool_log and the pool's failure text, and counts the pages that the JIT code pool changed in place, the calls on its memory that the system refused, its image regions and the images that they had no room for.
  * Changed for Paneport on 2026-12-18: counts the flushes of the instruction cache that NtFlushInstructionCache made and the bytes that they covered.
  * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
- * Changed for Paneport on 2026-12-22: declares the record of a Windows process, which holds what upstream keeps in globals for the one process, points each thread's data and TEB at it, counts the locks that a thread holds, and declares the start and the end of the processes of single-process mode.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: declares the record of a Windows process, which holds what upstream keeps in globals for the one process, points each thread's data and TEB at it, counts the locks that a thread holds, declares the start and the end of the processes of single-process mode, and declares the room that the JIT code pool keeps for the generated code of each.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch, and paneport_set_thread_class.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_paneport_take_steam_token.
  *
@@ -118,6 +118,15 @@ static inline ULONG_PTR get_system_affinity_mask(void)
 
 #define MAX_LOST_CODE_WATCHES 32
 
+/* a range of the host's JIT code pool that is kept for the generated code of one process */
+struct code_range
+{
+    char        *base;                  /* its execute address, or NULL */
+    size_t       size;
+};
+
+#define CODE_RANGES 4
+
 struct ntdll_process
 {
     struct unix_process unix_process;   /* the part that every Unix library sees */
@@ -201,10 +210,16 @@ struct ntdll_process
      * __wine_watch_code gives, for as long as the process has a thread. */
     void        *lost_code_watches[MAX_LOST_CODE_WATCHES];
     LONG         lost_code_watch_count;
+    /* the room that the host's JIT code pool keeps for its generated code */
+    size_t       code_budget;           /* how much that is, or 0 without such room */
+    struct code_range code_ranges[CODE_RANGES]; /* and where, from its start to its end */
+    BOOL         code_ended;            /* it has ended, and gets no more generated code */
 
     /* unix_process.c, in single-process mode: its start and its end */
     unsigned int role;                  /* what it is to the session, a WINE_PANEPORT_ROLE_ value */
     BOOL         launched;              /* the host launched it; another process started any other */
+    LONG         game_client;           /* of the Dock host: the client number of the first program that
+                                         * it started and that is no helper, or 0 */
     int          std_fds[3];            /* the launch's standard handles until they are wrapped */
     char        *program_path;          /* the launch's program, as a Windows path */
     struct thread_data *start_data;     /* of its first thread, until that has its thread data */
@@ -665,11 +680,23 @@ struct wine_address_space_stats
     ULONG64 mutex_waits;   /* and how often another thread held it then */
 };
 
-/* the views of memory of one process */
+/* the views of memory of one process, and what it has in the host's JIT code pool */
 struct wine_process_memory_stats
 {
     ULONG64 views;         /* number of its allocations and of the files and images that it maps */
     ULONG64 bytes;         /* and their size, with the pages that are only reserved */
+    ULONG64 code_bytes;    /* its generated code in the pool */
+    ULONG64 code_budget;   /* the room that the pool keeps for that */
+    ULONG64 image_bytes;   /* the spans of its images in the pool */
+};
+
+/* how much generated code the pool keeps room for, for one process of single-process mode */
+enum code_class
+{
+    CODE_CLASS_LARGE,      /* 100 MiB */
+    CODE_CLASS_MEDIUM,     /*  52 MiB */
+    CODE_CLASS_SMALL,      /*  16 MiB */
+    CODE_CLASS_TINY,       /*   4 MiB, the least that a process starts with */
 };
 
 extern BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned int count );
@@ -681,6 +708,8 @@ extern void virtual_get_address_space_stats( struct wine_address_space_stats *st
 extern void virtual_get_process_stats( const struct ntdll_process *process,
                                        struct wine_process_memory_stats *stats );
 extern BOOL paneport_get_process_memory( DWORD pid, struct wine_process_memory_stats *stats );
+extern NTSTATUS virtual_admit_process( struct ntdll_process *process, enum code_class code_class );
+extern void virtual_retire_process( struct ntdll_process *process );
 extern void wait_suspend( CONTEXT *context );
 extern NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
                                   CONTEXT *context, BOOL first_chance );
