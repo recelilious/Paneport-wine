@@ -6751,7 +6751,7 @@ static UINT options_dpi;
 static int init_session_font_options(void)
 {
     options_dpi = init_font_options();
-    return !is_thread_terminating();
+    return !__wine_unix_thread_killed();
 }
 
 static int init_font_backend(void)

@@ -35,20 +35,6 @@
 #include "win32u_private.h"
 #include "ntuser_private.h"
 
-/***********************************************************************
- *           is_thread_terminating
- *
- * Whether the calls of the calling thread fail because the thread is being ended by force, which
- * happens while it holds a lock. What the processes share must not keep the result of such a call.
- */
-BOOL is_thread_terminating(void)
-{
-    THREAD_BASIC_INFORMATION info;
-
-    return NtQueryInformationThread( GetCurrentThread(), ThreadBasicInformation, &info, sizeof(info),
-                                     NULL ) == STATUS_THREAD_IS_TERMINATING;
-}
-
 static void init_recursive_mutex( pthread_mutex_t *mutex )
 {
     pthread_mutexattr_t attr;
@@ -89,6 +75,7 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
 #endif
     pthread_mutex_init( &process->threads_lock, NULL );
     list_init( &process->threads );
+    init_recursive_mutex( &process->user_lock );
 
     init_once( &process->classes.init_once );
     init_once( &process->classes.builtin_once );
@@ -107,12 +94,17 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     list_init( &process->d3dkmt.sources );
 
     list_init( &process->dce.dces );
+    pthread_mutex_init( &process->dce.surfaces_mutex, NULL );
     list_init( &process->dce.surfaces );
 
     process->sysparams.layout    = ~0u;
     process->sysparams.decorated = TRUE;
     process->sysparams.grab      = TRUE;
     pthread_mutex_init( &process->sysparams.dc_lock, NULL );
+    pthread_mutex_init( &process->display.lock, NULL );
+    list_init( &process->display.gpu_list );
+    list_init( &process->display.source_list );
+    list_init( &process->display.monitor_list );
 
     pthread_mutex_init( &process->windows.clients_lock, NULL );
     list_init( &process->windows.used_clients );
@@ -131,6 +123,7 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     pthread_mutex_init( &process->rawinput.lock, NULL );
     list_init( &process->rawinput.devices );
 
+    pthread_mutex_init( &process->session.lock, NULL );
     list_init( &process->session.blocks );
 
     unix_process->libs[UNIX_PROCESS_WIN32U] = process;
@@ -164,8 +157,10 @@ DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *unix_process,
     free_process_imm( process );
     free_process_rawinput( process );
     free_process_d3dkmt( process );
+    free_process_display( process );
 
     pthread_mutex_destroy( &process->threads_lock );
+    pthread_mutex_destroy( &process->user_lock );
     pthread_mutex_destroy( &process->classes.init_once.mutex );
     pthread_mutex_destroy( &process->classes.builtin_once.mutex );
     pthread_mutex_destroy( &process->classes.winprocs_lock );
@@ -173,11 +168,14 @@ DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *unix_process,
     pthread_mutex_destroy( &process->dc.attr_lock );
     pthread_mutex_destroy( &process->glyphs.lock );
     pthread_mutex_destroy( &process->sysparams.dc_lock );
+    pthread_mutex_destroy( &process->display.lock );
     pthread_mutex_destroy( &process->d3dkmt.lock );
+    pthread_mutex_destroy( &process->dce.surfaces_mutex );
     pthread_mutex_destroy( &process->windows.clients_lock );
     pthread_mutex_destroy( &process->clipboard.lock );
     pthread_mutex_destroy( &process->imm.lock );
     pthread_mutex_destroy( &process->rawinput.lock );
+    pthread_mutex_destroy( &process->session.lock );
 
     unix_process->libs[UNIX_PROCESS_WIN32U] = NULL;
     free( process );

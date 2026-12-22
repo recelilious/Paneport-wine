@@ -4,7 +4,7 @@
  * Copyright 1994 Bob Amstadt
  * Copyright 1996, 2001 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: in single-process mode, takes the display driver from the bridge instead of the registry.
- * Changed for Paneport on 2026-12-22: leaves the loading of the display driver to the next thread when a thread is being ended in it.
+ * Changed for Paneport on 2026-12-22: leaves the loading of the display driver to the next thread when a thread is being ended in it, and lets a later process load it when the first one found no display.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -965,7 +965,8 @@ static const WCHAR guid_key_suffixW[] = {'}','\\','0','0','0','0'};
 
 /* Paneport's single-process mode has no explorer that writes the driver's name into the registry.
  * The session shows its windows with wineios.drv when the host has attached a display by the time
- * of the first window, and has the null driver, whose windows nobody sees, when it has not. */
+ * of the first window, and has the null driver, whose windows nobody sees, when it has not. Later
+ * processes look again (check_display_driver). */
 static BOOL load_paneport_driver( const pp_wine_bridge_t *bridge )
 {
     static const WCHAR driverW[] = {'w','i','n','e','i','o','s','.','d','r','v',0};
@@ -1079,7 +1080,7 @@ static BOOL load_display_driver(void)
     {
         /* the driver is the session's, and must not become the null driver for the failure of a
          * thread that is being ended; the next thread loads it */
-        if (is_thread_terminating()) return FALSE;
+        if (__wine_unix_thread_killed()) return FALSE;
 
         winstation = NtUserGetProcessWindowStation();
         if (!NtUserGetObjectInformation( winstation, UOI_FLAGS, &flags, sizeof(flags), NULL )
@@ -1105,9 +1106,37 @@ static const struct user_driver_funcs *load_driver(void)
     return user_driver;
 }
 
+static BOOL is_null_driver( const struct user_driver_funcs *driver )
+{
+    return driver->pUpdateDisplayDevices == nulldrv_UpdateDisplayDevices;
+}
+
+/* In single-process mode all processes have the driver that the first of them loaded. When that was
+ * the null driver, each later process looks once for a display that has come since, so that a
+ * program which shows no window does not decide for the others. */
+static void check_display_driver(void)
+{
+    struct win32u_process *process = get_win32u_process();
+
+    if (process->driver_checked || !__wine_paneport_get_bridge()) return;
+    /* the driver's PE half is loaded in a callback, so this waits for a call without the lock */
+    if (__wine_unix_lock_held( &process->user_lock )) return;
+
+    if (!load_desktop_driver( get_desktop_window() ) && !__wine_unix_thread_killed())
+        ERR( "%s\n", debugstr_w(driver_load_error) );
+    if (__wine_unix_thread_killed()) return;
+    process->driver_checked = TRUE;
+    if (is_null_driver( user_driver )) return;
+
+    /* the desktop window has no size yet, and the registry has the null driver's devices */
+    user_driver->pSetDesktopWindow( get_desktop_window() );
+    update_display_cache( TRUE );
+}
+
 void init_display_driver(void)
 {
     if (user_driver == &lazy_load_driver) load_display_driver();
+    else if (is_null_driver( user_driver )) check_display_driver();
 }
 
 /**********************************************************************
@@ -1499,6 +1528,11 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     prev = InterlockedCompareExchangePointer( (void **)&user_driver, driver, (void *)&lazy_load_driver );
     if (prev != &lazy_load_driver)
     {
+        /* In single-process mode a display that came late has its driver take the place of the null
+         * driver, which is not freed, since other threads may be in it and DCs refer to it. */
+        if (__wine_paneport_get_bridge() && is_null_driver( prev ) && !is_null_driver( driver ) &&
+            InterlockedCompareExchangePointer( (void **)&user_driver, driver, prev ) == prev) return;
+
         /* another thread beat us to it */
         free( driver );
         driver = prev;

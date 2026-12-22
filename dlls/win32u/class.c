@@ -4,7 +4,7 @@
  * Copyright 1993, 1996, 2003 Alexandre Julliard
  * Copyright 1995 Martin von Loewis
  * Copyright 1998 Juergen Schmied (jsch)
- * Changed for Paneport on 2026-12-22: keeps the classes and window procedures of each Windows process apart, frees them at its end, and keeps what all share under guards of its own.
+ * Changed for Paneport on 2026-12-22: keeps the classes and window procedures of each Windows process apart, frees them at its end, keeps what all share under guards of its own, and does not wait for a class that the server has freed.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -320,8 +320,8 @@ static int init_system_info(void)
 }
 
 /* Runs at the first use of USER or GDI in each process. What all processes share, which is the
- * system information, the font lists (font_init) and the system parameters (sysparams_init), is made
- * in the first one, each part under a guard of its own. */
+ * system information, the font options and backend (font_init), the gamma ramp and the system DPI
+ * (sysparams_init), is made in the first one, each part under a guard of its own. */
 static int init_user(void)
 {
     static struct unix_once once = UNIX_ONCE_INIT;
@@ -475,8 +475,9 @@ static NTSTATUS get_shared_class( CLASS *class, struct object_lock *lock, const 
     if (!lock->id || !shared_object_release_seqlock( object, lock->seq ))
     {
         shared_object_acquire_seqlock( object, &lock->seq );
+        /* the server has freed the classes of a process that has been ended */
+        if (!(lock->id = object->id)) return STATUS_INVALID_HANDLE;
         *class_shm = &object->shm.class;
-        lock->id = object->id;
         return STATUS_PENDING;
     }
 

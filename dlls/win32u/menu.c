@@ -3,7 +3,7 @@
  *
  * Copyright 1993 Robert J. Amstadt
  * Copyright 1995, 2009 Alexandre Julliard
- * Changed for Paneport on 2026-12-22: keeps the menu tracking, the menu fonts and the menu bitmaps of each Windows process apart, and frees its menus at its end.
+ * Changed for Paneport on 2026-12-22: keeps the menu tracking, the menu fonts and the menu bitmaps of each Windows process apart, frees its menus at its end, and ends the tracking of a thread that has been ended.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -4166,6 +4166,11 @@ static BOOL track_menu( HMENU hmenu, UINT flags, int x, int y, HWND hwnd, const 
                     send_message( mt.hOwnerWnd, WM_ENTERIDLE, MSGF_MENU, (LPARAM)win );
                 }
                 NtUserMsgWaitForMultipleObjectsEx( 0, NULL, INFINITE, QS_ALLINPUT, 0 );
+                if (__wine_unix_thread_killed())  /* no message comes anymore */
+                {
+                    msg.message = WM_CANCELMODE;
+                    break;
+                }
             }
         }
 

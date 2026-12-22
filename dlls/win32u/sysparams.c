@@ -122,7 +122,7 @@ struct source
     char path[MAX_PATH];
     unsigned int id;
     struct gpu *gpu;
-    HKEY key; /* only while its process updates the devices */
+    HKEY key;
     UINT dpi;
     UINT depth; /* emulated depth */
     UINT state_flags;
@@ -163,16 +163,17 @@ struct monitor
     BOOL hdr_enabled;
 };
 
-static struct list gpus = LIST_INIT(gpus);
-static struct list sources = LIST_INIT(sources);
-static struct list monitors = LIST_INIT(monitors);
-static INT64 last_query_display_time;
-static UINT64 monitor_update_serial;
-static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
+#define gpus                    (get_win32u_process()->display.gpu_list)
+#define sources                 (get_win32u_process()->display.source_list)
+#define monitors                (get_win32u_process()->display.monitor_list)
+#define last_query_display_time (get_win32u_process()->display.query_time)
+#define monitor_update_serial   (get_win32u_process()->display.update_serial)
+#define display_lock            (get_win32u_process()->display.lock)
 
 #define VIRTUAL_HMONITOR ((HMONITOR)(UINT_PTR)(0x10000 + 1))
-static struct monitor virtual_monitor =
+static const struct monitor virtual_monitor =
 {
+    .refcount = 1,
     .handle = VIRTUAL_HMONITOR,
     .rc_work.right = 1024,
     .rc_work.bottom = 768,
@@ -300,9 +301,7 @@ UINT system_dpi;
 #define display_dc      (get_win32u_process()->sysparams.screen_dc)
 #define display_dc_lock (get_win32u_process()->sysparams.dc_lock)
 
-/* one lock for all processes, because they share a part of what it guards */
-static pthread_mutex_t user_mutex;
-static unsigned int user_lock_thread, user_lock_rec;
+#define user_mutex (get_win32u_process()->user_lock)
 
 static UINT gcd( UINT a, UINT b )
 {
@@ -332,35 +331,31 @@ static struct ratio min_ratio( struct ratio x, struct ratio y )
     return x.num * y.den <= y.num * x.den ? x : y;
 }
 
-void user_lock_init(void)
-{
-    pthread_mutexattr_t attr;
-
-    pthread_mutexattr_init( &attr );
-    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
-    pthread_mutex_init( &user_mutex, &attr );
-    pthread_mutexattr_destroy( &attr );
-}
-
 void user_lock(void)
 {
     unix_mutex_lock( &user_mutex );
-    if (!user_lock_rec++) user_lock_thread = GetCurrentThreadId();
 }
 
 void user_unlock(void)
 {
-    if (!--user_lock_rec) user_lock_thread = 0;
     unix_mutex_unlock( &user_mutex );
 }
 
 void user_check_not_lock(void)
 {
-    if (user_lock_thread == GetCurrentThreadId())
+    static LONG reported;
+
+    if (!__wine_unix_lock_held( &user_mutex )) return;
+
+    /* In single-process mode the call goes on: the assertion would cut it off half done, while
+     * program code under the lock can at most make threads of this process wait for each other. */
+    if (__wine_paneport_get_bridge())
     {
-        ERR( "BUG: holding USER lock\n" );
-        assert( 0 );
+        if (!InterlockedExchange( &reported, 1 )) ERR( "BUG: holding USER lock, going on\n" );
+        return;
     }
+    ERR( "BUG: holding USER lock\n" );
+    assert( 0 );
 }
 
 static HANDLE get_display_device_init_mutex( void )
@@ -850,42 +845,45 @@ static void reg_empty_key( HKEY root, const char *key_name, BOOL subkeys_only )
     if (hkey != root) NtClose( hkey );
 }
 
-static void clear_display_devices(void)
+static void clear_display_devices( struct display_process *display )
 {
     struct source *source;
     struct monitor *monitor;
     struct gpu *gpu;
 
     /* when the caller does not get to fill the lists again, the next one does */
-    last_query_display_time = 0;
-    monitor_update_serial = 0;
+    display->query_time = 0;
+    display->update_serial = 0;
 
-    if (list_head( &monitors ) == &virtual_monitor.entry)
+    while (!list_empty( &display->monitor_list ))
     {
-        list_init( &monitors );
-        return;
-    }
-
-    while (!list_empty( &monitors ))
-    {
-        monitor = LIST_ENTRY( list_head( &monitors ), struct monitor, entry );
+        monitor = LIST_ENTRY( list_head( &display->monitor_list ), struct monitor, entry );
         list_remove( &monitor->entry );
         monitor_release( monitor );
     }
 
-    while (!list_empty( &sources ))
+    while (!list_empty( &display->source_list ))
     {
-        source = LIST_ENTRY( list_head( &sources ), struct source, entry );
+        source = LIST_ENTRY( list_head( &display->source_list ), struct source, entry );
         list_remove( &source->entry );
         source_release( source );
     }
 
-    while (!list_empty( &gpus ))
+    while (!list_empty( &display->gpu_list ))
     {
-        gpu = LIST_ENTRY( list_head( &gpus ), struct gpu, entry );
+        gpu = LIST_ENTRY( list_head( &display->gpu_list ), struct gpu, entry );
         list_remove( &gpu->entry );
         gpu_release( gpu );
     }
+}
+
+/* the registry keys of the sources were closed with the process's other handles */
+void free_process_display( struct win32u_process *process )
+{
+    struct source *source;
+
+    LIST_FOR_EACH_ENTRY( source, &process->display.source_list, struct source, entry ) source->key = 0;
+    clear_display_devices( &process->display );
 }
 
 static void prepare_devices(void)
@@ -898,7 +896,7 @@ static void prepare_devices(void)
     DWORD size;
     HKEY hkey, subkey, device_key, prop_key;
 
-    clear_display_devices();
+    clear_display_devices( &get_win32u_process()->display );
 
     if (!enum_key) enum_key = reg_create_ascii_key( NULL, enum_keyA, 0, NULL );
     if (!control_key) control_key = reg_create_ascii_key( NULL, control_keyA, 0, NULL );
@@ -1906,7 +1904,7 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
 
     TRACE( "name %s, state_flags %#x\n", name, state_flags );
 
-    assert( !list_empty( &gpus ) );
+    if (list_empty( &gpus )) return;
     gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );
 
     /* in virtual desktop mode, report all physical sources as detached */
@@ -2031,7 +2029,7 @@ static void add_monitor( const struct gdi_monitor *gdi_monitor, void *param )
     char buffer[MAX_PATH];
     char monitor_id_string[16];
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (!(monitor = calloc( 1, sizeof(*monitor) ))) return;
@@ -2224,7 +2222,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     TRACE( "current %s, host_modes_count %u, host_modes %p, param %p\n", debugstr_devmodew( current ),
            host_modes_count, host_modes, param );
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (emulate_modeset)
@@ -2274,6 +2272,8 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     free( virtual_modes );
 }
 
+/* Each of these needs what the one before it added, and does nothing when that is missing, because
+ * the registry could not be written. The driver, which calls them, does not learn of it. */
 static const struct gdi_device_manager device_manager =
 {
     add_gpu,
@@ -2295,15 +2295,6 @@ static void free_gpu_infos( struct list *infos )
 
 static void release_display_manager_ctx( struct device_manager_ctx *ctx )
 {
-    struct source *source;
-
-    /* the keys are handles of this process, but any process may release the sources */
-    LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
-    {
-        if (source->key) NtClose( source->key );
-        source->key = 0;
-    }
-
     if (ctx->mutex)
     {
         release_display_device_init_mutex( ctx->mutex );
@@ -2631,7 +2622,7 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
 
     mutex = get_display_device_init_mutex();
 
-    clear_display_devices();
+    clear_display_devices( &get_win32u_process()->display );
 
     enum_device_keys( "PCI", guid_devclass_displayW, sizeof(guid_devclass_displayW), enum_gpus );
     enum_device_keys( "DISPLAY", guid_devclass_monitorW, sizeof(guid_devclass_monitorW), enum_monitors );
@@ -2681,7 +2672,8 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
         NtClose( hkey );
     }
 
-    if ((ret = !list_empty( &sources ) && !list_empty( &monitors )))
+    /* a thread that has been ended may have read a part only, so the next one reads all again */
+    if ((ret = !list_empty( &sources ) && !list_empty( &monitors ) && !__wine_unix_thread_killed()))
         last_query_display_time = key.LastWriteTime.QuadPart;
 
     set_winstation_monitors( FALSE );
@@ -2724,7 +2716,7 @@ static NTSTATUS default_update_display_devices( struct device_manager_ctx *ctx )
     add_gpu( NULL, &pci_id, NULL, ctx );
     add_source( "Default", source_flags, system_dpi, ctx );
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return STATUS_UNSUCCESSFUL;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &mode ))
@@ -2783,7 +2775,7 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
     UINT modes_count;
     struct gpu *gpu;
 
-    assert( !list_empty( &gpus ) );
+    if (list_empty( &gpus )) return STATUS_UNSUCCESSFUL;
     gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );
 
     if (list_empty( &sources )) physical = NULL;
@@ -2905,6 +2897,7 @@ static BOOL lock_display_devices( BOOL force )
         .opengl_gpus = LIST_INIT(ctx.opengl_gpus),
         .vulkan_gpus = LIST_INIT(ctx.vulkan_gpus),
     };
+    struct monitor *monitor;
     UINT64 serial;
     UINT status;
     WCHAR name[MAX_PATH];
@@ -2921,13 +2914,22 @@ static BOOL lock_display_devices( BOOL force )
     if (NtUserGetObjectInformation( NtUserGetProcessWindowStation(), UOI_NAME, name, sizeof(name), NULL )
         && !wcscmp( name, wine_service_station_name ))
     {
-        clear_display_devices();
-        list_add_tail( &monitors, &virtual_monitor.entry );
+        clear_display_devices( &get_win32u_process()->display );
+        if ((monitor = malloc( sizeof(*monitor) )))
+        {
+            *monitor = virtual_monitor;
+            list_add_tail( &monitors, &monitor->entry );
+        }
         set_winstation_monitors( TRUE );
         return TRUE;
     }
 
-    if (!force && !update_display_cache_from_registry( serial )) force = TRUE;
+    if (!force && !update_display_cache_from_registry( serial ))
+    {
+        /* the registry is fine when the server only does not answer a thread that has been ended */
+        if (__wine_unix_thread_killed()) ret = FALSE;
+        else force = TRUE;
+    }
     if (force)
     {
         if (!get_vulkan_gpus( &ctx.vulkan_gpus )) WARN( "Failed to find any Vulkan GPU\n" );
@@ -2941,7 +2943,7 @@ static BOOL lock_display_devices( BOOL force )
 
     if (!ret)
     {
-        ERR( "Failed to read display config.\n" );
+        if (!__wine_unix_thread_killed()) ERR( "Failed to read display config.\n" );
         unix_mutex_unlock( &display_lock );
     }
     return ret;
@@ -2961,16 +2963,18 @@ BOOL update_display_cache( BOOL force )
 
 #define GAMMA_RAMP_SIZE 256
 
+/* the ramp of the session's display, which all processes share */
 static WORD gamma_ramp_i[GAMMA_RAMP_SIZE * 3];
 static float gamma_ramp[GAMMA_RAMP_SIZE * 4];
 static LONG gamma_serial;
+static pthread_mutex_t gamma_lock = PTHREAD_MUTEX_INITIALIZER;
 
 BOOL use_default_gamma_ramp(void)
 {
     BOOL ret;
-    unix_mutex_lock( &display_lock );
+    unix_mutex_lock( &gamma_lock );
     ret = !gamma_serial;
-    unix_mutex_unlock( &display_lock );
+    unix_mutex_unlock( &gamma_lock );
     return ret;
 }
 
@@ -2978,20 +2982,20 @@ BOOL get_float_gamma_ramp( float *data, LONG *serial )
 {
     BOOL ret;
 
-    unix_mutex_lock( &display_lock );
+    unix_mutex_lock( &gamma_lock );
     memcpy( data, gamma_ramp, sizeof(gamma_ramp) );
     ret = *serial != gamma_serial;
     *serial = gamma_serial;
-    unix_mutex_unlock( &display_lock );
+    unix_mutex_unlock( &gamma_lock );
 
     return ret;
 }
 
 BOOL get_global_gamma_ramp( void *data )
 {
-    unix_mutex_lock( &display_lock );
+    unix_mutex_lock( &gamma_lock );
     memcpy( data, gamma_ramp_i, sizeof(gamma_ramp_i) );
-    unix_mutex_unlock( &display_lock );
+    unix_mutex_unlock( &gamma_lock );
     return TRUE;
 }
 
@@ -3000,7 +3004,7 @@ BOOL set_global_gamma_ramp( void *data )
     const WORD *ramp = data;
     int i;
 
-    unix_mutex_lock( &display_lock );
+    unix_mutex_lock( &gamma_lock );
 
     if (!memcmp( gamma_ramp_i, ramp, sizeof(gamma_ramp_i) )) goto done;
     for (i = 0; i < GAMMA_RAMP_SIZE; ++i)
@@ -3014,7 +3018,7 @@ BOOL set_global_gamma_ramp( void *data )
     TRACE( "new gamma serial: %u\n", gamma_serial );
 
 done:
-    unix_mutex_unlock( &display_lock );
+    unix_mutex_unlock( &gamma_lock );
     return TRUE;
 }
 
@@ -5016,7 +5020,7 @@ static DWORD load_entry( struct sysparam_entry *entry, void *data, DWORD size )
     if (!(count = query_reg_ascii_value( volatile_key, entry->regval, value, sizeof(buffer) )))
         count = query_reg_ascii_value( base_key, entry->regval, value, sizeof(buffer) );
     /* all processes use the entry, so a thread that cannot ask must not say that there is no value */
-    if (!count && is_thread_terminating()) return 0;
+    if (!count && __wine_unix_thread_killed()) return 0;
     if (count > size)
     {
         count = size;
@@ -6014,7 +6018,7 @@ static int init_system_dpi(void)
     }
     if (!dpi) dpi = USER_DEFAULT_SCREEN_DPI;
     system_dpi = dpi;
-    return !is_thread_terminating();
+    return !__wine_unix_thread_killed();
 }
 
 void sysparams_init(void)

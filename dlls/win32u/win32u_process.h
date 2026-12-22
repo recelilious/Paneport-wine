@@ -44,13 +44,21 @@ struct font_handle_entry
 /* In single-process mode several Windows processes share this library and its globals, so what
  * belongs to one of them lives here. Each file keeps its upstream names for its members, as macros
  * that go through the calling thread's process; the members have other names than the macros, so
- * that the code that works on a given process, such as the one that frees it, can name them. */
+ * that the code that works on a given process, such as the one that frees it, can name them.
+ *
+ * A thread that has been ended goes on while it holds a lock, and all its calls fail. What the
+ * processes share must not keep the result of such a call, so the code that sets a value for all of
+ * them asks __wine_unix_thread_killed() first and leaves the value to the next thread. */
 struct win32u_process
 {
     /* syscall.c */
     ULONG_PTR        addr_limit;    /* the highest address that a 32-bit program can use, or 0 */
     pthread_mutex_t  threads_lock;
     struct list      threads;       /* the user_thread_info of each thread, under threads_lock */
+
+    /* sysparams.c: what user_lock() takes. It is recursive, and guards the windows, classes, menus,
+     * cursors and DCEs. */
+    pthread_mutex_t  user_lock;
 
     /* class.c */
     struct class_process
@@ -146,6 +154,22 @@ struct win32u_process
         DWORD           exiting_tid;
     } sysparams;
 
+    /* sysparams.c: the display devices, as the process last read them from the registry. There all
+     * processes share them: the one that changes the devices or a mode writes them and raises the
+     * serial of the window station, and the others then read them again. */
+    struct display_process
+    {
+        pthread_mutex_t lock;              /* guards the others */
+        struct list     gpu_list;
+        struct list     source_list;
+        struct list     monitor_list;
+        INT64           query_time;        /* of the last change that the process has read */
+        UINT64          update_serial;     /* the window station's serial at that time */
+    } display;
+
+    /* driver.c */
+    BOOL                driver_checked;    /* the process has looked for a display that came late */
+
     /* d3dkmt.c */
     struct
     {
@@ -156,13 +180,14 @@ struct win32u_process
         struct d3dkmt_object **table_next; /* where to look for a free entry */
     } d3dkmt;
 
-    /* dce.c. The surfaces are under its surfaces_lock, which the processes share. */
+    /* dce.c */
     struct dce_process
     {
-        struct list dces;             /* they own DCs of the process; under the user lock */
-        struct list surfaces;         /* of the top-level windows; their bitmaps are GDI objects */
-        DWORD       idle_time;        /* when a thread of the process last found no message */
-        HWND        locked;           /* the window of LockWindowUpdate */
+        struct list     dces;           /* they own DCs of the process; under the user lock */
+        pthread_mutex_t surfaces_mutex; /* guards the next two */
+        struct list     surfaces;       /* of the top-level windows; their bitmaps are GDI objects */
+        DWORD           idle_time;      /* when a thread of the process last found no message */
+        HWND            locked;         /* the window of LockWindowUpdate */
     } dce;
 
     /* window.c */
@@ -269,7 +294,8 @@ struct win32u_process
     /* winstation.c: views of the wineserver's shared objects, which are memory of the process */
     struct
     {
-        struct list           blocks;            /* under session_lock */
+        pthread_mutex_t       lock;
+        struct list           blocks;            /* under the lock */
         const session_shm_t  *header;            /* the first object of the section */
     } session;
 };
@@ -290,9 +316,6 @@ static inline struct win32u_process *get_win32u_process(void)
 #define grab_pointer        (get_win32u_process()->sysparams.grab)
 #define grab_fullscreen     (get_win32u_process()->sysparams.grab_screen)
 #define thunk_lock_callback (get_win32u_process()->sysparams.thunk_callback)
-
-/* process.c */
-extern BOOL is_thread_terminating(void);
 
 /* font.c */
 extern void init_font_process( struct font_process *fonts );
@@ -317,5 +340,6 @@ extern void free_process_clipboard( struct win32u_process *process );
 extern void free_process_imm( struct win32u_process *process );
 extern void free_process_rawinput( struct win32u_process *process );
 extern void free_process_d3dkmt( struct win32u_process *process );
+extern void free_process_display( struct win32u_process *process );
 
 #endif /* __WINE_WIN32U_PROCESS_H */

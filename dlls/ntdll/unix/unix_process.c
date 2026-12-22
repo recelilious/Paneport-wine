@@ -115,6 +115,24 @@ DECLSPEC_EXPORT void __wine_unix_lock_leave_type( void *lock )
 
 
 /***********************************************************************
+ *           __wine_unix_lock_held
+ *
+ * How often the calling thread holds a lock, as far as the list of its locks reaches. Not for a
+ * signal handler, which counts as a lock without a place in the list.
+ */
+DECLSPEC_EXPORT int __wine_unix_lock_held( void *lock )
+{
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+    int i, count = 0;
+
+    if (!data) return 0;
+    for (i = 0; i < data->lock_depth && i < ARRAY_SIZE(data->locks); i++)
+        if (data->locks[i].lock == lock) count++;
+    return count;
+}
+
+
+/***********************************************************************
  *           forget_unix_lock
  *
  * Takes a lock that is not the last one off the list of those that the calling thread holds. The

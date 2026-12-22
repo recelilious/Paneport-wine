@@ -3,7 +3,7 @@
  *
  * Copyright 2002 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: in single-process mode, has the server create the desktop window instead of starting explorer.
- * Changed for Paneport on 2026-12-22: keeps the views of the wineserver's shared objects of each Windows process apart, and frees their records at its end.
+ * Changed for Paneport on 2026-12-22: keeps the views of the wineserver's shared objects of each Windows process apart, frees their records at its end, and does not wait for an object that the server has freed.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -71,8 +71,8 @@ struct session_block
     SIZE_T      size;       /* size of the mmaped data */
 };
 
-static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
 #define session_blocks (get_win32u_process()->session.blocks)
+#define session_lock   (get_win32u_process()->session.lock)
 
 static struct session_thread_data *get_session_thread_data(void)
 {
@@ -236,8 +236,9 @@ NTSTATUS get_shared_desktop( struct object_lock *lock, const desktop_shm_t **des
     if (!lock->id || !shared_object_release_seqlock( object, lock->seq ))
     {
         shared_object_acquire_seqlock( object, &lock->seq );
+        /* the server may have freed the desktop of a thread that has been ended */
+        if (!(lock->id = object->id)) return STATUS_INVALID_HANDLE;
         *desktop_shm = &object->shm.desktop;
-        lock->id = object->id;
         return STATUS_PENDING;
     }
 
@@ -269,8 +270,9 @@ NTSTATUS get_shared_queue( struct object_lock *lock, const queue_shm_t **queue_s
     if (!lock->id || !shared_object_release_seqlock( object, lock->seq ))
     {
         shared_object_acquire_seqlock( object, &lock->seq );
+        /* the server has freed the queue of a thread that has been ended */
+        if (!(lock->id = object->id)) return STATUS_INVALID_HANDLE;
         *queue_shm = &object->shm.queue;
-        lock->id = object->id;
         return STATUS_PENDING;
     }
 

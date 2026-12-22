@@ -3567,7 +3567,7 @@ static int display_funcs_init(void)
         LIST_FOR_EACH_ENTRY_SAFE( egl, next, &devices_egl, struct egl_platform, entry )
             init_device_info( egl, &display_funcs );
     }
-    return !is_thread_terminating();
+    return !__wine_unix_thread_killed();
 }
 
 /***********************************************************************

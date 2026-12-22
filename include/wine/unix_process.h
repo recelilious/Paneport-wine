@@ -123,6 +123,8 @@ extern void __wine_unix_lock_enter_type( enum unix_lock_type type, void *lock );
 extern void __wine_unix_lock_leave_type( void *lock );                            /* after it gave the lock back */
 extern void __wine_unix_lock_enter(void);  /* the same for a section */
 extern void __wine_unix_lock_leave(void);
+/* how often the calling thread holds a lock, as far as ntdll knows them: it keeps the first eight */
+extern int  __wine_unix_lock_held( void *lock );
 
 /* A thread that the server has ended leaves where it holds no lock: when it would go back to its
  * program, at a failed server call, or in a wait between the first two of these, which must leave
