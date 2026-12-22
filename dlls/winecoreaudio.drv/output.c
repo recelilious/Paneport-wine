@@ -26,7 +26,6 @@
 
 #include "config.h"
 
-#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -35,6 +34,7 @@
 #include <time.h>
 
 #include "wine/unix_paneport.h"
+#include "wine/unix_process.h"
 
 #include "output.h"
 
@@ -43,7 +43,7 @@
 #define CHECK_INTERVAL 1000000000
 
 static pthread_mutex_t output_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t bridge_once = PTHREAD_ONCE_INIT;
+static struct unix_once bridge_once = UNIX_ONCE_INIT;
 static const pp_wine_bridge_t *bridge; /* NULL outside of single-process mode */
 static struct output *outputs;
 static unsigned int output_count;
@@ -69,12 +69,12 @@ static void block_signals( sigset_t *old_set )
 static void lock_outputs( sigset_t *old_set )
 {
     block_signals( old_set );
-    pthread_mutex_lock( &output_mutex );
+    unix_mutex_lock( &output_mutex );
 }
 
 static void unlock_outputs( const sigset_t *old_set )
 {
-    pthread_mutex_unlock( &output_mutex );
+    unix_mutex_unlock( &output_mutex );
     pthread_sigmask( SIG_SETMASK, old_set, NULL );
 }
 
@@ -120,22 +120,24 @@ static void audio_handler( uint32_t active, void *user_data )
 {
     struct output *output;
 
-    pthread_mutex_lock( &output_mutex );
+    unix_mutex_lock( &output_mutex );
     for (output = outputs; output; output = output->next)
     {
         stop_device( output );
         if (active) start_device( output );
     }
-    pthread_mutex_unlock( &output_mutex );
+    unix_mutex_unlock( &output_mutex );
 }
 
 /* Registers the handler, once and without the lock: the host waits in set_audio_handler while it
- * calls a handler, which takes the lock. The handler stays for the life of the process. */
-static void register_handler(void)
+ * calls a handler, which takes the lock. The handler stays for the life of the session. A host that
+ * refuses the handler is not asked again, so this never fails. */
+static int register_handler(void)
 {
-    if (!(bridge = __wine_paneport_get_bridge())) return;
+    if (!(bridge = __wine_paneport_get_bridge())) return 1;
     if (bridge->set_audio_handler( audio_handler, NULL ))
         bridge->log( PP_WINE_LOG_WARNING, "audio: the host takes no audio handler" );
+    return 1;
 }
 
 OSStatus output_open( const AudioStreamBasicDescription *desc, UInt32 channel_mask,
@@ -153,8 +155,8 @@ OSStatus output_open( const AudioStreamBasicDescription *desc, UInt32 channel_ma
     output->user = user;
 
     block_signals( &old_set );
-    pthread_once( &bridge_once, register_handler );
-    pthread_mutex_lock( &output_mutex );
+    unix_once( &bridge_once, register_handler );
+    unix_mutex_lock( &output_mutex );
 
     output->id = ++output_count;
     /* The state is read under the lock: a change after this read calls the handler, which then

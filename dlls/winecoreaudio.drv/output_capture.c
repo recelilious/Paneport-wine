@@ -51,6 +51,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "wine/unix_process.h"
+
 #include "output.h"
 
 #define CAPTURE_VARIABLE "PANEPORT_AUDIO_CAPTURE"
@@ -97,14 +99,14 @@ static void write_record( const struct capture_record *record, const void *frame
     if (!(data = malloc( sizeof(*record) + size ))) return;
     memcpy( data, record, sizeof(*record) );
     memcpy( data + sizeof(*record), frames, size );
-    pthread_mutex_lock( &file_mutex );
+    unix_mutex_lock( &file_mutex );
     if (capture_file != -1 && write( capture_file, data, sizeof(*record) + size ) != (ssize_t)(sizeof(*record) + size))
     {
         /* the harness finds the file short */
         close( capture_file );
         capture_file = -1;
     }
-    pthread_mutex_unlock( &file_mutex );
+    unix_mutex_unlock( &file_mutex );
     free( data );
 }
 
@@ -167,11 +169,11 @@ static OSStatus capture_start( const struct output *output, void **device )
     sigset_t set, old_set;
     int ret;
 
-    pthread_mutex_lock( &file_mutex );
+    unix_mutex_lock( &file_mutex );
     if (capture_file == -1 && capture_path())
         capture_file = open( capture_path(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600 );
     ret = capture_file;
-    pthread_mutex_unlock( &file_mutex );
+    unix_mutex_unlock( &file_mutex );
     if (ret == -1) return kAudio_FileNotFoundError;
 
     if (!(capture = calloc( 1, sizeof(*capture) ))) return kAudio_MemFullError;
