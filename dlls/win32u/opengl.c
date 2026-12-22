@@ -1798,7 +1798,18 @@ done:
 
 static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_driver_funcs *driver_funcs )
 {
+    struct egl_platform *egl, *next;
+
     if (!funcs->egl_handle || !driver_funcs->p_init_egl_platform) return;
+
+    /* A second run finds the devices of the first one, whose thread was being ended. display_egl
+     * twice in the list would make a list without an end. */
+    LIST_FOR_EACH_ENTRY_SAFE( egl, next, &devices_egl, struct egl_platform, entry )
+    {
+        list_remove( &egl->entry );
+        if (egl != &display_egl) free( egl );
+    }
+    memset( &display_egl, 0, sizeof(display_egl) );
 
     driver_funcs->p_init_egl_platform( &display_egl );
     if (!display_egl.type) display_egl.display = funcs->p_eglGetDisplay( EGL_DEFAULT_DISPLAY );
