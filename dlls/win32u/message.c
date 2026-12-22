@@ -3641,13 +3641,15 @@ BOOL WINAPI NtUserGetMessage( MSG *msg, HWND hwnd, UINT first, UINT last )
 
     filter.mask = mask;
     filter.flags = PM_REMOVE | (mask << 16);
+    /* No message comes anymore for a thread that has been ended and goes on while it holds a lock.
+     * Its program's code does not run anymore, so the result is for the modal loops of this library,
+     * which end as at WM_QUIT. */
     while (!(ret = peek_message( msg, &filter )))
     {
-        /* no message comes anymore for a thread that is being ended while it holds a lock */
         if (wait_objects( 1, &server_queue, INFINITE, mask & (QS_SENDMESSAGE | QS_SMRESULT), mask, 0 ) == WAIT_FAILED &&
-            __wine_unix_thread_killed()) return -1;
+            __wine_unix_thread_killed()) return FALSE;
     }
-    if (ret < 0) return -1;
+    if (ret < 0) return __wine_unix_thread_killed() ? FALSE : -1;
 
     check_for_driver_events();
 

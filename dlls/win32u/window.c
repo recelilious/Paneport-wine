@@ -3,7 +3,7 @@
  *
  * Copyright 1993, 1994 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: knows the desktop window that the server created for this process.
- * Changed for Paneport on 2026-12-22: keeps the user objects, the client surfaces and the startup flags of each Windows process apart, and frees them at its end.
+ * Changed for Paneport on 2026-12-22: keeps the user objects, the client surfaces and the startup flags of each Windows process apart, frees them at its end, and ends the drag detection of a thread that has been ended.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -6584,6 +6584,7 @@ BOOL WINAPI NtUserDragDetect( HWND hwnd, int x, int y )
             }
         }
         NtUserMsgWaitForMultipleObjectsEx( 0, NULL, INFINITE, QS_ALLINPUT, 0 );
+        if (__wine_unix_thread_killed()) break;  /* no message comes anymore */
     }
     return FALSE;
 }
