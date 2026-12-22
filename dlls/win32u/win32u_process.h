@@ -150,6 +150,19 @@ struct win32u_process
         DWORD           exiting_tid;
     } sysparams;
 
+    /* sysparams.c: the display devices, as the process last read them from the registry. There all
+     * processes share them: the one that changes the devices or a mode writes them and raises the
+     * serial of the window station, and the others then read them again. */
+    struct display_process
+    {
+        pthread_mutex_t lock;              /* guards the others */
+        struct list     gpu_list;
+        struct list     source_list;
+        struct list     monitor_list;
+        INT64           query_time;        /* of the last change that the process has read */
+        UINT64          update_serial;     /* the window station's serial at that time */
+    } display;
+
     /* d3dkmt.c */
     struct
     {
@@ -323,5 +336,6 @@ extern void free_process_clipboard( struct win32u_process *process );
 extern void free_process_imm( struct win32u_process *process );
 extern void free_process_rawinput( struct win32u_process *process );
 extern void free_process_d3dkmt( struct win32u_process *process );
+extern void free_process_display( struct win32u_process *process );
 
 #endif /* __WINE_WIN32U_PROCESS_H */

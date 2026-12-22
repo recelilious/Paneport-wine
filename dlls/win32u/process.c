@@ -115,6 +115,10 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     process->sysparams.decorated = TRUE;
     process->sysparams.grab      = TRUE;
     pthread_mutex_init( &process->sysparams.dc_lock, NULL );
+    pthread_mutex_init( &process->display.lock, NULL );
+    list_init( &process->display.gpu_list );
+    list_init( &process->display.source_list );
+    list_init( &process->display.monitor_list );
 
     pthread_mutex_init( &process->windows.clients_lock, NULL );
     list_init( &process->windows.used_clients );
@@ -167,6 +171,7 @@ DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *unix_process,
     free_process_imm( process );
     free_process_rawinput( process );
     free_process_d3dkmt( process );
+    free_process_display( process );
 
     pthread_mutex_destroy( &process->threads_lock );
     pthread_mutex_destroy( &process->user_lock );
@@ -177,6 +182,7 @@ DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *unix_process,
     pthread_mutex_destroy( &process->dc.attr_lock );
     pthread_mutex_destroy( &process->glyphs.lock );
     pthread_mutex_destroy( &process->sysparams.dc_lock );
+    pthread_mutex_destroy( &process->display.lock );
     pthread_mutex_destroy( &process->d3dkmt.lock );
     pthread_mutex_destroy( &process->dce.surfaces_mutex );
     pthread_mutex_destroy( &process->windows.clients_lock );
