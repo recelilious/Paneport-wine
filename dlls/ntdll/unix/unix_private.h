@@ -476,7 +476,7 @@ extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_
 extern ULONG_PTR virtual_take_window( ULONG_PTR size, ULONG_PTR guard );
 extern NTSTATUS wow64_window_reserve(void);
 extern void wow64_window_drop(void);
-extern BOOL wow64_window_translate( void **base, ULONG_PTR *limit_low, ULONG_PTR *limit_high, ULONG_PTR lowest );
+extern BOOL wow64_window_translate( void **base, ULONG_PTR *limit_low, ULONG_PTR *limit_high );
 extern void wow64_window_map_shared_data(void);
 extern void virtual_map_user_shared_data(void);
 extern void virtual_init_user_shared_data(void);
