@@ -50,6 +50,7 @@ void iosdrv_block_signals( sigset_t *old_set );
 void iosdrv_wait_for_present(void);
 void iosdrv_report_present(void);
 int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
+struct iosdrv_process *iosdrv_get_process(void);
 void iosdrv_compose(void);
 void *iosdrv_layer_get(void);
 void iosdrv_layer_wait(void);
@@ -69,6 +70,7 @@ int iosdrv_presents_pending(void);
 struct view
 {
     struct view   *older;
+    struct iosdrv_process *process;  /* the swapchain's, which need not be the window's */
     void          *hwnd;          /* its top-level window */
     id<MTLDevice>  device;
     MTLPixelFormat pixel_format;
@@ -144,10 +146,12 @@ int iosdrv_presents_pending(void)
 
 static void *create_view( void *hwnd )
 {
+    struct iosdrv_process *process = iosdrv_get_process();
     struct view *view;
 
-    if (!(hwnd = iosdrv_toplevel_window( hwnd ))) return NULL;
+    if (!process || !(hwnd = iosdrv_toplevel_window( hwnd ))) return NULL;
     if (!(view = calloc( 1, sizeof(*view) ))) return NULL;
+    view->process = process;
     view->hwnd = hwnd;
     view->pixel_format = MTLPixelFormatBGRA8Unorm;
 

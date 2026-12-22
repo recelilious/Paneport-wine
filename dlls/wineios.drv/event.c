@@ -34,7 +34,6 @@
 #include <unistd.h>
 
 #include "iosdrv.h"
-#include "wine/list.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 
@@ -44,12 +43,17 @@ WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
  * iosdrv_ProcessEvents. The first of them to run after a layer came or went also posts the change
  * of the program's focus to its window (window.c).
  *
+ * The list holds the threads of every process, and any of them can do what the change or the input
+ * asks for: the messages of a change go to the windows of all processes, and the server finds the
+ * window that gets the input.
+ *
  * The list has a lock of its own and not iosdrv_mutex, which a present can hold for a second while
  * the input handler runs on a thread of the app. Lock order: input_mutex (input.c), then
  * iosdrv_mutex, then threads_mutex, whose holder takes no other lock. */
 struct thread_data
 {
     struct list entry;
+    struct iosdrv_process *process;
     int         read_fd;
     int         write_fd;
     BOOL        cursor_moved;  /* the server may have moved the cursor, used by the thread alone */
@@ -113,10 +117,12 @@ BOOL iosdrv_init_thread(void)
 {
     static LONG repeat_set;
     struct thread_data *data = get_thread_data();
+    struct iosdrv_process *process;
     int i, fds[2];
 
     if (data) return TRUE;
     if (!unix_once( &thread_data_once, create_thread_data_key )) return FALSE;
+    if (!(process = iosdrv_get_process())) return FALSE;
     if (!(data = malloc( sizeof(*data) ))) return FALSE;
     if (pipe( fds ))
     {
@@ -131,6 +137,7 @@ BOOL iosdrv_init_thread(void)
     }
     /* a process's descriptors go when the app ends: a write never raises a SIGPIPE in the host */
     fcntl( fds[1], F_SETNOSIGPIPE, 1 );
+    data->process = process;
     data->read_fd = fds[0];
     data->write_fd = fds[1];
     data->cursor_moved = FALSE;

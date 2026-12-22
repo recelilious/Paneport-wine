@@ -45,9 +45,25 @@
 #include "ntuser.h"
 #include "wine/debug.h"
 #include "wine/gdi_driver.h"
+#include "wine/list.h"
 #include "wine/server.h"
 #include "wine/unix_process.h"
 #include "unixlib.h"
+
+/* What the driver keeps for one Windows process, behind its slot in the process's record. It is made
+ * when the process first needs it, since a process may never load the driver's PE half, and lasts
+ * until the process's last thread has left. The windows, the views of swapchains, the pictures of
+ * cursors and the pipes of threads point at the state of the process that made them, so that its
+ * end can take away what is its own and nothing else. iosdrv_mutex guards it.
+ *
+ * The host's handlers and the main thread's job belong to the session. They run on threads of no
+ * process, which have no such state, and serve every process. */
+struct iosdrv_process
+{
+    struct list mode_entry;      /* in the list of the processes that set a display mode (display.c) */
+    UINT        mode_ratio;      /* the last mode that it set, as the driver keeps the current one */
+    UINT        mode_frequency;
+};
 
 /* messages that the driver posts to its windows */
 enum iosdrv_window_messages
@@ -79,6 +95,9 @@ extern BOOL iosdrv_trylock(void);
 extern void iosdrv_unlock(void);
 extern void iosdrv_block_signals( sigset_t *old_set );
 extern int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
+
+/* the state of the calling thread's process, or NULL without memory; not for a thread of the host */
+extern struct iosdrv_process *iosdrv_get_process(void);
 
 /* display.c */
 extern BOOL iosdrv_init_display(void);

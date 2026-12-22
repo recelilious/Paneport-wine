@@ -44,6 +44,7 @@ static pp_wine_display_t display = { sizeof(display) };  /* the size stays after
 static BOOL display_changed;   /* no thread has handled the last change yet */
 static UINT current_ratio;     /* the current mode's index in mode_ratios */
 static UINT current_frequency; /* the current mode's refresh rate */
+static struct list modes = LIST_INIT( modes );  /* the processes that set a mode, the last one first */
 static BOOL active_wanted;     /* the program should have focus: the display is attached */
 static BOOL activation_changed; /* no thread has posted the last change of active_wanted yet */
 
@@ -263,9 +264,12 @@ static void fill_mode( DEVMODEW *mode, UINT ratio, UINT frequency )
 LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd,
                                    DWORD flags, LPVOID lparam )
 {
+    struct iosdrv_process *process = iosdrv_get_process();
     LONG ret = DISP_CHANGE_BADMODE;
     SIZE size;
     UINT i;
+
+    if (!process) return DISP_CHANGE_FAILED;
 
     iosdrv_lock();
     for (i = 0; i < ARRAY_SIZE(mode_ratios); i++)
@@ -276,6 +280,10 @@ LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HW
         update_mode_size();
         if (displays->dmFields & DM_DISPLAYFREQUENCY && displays->dmDisplayFrequency > 1)
             current_frequency = displays->dmDisplayFrequency;
+        process->mode_ratio = current_ratio;
+        process->mode_frequency = current_frequency;
+        list_remove( &process->mode_entry );
+        list_add_head( &modes, &process->mode_entry );
         ret = DISP_CHANGE_SUCCESSFUL;
         break;
     }

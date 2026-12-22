@@ -32,7 +32,6 @@
 #include "config.h"
 
 #include "iosdrv.h"
-#include "wine/list.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 
@@ -43,6 +42,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 struct window
 {
     struct list entry;    /* in the list of windows, the topmost first */
+    struct iosdrv_process *process;
     HWND        hwnd;
     RECT        rect;     /* where the surface lies on the monitor */
     BOOL        visible;
@@ -513,6 +513,7 @@ void iosdrv_DestroyWindow( HWND hwnd )
 BOOL iosdrv_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects )
 {
     BOOL toplevel = is_toplevel( hwnd );
+    struct iosdrv_process *process;
     struct window *window;
 
     TRACE( "hwnd %p, swp_flags %04x, shaped %u, rects %s\n", hwnd, swp_flags, shaped, debugstr_window_rects( rects ) );
@@ -523,10 +524,13 @@ BOOL iosdrv_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const str
         remove_window( hwnd );
         return FALSE;
     }
+    /* win32u places a window on a thread of the process that it belongs to */
+    if (!(process = iosdrv_get_process())) return FALSE;
 
     iosdrv_lock();
     if (!(window = find_window( hwnd )) && (window = calloc( 1, sizeof(*window) )))
     {
+        window->process = process;
         window->hwnd = hwnd;
         list_add_head( &windows, &window->entry );
     }

@@ -35,7 +35,6 @@
 #include <string.h>
 
 #include "iosdrv.h"
-#include "wine/list.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 
@@ -44,6 +43,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 struct cursor
 {
     struct list entry;
+    struct iosdrv_process *process;
     HCURSOR     handle;
     void       *image;    /* a CGImage of premultiplied BGRA pixels */
     int         hot_x, hot_y;
@@ -197,8 +197,9 @@ failed:
     return NULL;
 }
 
-/* On the thread that selects the cursor, with no lock held: it calls win32u */
-static struct cursor *create_cursor( HCURSOR handle )
+/* On the thread that selects the cursor, with no lock held: it calls win32u, which knows only the
+ * cursors of the thread's own process */
+static struct cursor *create_cursor( struct iosdrv_process *process, HCURSOR handle )
 {
     struct cursor *cursor;
     ICONINFO info;
@@ -227,6 +228,7 @@ static struct cursor *create_cursor( HCURSOR handle )
     cursor = calloc( 1, sizeof(*cursor) );
     if (cursor)
     {
+        cursor->process = process;
         cursor->handle = handle;
         cursor->width = bm.bmWidth;
         cursor->height = bm.bmHeight;
@@ -264,21 +266,28 @@ void iosdrv_DestroyCursorIcon( HCURSOR handle )
  *
  * The cursor of the program, or none when it hides it. The layer takes its own reference to the
  * image, so that a DestroyCursorIcon that follows does not free it under the layer.
+ *
+ * The server sends a change to the thread of the window under the cursor, so a program in the
+ * background changes nothing. While the foreground window clips the cursor, its thread gets the
+ * change too: when it is of another process it knows the picture only once the window's own process
+ * has made it, and that process shows it then.
  */
 void iosdrv_SetCursor( HWND hwnd, HCURSOR handle )
 {
+    struct iosdrv_process *process = iosdrv_get_process();
     struct cursor *cursor = NULL, *new_cursor = NULL;
     BOOL known = FALSE;
 
     TRACE( "%p %p\n", hwnd, handle );
 
+    if (!process) return;
     if (handle)
     {
         iosdrv_lock();
         known = find_cursor( handle ) != NULL;
         iosdrv_unlock();
 
-        if (!known && !(new_cursor = create_cursor( handle ))) WARN( "no picture for cursor %p\n", handle );
+        if (!known && !(new_cursor = create_cursor( process, handle ))) WARN( "no picture for cursor %p\n", handle );
     }
 
     /* the entry is looked up again: a DestroyCursorIcon may have taken it out meanwhile */

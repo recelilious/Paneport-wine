@@ -26,6 +26,8 @@
 
 #include "config.h"
 
+#include <stdlib.h>
+
 #include "iosdrv.h"
 
 pthread_mutex_t iosdrv_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -91,6 +93,37 @@ int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline )
 
     lock_set = old_set;
     return ret;
+}
+
+
+/* The state of a process, made at the first call. Two threads of the process can come here at once. */
+static struct iosdrv_process *make_process( struct unix_process *process )
+{
+    void **slot = &process->libs[UNIX_PROCESS_DISPLAY], *other = NULL;
+    struct iosdrv_process *state;
+
+    if ((state = __atomic_load_n( slot, __ATOMIC_ACQUIRE ))) return state;
+    if (!(state = calloc( 1, sizeof(*state) ))) return NULL;
+    list_init( &state->mode_entry );
+    if (__atomic_compare_exchange_n( slot, &other, state, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE )) return state;
+    free( state );
+    return other;
+}
+
+struct iosdrv_process *iosdrv_get_process(void)
+{
+    return make_process( get_unix_process() );
+}
+
+/***********************************************************************
+ *           __wine_unix_process_init
+ *
+ * For a process that loads the driver's PE half. ntdll takes a second reference to a library that has
+ * this entry point, which keeps the driver when that process ends and its copy of the PE half goes.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *process )
+{
+    return make_process( process ) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
 
