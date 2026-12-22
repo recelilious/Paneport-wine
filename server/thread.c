@@ -2,6 +2,7 @@
  * Server-side thread management
  *
  * Copyright (C) 1998 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: leaves the priority of a Unix thread alone once its thread is gone.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -843,7 +844,8 @@ unsigned int set_thread_base_priority( struct thread *thread, int base_priority 
 void set_thread_disable_boost( struct thread *thread, int disable_boost )
 {
     thread->disable_boost = disable_boost;
-    apply_thread_priority( thread );
+    /* the name of a Unix thread that is gone may stand for another one's */
+    if (thread->state == RUNNING && thread->unix_tid != -1) apply_thread_priority( thread );
 }
 
 /* set all information about a thread */

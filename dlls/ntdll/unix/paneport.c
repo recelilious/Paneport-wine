@@ -617,8 +617,8 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
     struct paneport_thread *thread = NULL;
     unsigned int i;
 #ifdef __APPLE__
-    /* a send right of our own keeps the port's name from standing for another thread while the
-     * thread holds its slot; paneport_exit_thread gives it back */
+    /* a send right of our own keeps the name from standing for another port while the thread holds
+     * its slot; paneport_exit_thread gives it back */
     mach_port_t port = mach_thread_self();
 #endif
 
@@ -644,7 +644,8 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
     {
         paneport_log( PP_WINE_LOG_ERROR, "too many threads for thread control" );
 #ifdef __APPLE__
-        /* the server's interruptions find no slot for the thread, so nothing uses its name */
+        /* the server's interruptions find no slot for the thread. The server still sets the thread's
+         * priority by the name, which libpthread's own right keeps until the thread has ended */
         mach_port_deallocate( mach_task_self(), port );
 #endif
     }
@@ -662,9 +663,17 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
  * slot for the name. One that found the slot before suspends the thread by its name, sees the
  * slot gone or owned again, and resumes whatever it suspended: libpthread's own right keeps the
  * name on this thread until the thread has ended, and a name given out again after that comes
- * with another serial. A server that still sends to the thread after its end, before it has seen
- * the thread's pipes close, can meet the name on another thread, as it can in upstream Wine,
- * whose get_unix_tid keeps no right at all.
+ * with another serial.
+ *
+ * One gap stays open, between the end of the thread and the server's read of its closed pipes.
+ * Until then the server may still use the name, for an interruption that found the slot before or
+ * for the thread's priority, and the name may already stand for something else: for another
+ * thread, whose priority then changes or which stops for a moment, or for a port that is no
+ * thread's. Upstream's get_unix_tid keeps no right either, but there a call that meets such a port
+ * fails, while iOS ends an app that sends it a thread's call. The system gives a name out again
+ * only after many other uses of its place in the table of names, all of which would have to come
+ * within that time. The gap closes when the server gives the right back, once it has handled the
+ * thread's end.
  */
 void paneport_exit_thread( struct thread_data *data )
 {
@@ -694,14 +703,20 @@ void paneport_interrupt_entry( struct paneport_save_area *area );
 
 /***********************************************************************
  *           find_thread
+ *
+ * The slot of the thread with this name, and the count of the slot's owners. The count is read
+ * before the name, so that it is never the count of a later owner with the same name.
  */
-static struct paneport_thread *find_thread( unsigned int tid )
+static struct paneport_thread *find_thread( unsigned int tid, LONG *serial )
 {
     unsigned int i;
 
     if (!tid) return NULL;
     for (i = 0; i < PANEPORT_MAX_THREADS; i++)
+    {
+        *serial = ReadAcquire( &paneport_threads[i].serial );
         if ((unsigned int)ReadAcquire( &paneport_threads[i].tid ) == tid) return &paneport_threads[i];
+    }
     return NULL;
 }
 
@@ -713,7 +728,9 @@ static struct paneport_thread *find_thread( unsigned int tid )
  */
 static BOOL same_thread( struct paneport_thread *thread, unsigned int tid, LONG serial )
 {
-    return find_thread( tid ) == thread && ReadAcquire( &thread->serial ) == serial;
+    LONG current;
+
+    return find_thread( tid, &current ) == thread && current == serial;
 }
 
 /* The trampoline's entry is paneport_interrupt_restart + 4; a restarted system call comes back
@@ -884,8 +901,7 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
     else if (sig == SIGUSR1) bit = PANEPORT_IRQ_USR1;
     else return 1;  /* such as SIGINT for a console's Ctrl+C, which has no console here */
 
-    if (!(thread = find_thread( tid ))) return 0;
-    serial = ReadAcquire( &thread->serial );
+    if (!(thread = find_thread( tid, &serial ))) return 0;
     if (thread_suspend( tid ) != KERN_SUCCESS) return 0;
     if (!same_thread( thread, tid, serial ))
     {
