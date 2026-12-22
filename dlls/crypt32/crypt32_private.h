@@ -1,5 +1,6 @@
 /*
  * Copyright 2005 Juan Lang
+ * Changed for Paneport on 2026-12-22: the call that asks the host about a chain.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -529,6 +530,17 @@ struct export_cert_store_params
     DWORD       *pfx_size;
 };
 
+struct find_host_root_params
+{
+    ULONGLONG    time;    /* when the chain must hold, as a FILETIME */
+    const BYTE  *certs;   /* the certificates in DER, one after the other, the leaf first */
+    const DWORD *sizes;
+    DWORD        count;
+    BYTE        *root;
+    DWORD        size;
+    DWORD       *needed;
+};
+
 enum unix_funcs
 {
     unix_process_attach,
@@ -539,6 +551,7 @@ enum unix_funcs
     unix_close_cert_store,
     unix_enum_root_certs,
     unix_export_cert_store,
+    unix_find_host_root,
     unix_funcs_count,
 };
 

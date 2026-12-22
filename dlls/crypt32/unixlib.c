@@ -1,6 +1,7 @@
 /*
  * Copyright 2019 Hans Leidekker for CodeWeavers
  * Changed for Paneport on 2026-12-22: leaves out the Mac's trust settings in the iOS build, which has no such interface.
+ * Changed for Paneport on 2026-12-22: asks the host whether it trusts a chain.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -32,9 +33,7 @@
 #include <sys/stat.h>
 #ifdef __APPLE__
 #include <TargetConditionals.h>
-#if !TARGET_OS_IPHONE
 #include <Security/Security.h>
-#endif
 #endif
 #ifdef SONAME_LIBGNUTLS
 #include <gnutls/pkcs12.h>
@@ -1024,6 +1023,70 @@ static NTSTATUS enum_root_certs( void *args )
     return STATUS_SUCCESS;
 }
 
+/* Asks the host whether it trusts a chain and returns the root that it ends in. The network stays out of it. */
+static NTSTATUS find_host_root( void *args )
+{
+#ifdef __APPLE__
+    /* from 1601, where a FILETIME begins, to 2001, where a CFAbsoluteTime does */
+    static const double secs_1601_to_2001 = 146097.0 * 86400;
+    const struct find_host_root_params *params = args;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    CFMutableArrayRef certs;
+    CFArrayRef chain = NULL;
+    CFDataRef data = NULL;
+    CFDateRef date = NULL;
+    SecPolicyRef policy = NULL;
+    SecTrustRef trust = NULL;
+    const BYTE *ptr = params->certs;
+    DWORD i;
+
+    if (!(certs = CFArrayCreateMutable( NULL, 0, &kCFTypeArrayCallBacks ))) return STATUS_NO_MEMORY;
+    for (i = 0; i < params->count; ptr += params->sizes[i++])
+    {
+        CFDataRef der = CFDataCreate( NULL, ptr, params->sizes[i] );
+        SecCertificateRef cert = der ? SecCertificateCreateWithData( NULL, der ) : NULL;
+
+        if (cert) CFArrayAppendValue( certs, cert );
+        if (cert) CFRelease( cert );
+        if (der) CFRelease( der );
+        if (!cert)
+        {
+            TRACE( "the host cannot read certificate %u\n", (unsigned int)i );
+            goto done;
+        }
+    }
+
+    if (!(policy = SecPolicyCreateBasicX509())) goto done;
+    if (SecTrustCreateWithCertificates( certs, policy, &trust )) goto done;
+    if (SecTrustSetNetworkFetchAllowed( trust, false )) goto done;
+    if (!(date = CFDateCreate( NULL, params->time / 10000000.0 - secs_1601_to_2001 ))) goto done;
+    if (SecTrustSetVerifyDate( trust, date )) goto done;
+    if (!SecTrustEvaluateWithError( trust, NULL )) goto done;
+
+    if (!(chain = SecTrustCopyCertificateChain( trust )) || !CFArrayGetCount( chain )) goto done;
+    if (!(data = SecCertificateCopyData( (SecCertificateRef)CFArrayGetValueAtIndex( chain, CFArrayGetCount( chain ) - 1 ))))
+        goto done;
+    *params->needed = CFDataGetLength( data );
+    if (*params->needed > params->size) status = STATUS_BUFFER_TOO_SMALL;
+    else
+    {
+        memcpy( params->root, CFDataGetBytePtr( data ), *params->needed );
+        status = STATUS_SUCCESS;
+    }
+
+done:
+    if (data) CFRelease( data );
+    if (chain) CFRelease( chain );
+    if (date) CFRelease( date );
+    if (trust) CFRelease( trust );
+    if (policy) CFRelease( policy );
+    CFRelease( certs );
+    return status;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     process_attach,
@@ -1034,6 +1097,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     close_cert_store,
     enum_root_certs,
     export_cert_store,
+    find_host_root,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
@@ -1157,6 +1221,33 @@ static NTSTATUS wow64_export_cert_store( void *args )
     return export_cert_store( &params );
 }
 
+static NTSTATUS wow64_find_host_root( void *args )
+{
+    struct
+    {
+        ULONGLONG time;
+        PTR32     certs;
+        PTR32     sizes;
+        DWORD     count;
+        PTR32     root;
+        DWORD     size;
+        PTR32     needed;
+    } const *params32 = args;
+
+    struct find_host_root_params params =
+    {
+        params32->time,
+        ULongToPtr( params32->certs ),
+        ULongToPtr( params32->sizes ),
+        params32->count,
+        ULongToPtr( params32->root ),
+        params32->size,
+        ULongToPtr( params32->needed )
+    };
+
+    return find_host_root( &params );
+}
+
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 {
     process_attach,
@@ -1167,6 +1258,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     close_cert_store,
     wow64_enum_root_certs,
     wow64_export_cert_store,
+    wow64_find_host_root,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
