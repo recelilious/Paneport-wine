@@ -9,7 +9,7 @@
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
- * Changed for Paneport on 2026-12-22: reserves a window of 4 GiB of addresses for a 32-bit process and maps the memory of the process there, translates the limits and image bases that are addresses of the process, gives no page of the window execute permission, compares the zero bits of a view with its address in the process, and serves the ARM64EC code allocations of a 32-bit process on ARM64.
+ * Changed for Paneport on 2026-12-22: reserves a window of 4 GiB of addresses for a 32-bit process and maps the memory of the process there, translates the limits and image bases that are addresses of the process, gives no page of the window execute permission, compares the zero bits of a view with its address in the process, keeps the other memory of such a process above 4 GiB on a host that has memory below, and serves the ARM64EC code allocations of a 32-bit process on ARM64.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
  *
  * This library is free software; you can redistribute it and/or
@@ -3066,6 +3066,10 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         size_t host_size = ROUND_SIZE( 0, size, host_page_mask );
         size_t view_size = host_size + align_mask + 1;
 
+#if defined(_WIN64) && !defined(__APPLE__)
+        /* where the host has memory below 4 GiB, keep off it: such an address means one in the window */
+        if (user_space_wow_base && start < (void *)limit_4g) start = (void *)limit_4g;
+#endif
         if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
 
