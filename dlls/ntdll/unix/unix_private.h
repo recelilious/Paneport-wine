@@ -218,7 +218,8 @@ struct ntdll_process
     /* unix_process.c, in single-process mode: its start and its end */
     unsigned int role;                  /* what it is to the session, a WINE_PANEPORT_ROLE_ value */
     BOOL         launched;              /* the host launched it; another process started any other */
-    BOOL         started_title;         /* it is the Dock host, and has started a program of the title */
+    LONG         game_client;           /* of the Dock host: the client number of the first program that
+                                         * it started and that is no helper, or 0 */
     int          std_fds[3];            /* the launch's standard handles until they are wrapped */
     char        *program_path;          /* the launch's program, as a Windows path */
     struct thread_data *start_data;     /* of its first thread, until that has its thread data */

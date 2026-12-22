@@ -445,6 +445,7 @@ static void free_process( struct ntdll_process *process )
     static unsigned int reaped;
     struct process_slot *slot = get_process_slot( process );
 
+    virtual_retire_process( process );  /* it may never have started */
     free( process->start_data );
     free( process->program_path );
     free( process->argv );
@@ -862,7 +863,9 @@ static void log_remaining_threads( struct ntdll_process *process, ULONG64 waited
  *           log_process_memory
  *
  * Says in the host's log what memory a process that ended has, before it goes, and how often the
- * threads of all processes had to wait for one another at the lock of the memory.
+ * threads of all processes had to wait for one another at the lock of the memory. The last three
+ * numbers are what the process has in the host's JIT code pool; paneport_log_counters says what all
+ * of them have there.
  */
 static void log_process_memory( const struct ntdll_process *process )
 {
@@ -872,9 +875,11 @@ static void log_process_memory( const struct ntdll_process *process )
     virtual_get_process_stats( process, &memory );
     virtual_get_address_space_stats( &stats );
     paneport_log( PP_WINE_LOG_INFO, "process memory: process %04x views %llu bytes %llu mutex_locks %llu "
-                  "mutex_waits %llu", (unsigned int)process->pid, (unsigned long long)memory.views,
+                  "mutex_waits %llu code_bytes %llu code_budget %llu image_bytes %llu",
+                  (unsigned int)process->pid, (unsigned long long)memory.views,
                   (unsigned long long)memory.bytes, (unsigned long long)stats.mutex_locks,
-                  (unsigned long long)stats.mutex_waits );
+                  (unsigned long long)stats.mutex_waits, (unsigned long long)memory.code_bytes,
+                  (unsigned long long)memory.code_budget, (unsigned long long)memory.image_bytes );
 }
 
 
@@ -923,6 +928,7 @@ static BOOL reap_process( struct process_slot *slot, BOOL last )
         process->end_time = get_milliseconds();
         process->reaped[UNIX_PROCESS_REAP_STOP] = 0;  /* it may have started something since its exit */
         process->interrupt_time = process->end_time;  /* the server interrupted them just now */
+        virtual_retire_process( process );
     }
     if (!left) interrupt_threads( process, ended );
     run_reap_step( process, UNIX_PROCESS_REAP_STOP );
@@ -1383,6 +1389,34 @@ void paneport_wait_for_reaper(void)
 
 
 /***********************************************************************
+ *           admit_process
+ *
+ * Has the memory manager keep room in the host's JIT code pool for the code that a new process will
+ * generate, before the server gets to know the process. A program that the host launches for the
+ * title gets the most. So does the first one that the Dock host starts and that is no helper, since
+ * it is the game or what starts the game. A helper gets the least.
+ */
+static BOOL admit_process( struct ntdll_process *process )
+{
+    const LONG client = get_process_slot( process )->client;
+    enum code_class code_class = CODE_CLASS_MEDIUM;
+    struct ntdll_process *parent;
+
+    if (process->role == WINE_PANEPORT_ROLE_HELPER) code_class = CODE_CLASS_SMALL;
+    else if (process->launched)
+    {
+        if (process->role == WINE_PANEPORT_ROLE_TITLE) code_class = CODE_CLASS_LARGE;
+    }
+    else if ((parent = get_process())->role == WINE_PANEPORT_ROLE_DOCK_HOST &&
+             !InterlockedCompareExchange( &parent->game_client, client, 0 )) code_class = CODE_CLASS_LARGE;
+
+    if (!virtual_admit_process( process, code_class )) return TRUE;
+    errno = ENOMEM;
+    return FALSE;
+}
+
+
+/***********************************************************************
  *           paneport_new_process
  *
  * Takes the record of a process that the calling one is about to start. client receives the number
@@ -1396,6 +1430,11 @@ NTSTATUS paneport_new_process( unsigned int role, struct ntdll_process **ret, un
     if (!alloc_start_data( process ))
     {
         free_process( process );
+        return STATUS_NO_MEMORY;
+    }
+    if (!admit_process( process ))
+    {
+        paneport_drop_process( process );
         return STATUS_NO_MEMORY;
     }
     *client = get_process_slot( process )->client;
@@ -1436,6 +1475,8 @@ void paneport_drop_process( struct ntdll_process *process )
 {
     ULONG64 handle = ReadAcquire64( &get_process_slot( process )->handle );
 
+    /* if it is the Dock host's first program, the next one takes that place */
+    InterlockedCompareExchange( &get_process()->game_client, 0, get_process_slot( process )->client );
     paneport_remove_thread( process->start_data );
     free_process( process );
     if (handle) __wine_paneport_get_bridge()->process_exited( handle, 1 );
@@ -1492,6 +1533,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
         !(process->program_path = make_program_path( launch )) ||
         !(process->argv = make_argv( process->program_path, launch->arguments, &process->argc )) ||
         !(data = alloc_start_data( process )) ||
+        !admit_process( process ) ||
         !connect_process( process ))
     {
         int32_t ret = get_launch_error();

@@ -263,7 +263,7 @@ static int uffd_fd, pagemap_fd;
 
 static struct file_view *view_block_start, *view_block_end, *next_free_view;
 static const size_t view_block_size = 0x100000;
-static struct wine_process_memory_stats owner_stats[PROCESS_SLOTS];  /* the views of each owner */
+static struct wine_process_memory_stats owner_stats[PROCESS_SLOTS];  /* of each owner of views */
 #define force_exec_prot         (get_process()->force_exec)
 #define enable_write_exceptions (get_process()->write_exceptions)
 
@@ -1675,15 +1675,14 @@ struct jit_image_slot
     unsigned int owner; /* and the process of the view then */
 };
 
-/* The sizes of the ranges that are kept for a process, by its enum code_class: the small one, and
- * each of the three for buffers. Their sum is the budget. FEX's largest buffer for that limit is the
- * second size. */
+/* The sizes of the ranges that are kept for a process: the small one, and each of the three for
+ * buffers. The sum of the four is the budget, and the second size is FEX's largest buffer for it. */
 static const struct { size_t small, buffer; } code_class_sizes[] =
 {
-    { 4 << 20, 32 << 20 },
-    { 4 << 20, 16 << 20 },
-    { 4 << 20,  4 << 20 },
-    { 1 << 20,  1 << 20 },
+    [CODE_CLASS_LARGE]  = { 4 << 20, 32 << 20 },
+    [CODE_CLASS_MEDIUM] = { 4 << 20, 16 << 20 },
+    [CODE_CLASS_SMALL]  = { 4 << 20,  4 << 20 },
+    [CODE_CLASS_TINY]   = { 1 << 20,  1 << 20 },
 };
 
 static struct jit_pool_region jit_pool[JIT_POOL_MAX_REGIONS];
