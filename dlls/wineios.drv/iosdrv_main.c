@@ -138,9 +138,9 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *process )
  * run for them, and nothing gives back the process's swapchain views, cursors and display mode.
  *
  * At the end that Windows programs see, all of these leave the screen, and a thread of another
- * process that has a window presents what is left. The memory stays then: a thread of the process
- * may still be in the driver with a pointer to it, finds the process ended and changes nothing. It
- * goes once the last thread has left.
+ * process that has a window presents what is left and passes focus on. The memory stays then: a
+ * thread of the process may still be in the driver with a pointer to it, finds the process ended and
+ * changes nothing. It goes once the last thread has left.
  *
  * There is nothing to stop before that: each wait of a thread in the driver has an end of its own.
  */
@@ -158,6 +158,7 @@ DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *process, enum
         __atomic_store_n( &state->ended, TRUE, __ATOMIC_RELEASE );
         iosdrv_end_cursor( state );
         iosdrv_end_display( state );
+        iosdrv_end_focus();
     }
     if (step == UNIX_PROCESS_REAP_ENDED)
     {

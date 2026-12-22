@@ -156,19 +156,19 @@ BOOL iosdrv_init_thread(void)
     data->write_fd = fds[1];
     data->cursor_moved = FALSE;
 
-    if (!set_queue_fd( data->read_fd ))
-    {
-        ERR( "could not set the file descriptor of the message queue\n" );
-        close( fds[0] );
-        close( fds[1] );
-        free( data );
-        return FALSE;
-    }
-
+    /* before the calls of the server: a thread that is ended in one of them leaves its pipe in the
+     * list, for the end of its process */
     pthread_setspecific( thread_data_key, data );
     threads_lock();
     list_add_tail( &threads, &data->entry );
     threads_unlock();
+
+    if (!set_queue_fd( data->read_fd ))
+    {
+        ERR( "could not set the file descriptor of the message queue\n" );
+        iosdrv_ThreadDetach();
+        return FALSE;
+    }
 
     /* the host sends one event per press, so the server makes the repeats of a held key, for the
      * windows of every process. The note comes last, since the thread can end in the call: another
@@ -263,19 +263,35 @@ void iosdrv_look_for_cursor(void)
 
 /* Puts the windows in order after the display changed, on the one thread that took the change. The
  * desktop window has no thread in single-process mode, so this thread does what its window
- * procedure does elsewhere. */
-static void handle_display_change(void)
+ * procedure does elsewhere.
+ *
+ * The size of the desktop window tells whether the monitor's size changed, so a thread that is ended
+ * after it has set that size and before it has told all windows would leave a change that no other
+ * thread finds. Its process therefore keeps the old size meanwhile, and the process's end hands that
+ * on as the unfinished one. */
+static void handle_display_change( struct iosdrv_process *process, SIZE unfinished )
 {
     SIZE old = iosdrv_desktop_size(), size = iosdrv_monitor_size();
 
-    if (old.cx != size.cx || old.cy != size.cy)
+    if (old.cx != size.cx || old.cy != size.cy || unfinished.cx)
     {
         TRACE( "%ux%u -> %ux%u\n", (int)old.cx, (int)old.cy, (int)size.cx, (int)size.cy );
         NtUserCallNoParam( NtUserCallNoParam_DisplayModeChanged );
+
+        iosdrv_lock();
+        process->old_size = unfinished.cx ? unfinished : old;
+        iosdrv_unlock();
+
         iosdrv_set_desktop_size( size );
         iosdrv_fit_windows( old );
+        if (unfinished.cx) iosdrv_fit_windows( unfinished );
         NtUserMessageCall( HWND_BROADCAST, WM_DISPLAYCHANGE, 32, MAKELPARAM( size.cx, size.cy ),
                            NULL, NtUserSendNotifyMessage, FALSE );
+
+        iosdrv_lock();
+        process->old_size.cx = 0;
+        iosdrv_unlock();
+
         iosdrv_update_cursor_position( FALSE );
     }
 
@@ -293,12 +309,14 @@ BOOL iosdrv_ProcessEvents( DWORD mask )
 {
     struct thread_data *data = get_thread_data();
     char buffer[64];
+    SIZE unfinished;
     int activation;
 
     if (!data) return FALSE;
     while (read( data->read_fd, buffer, sizeof(buffer) ) > 0) /* nothing */;
 
-    if (iosdrv_take_display_change( data->process, &activation )) handle_display_change();
+    if (iosdrv_take_display_change( data->process, &activation, &unfinished ))
+        handle_display_change( data->process, unfinished );
     /* after the windows were fitted to the monitor, whose posts thus come first */
     if (activation >= 0) iosdrv_post_activation( activation );
 

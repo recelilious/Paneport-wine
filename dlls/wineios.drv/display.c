@@ -42,6 +42,8 @@ static const pp_wine_bridge_t *bridge;
 /* lock held for all of these */
 static pp_wine_display_t display = { sizeof(display) };  /* the size stays after a detach */
 static BOOL display_changed;   /* no thread has handled the last change yet */
+static SIZE unfinished_size;   /* a thread was ended before it had told all windows of a change from
+                                * this size, or 0 */
 static UINT current_ratio;     /* the current mode's index in mode_ratios */
 static UINT current_frequency; /* the current mode's refresh rate */
 static struct list modes = LIST_INIT( modes );  /* the processes that set a mode, the last one first */
@@ -224,7 +226,8 @@ void iosdrv_compose_later(void)
  * The next thread that has a window handles that like a change of the display, and presents the
  * windows without those of the process. It also posts the focus that the program should have once
  * more: a thread of the process may have taken that change and ended before it posted it, and a post
- * too many changes nothing. The caller wakes the threads. Lock held.
+ * too many changes nothing. A change of the size that a thread of the process left unfinished goes to
+ * the same thread. The caller wakes the threads. Lock held.
  */
 void iosdrv_end_display( struct iosdrv_process *process )
 {
@@ -241,6 +244,8 @@ void iosdrv_end_display( struct iosdrv_process *process )
         current_frequency = (last && last->mode_frequency == 60) ? 60 : lround( display.refresh_rate );
         update_mode_size();
     }
+    if (process->old_size.cx) unfinished_size = process->old_size;
+    process->old_size.cx = 0;
     display_changed = TRUE;
     activation_changed = TRUE;
 }
@@ -248,8 +253,10 @@ void iosdrv_end_display( struct iosdrv_process *process )
 
 /* Whether the display changed since the last call, for the one thread that handles the change. The
  * activation is the change of focus that no thread has posted yet: 1 to give it, 0 to take it and -1
- * for none. A thread whose process has ended leaves both to the threads of the others. */
-BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation )
+ * for none. The unfinished size is the monitor's old one when a thread that was ended had not told
+ * all windows of its change, or 0. A thread whose process has ended leaves all of it to the threads
+ * of the others. */
+BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation, SIZE *unfinished )
 {
     BOOL ret = FALSE;
 
@@ -259,6 +266,8 @@ BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation
     {
         ret = display_changed;
         display_changed = FALSE;
+        *unfinished = unfinished_size;
+        unfinished_size.cx = 0;
         if (activation_changed) *activation = active_wanted;
         activation_changed = FALSE;
     }
