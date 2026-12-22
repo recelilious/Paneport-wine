@@ -4,6 +4,7 @@
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the server socket from the launch, makes each thread one that thread control can interrupt, skips the task port and the host's main thread, reports the start, and closes a process's descriptors at its end.
  * Changed for Paneport on 2026-11-30: builds for iOS, which has no bootstrap server to send the task port to.
+ * Changed for Paneport on 2026-12-22: closes the launch's standard handles too when a process ends before it took them.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1631,7 +1632,9 @@ void process_exit_wrapper( int status )
  *
  * Paneport's single-process mode, where the host's process goes on after a Windows process:
  * closes what the process kept of the server's descriptors, its cached handles' descriptors
- * and its server socket, so that their other ends see the end, as when a process exits.
+ * and its server socket, so that their other ends see the end, as when a process exits. A
+ * process that ends before it wrapped its standard handles, such as one whose program can't be
+ * started, still has the launch's descriptors, and the host waits for its pipes to close.
  */
 void paneport_close_process_fds(void)
 {
@@ -1647,6 +1650,7 @@ void paneport_close_process_fds(void)
             if (cache.s.type != FD_TYPE_INVALID) close( cache.s.fd - 1 );
         }
     }
+    paneport_close_std_fds();
     close( fd_socket );
     fd_socket = -1;
 }
