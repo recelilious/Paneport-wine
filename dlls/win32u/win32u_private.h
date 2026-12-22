@@ -365,8 +365,6 @@ extern BOOL set_reg_value( HKEY hkey, const WCHAR *name, UINT type, const void *
 extern BOOL reg_delete_tree( HKEY parent, const WCHAR *name, ULONG name_len );
 extern void reg_delete_value( HKEY hkey, const WCHAR *name );
 
-extern HKEY hkcu_key;
-
 /* driver.c */
 extern const struct user_driver_funcs *user_driver;
 
@@ -380,8 +378,6 @@ static inline WCHAR win32u_towupper( WCHAR ch )
 {
     return RtlUpcaseUnicodeChar( ch );
 }
-
-extern CPTABLEINFO ansi_cp;
 
 CPTABLEINFO *get_cptable( WORD cp );
 const NLS_LOCALE_DATA *get_locale_data( LCID lcid );

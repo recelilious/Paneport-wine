@@ -24,6 +24,7 @@
 #define __WINE_WIN32U_PROCESS_H
 
 #include "wine/list.h"
+#include "wine/rbtree.h"
 #include "wine/unix_process.h"
 
 #define MAX_WINPROCS  4096
@@ -33,6 +34,12 @@ typedef struct tagWINDOWPROC
     WNDPROC  procA;    /* ANSI window proc */
     WNDPROC  procW;    /* Unicode window proc */
 } WINDOWPROC;
+
+struct font_handle_entry
+{
+    struct gdi_font *font;
+    WORD generation; /* generation count for reusing handle values */
+};
 
 /* In single-process mode several Windows processes share this library and its globals, so what
  * belongs to one of them lives here. Each file keeps its upstream names for its members, as macros
@@ -73,6 +80,36 @@ struct win32u_process
         pthread_mutex_t attr_lock;
         struct list     attr_buckets;  /* the pools of DC_ATTR, which are memory of the process */
     } dc;
+
+    /* font.c, under its font_lock, which also guards the font backend that the processes share. Each
+     * process has its own lists of the installed fonts: it can add fonts that no other one may use,
+     * and such a font can take the place of an installed one. */
+    struct font_process
+    {
+        HKEY                       user_key;       /* HKEY_CURRENT_USER */
+        HKEY                       settings_key;
+        HKEY                       cache_key;
+        CPTABLEINFO                utf8, oem, ansi;  /* the last two are those of the PEB */
+        CPTABLEINFO                cptables[100];  /* the others that were asked for; views */
+        const NLS_LOCALE_HEADER   *locales;        /* a view */
+        int                        charset_flags;  /* -1 until they are read */
+        WCHAR                      roman[LF_FACESIZE];  /* the default families, which sort first */
+        WCHAR                      modern[LF_FACESIZE];
+        WCHAR                      swiss[LF_FACESIZE];
+        struct wine_rb_tree        families;       /* by name, and by the other name */
+        struct wine_rb_tree        families_second;
+        struct wine_rb_tree        faces;          /* by full name */
+        struct list                substitutes;
+        struct list                links;
+        struct list                memory_fonts;   /* the copies of the fonts added from memory */
+        struct font_handle_entry   handles[5000];  /* of the realized fonts */
+        struct font_handle_entry  *free_handle;
+        struct font_handle_entry  *unused_handle;
+        struct list                realized;       /* all realized fonts */
+        struct list                unused;         /* those that no DC uses */
+        unsigned int               unused_count;
+        DWORD                      last_cache_num;
+    } fonts;
 
     /* sysparams.c. The values of the system parameters are the session's, but the registry keys that
      * they are read through and the GDI objects that are made for them are the process's. */
@@ -130,11 +167,16 @@ static inline struct win32u_process *get_win32u_process(void)
 #define zero_bits           (get_win32u_process()->addr_limit)
 #define user32_module       (get_win32u_process()->classes.user32)
 #define shared_session      (get_win32u_process()->session.header)
+#define hkcu_key            (get_win32u_process()->fonts.user_key)
+#define ansi_cp             (get_win32u_process()->fonts.ansi)
 #define emulate_modeset     (get_win32u_process()->sysparams.modeset)
 #define decorated_mode      (get_win32u_process()->sysparams.decorated)
 #define thunk_lock_callback (get_win32u_process()->sysparams.thunk_callback)
 
 /* process.c */
 extern BOOL is_thread_terminating(void);
+
+/* font.c */
+extern void init_font_process( struct font_process *fonts );
 
 #endif /* __WINE_WIN32U_PROCESS_H */
