@@ -4,6 +4,7 @@
  * Copyright 1993 Alexandre Julliard
  *           1997 Alex Korobka
  * Copyright 2002,2003 Shachar Shemesh
+ * Changed for Paneport on 2026-12-22: keeps the fonts and code pages of each Windows process apart, frees them at its end, and counts the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -46,9 +47,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(font);
 
-static HKEY wine_fonts_key;
-static HKEY wine_fonts_cache_key;
-HKEY hkcu_key;
+#define wine_fonts_key       (get_win32u_process()->fonts.settings_key)
+#define wine_fonts_cache_key (get_win32u_process()->fonts.cache_key)
 
 struct font_physdev
 {
@@ -199,9 +199,8 @@ static struct font_gamma_ramp font_gamma_ramp;
 static void add_face_to_cache( struct gdi_font_face *face );
 static void remove_face_from_cache( struct gdi_font_face *face );
 
-static CPTABLEINFO utf8_cp;
-static CPTABLEINFO oem_cp;
-CPTABLEINFO ansi_cp = { 0 };
+#define utf8_cp (get_win32u_process()->fonts.utf8)
+#define oem_cp  (get_win32u_process()->fonts.oem)
 
 static inline WCHAR facename_tolower( WCHAR c )
 {
@@ -327,13 +326,13 @@ static const char * const default_sans_list[3] =
     "Liberation Sans",
     "Bitstream Vera Sans"
 };
-static WCHAR ff_roman_default[LF_FACESIZE];
-static WCHAR ff_modern_default[LF_FACESIZE];
-static WCHAR ff_swiss_default[LF_FACESIZE];
+#define ff_roman_default  (get_win32u_process()->fonts.roman)
+#define ff_modern_default (get_win32u_process()->fonts.modern)
+#define ff_swiss_default  (get_win32u_process()->fonts.swiss)
 
 static const struct nls_update_font_list
 {
-    UINT ansi_cp, oem_cp;
+    UINT ansi_id, oem_id;
     const char *oem, *fixed, *system;
     const char *courier, *serif, *small, *sserif_96, *sserif_120;
     /* these are for font substitutes */
@@ -677,7 +676,7 @@ struct gdi_font_subst
     WCHAR       names[1];
 };
 
-static struct list font_subst_list = LIST_INIT(font_subst_list);
+#define font_subst_list (get_win32u_process()->fonts.substitutes)
 
 static inline WCHAR *get_subst_to_name( struct gdi_font_subst *subst )
 {
@@ -808,9 +807,23 @@ static int face_full_name_compare( const void *key, const struct wine_rb_entry *
     return facename_compare( (const WCHAR *)key, face->full_name, LF_FULLFACESIZE - 1 );
 }
 
-static struct wine_rb_tree family_name_tree = { family_name_compare };
-static struct wine_rb_tree family_second_name_tree = { family_second_name_compare };
-static struct wine_rb_tree face_full_name_tree = { face_full_name_compare };
+#define family_name_tree        (get_win32u_process()->fonts.families)
+#define family_second_name_tree (get_win32u_process()->fonts.families_second)
+#define face_full_name_tree     (get_win32u_process()->fonts.faces)
+
+void init_font_process( struct font_process *fonts )
+{
+    wine_rb_init( &fonts->families, family_name_compare );
+    wine_rb_init( &fonts->families_second, family_second_name_compare );
+    wine_rb_init( &fonts->faces, face_full_name_compare );
+    list_init( &fonts->substitutes );
+    list_init( &fonts->links );
+    list_init( &fonts->memory_fonts );
+    list_init( &fonts->realized );
+    list_init( &fonts->unused );
+    fonts->unused_handle = fonts->handles;
+    fonts->charset_flags = -1;
+}
 
 static int face_is_in_full_name_tree( const struct gdi_font_face *face )
 {
@@ -1053,6 +1066,15 @@ static void reorder_font_list(void)
     set_default_family( FF_SWISS, ff_swiss_default );
 }
 
+static void free_face( struct gdi_font_face *face )
+{
+    free( face->file );
+    free( face->style_name );
+    free( face->full_name );
+    free( face->cached_enum_data );
+    free( face );
+}
+
 static void release_face( struct gdi_font_face *face )
 {
     if (--face->refcount) return;
@@ -1063,11 +1085,7 @@ static void release_face( struct gdi_font_face *face )
         release_family( face->family );
     }
     if (face_is_in_full_name_tree( face )) wine_rb_remove( &face_full_name_tree, &face->full_name_entry );
-    free( face->file );
-    free( face->style_name );
-    free( face->full_name );
-    free( face->cached_enum_data );
-    free( face );
+    free_face( face );
 }
 
 static int remove_font( const WCHAR *file, DWORD flags )
@@ -1076,7 +1094,7 @@ static int remove_font( const WCHAR *file, DWORD flags )
     struct gdi_font_face *face, *face_next;
     int count = 0;
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     WINE_RB_FOR_EACH_ENTRY_DESTRUCTOR( family, family_next, &family_name_tree, struct gdi_font_family, name_entry )
     {
         family->refcount++;
@@ -1093,7 +1111,7 @@ static int remove_font( const WCHAR *file, DWORD flags )
 	}
         release_family( family );
     }
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return count;
 }
 
@@ -1449,7 +1467,7 @@ struct gdi_font_link_entry
     WCHAR                  family_name[LF_FACESIZE];
 };
 
-static struct list font_links = LIST_INIT(font_links);
+#define font_links (get_win32u_process()->fonts.links)
 
 static struct gdi_font_link *find_gdi_font_link( const WCHAR *name )
 {
@@ -2317,18 +2335,12 @@ static struct gdi_font_face *find_matching_face( const LOGFONTW *lf, CHARSETINFO
 
 /* realized font objects */
 
+#define font_handles (get_win32u_process()->fonts.handles)
+#define next_free    (get_win32u_process()->fonts.free_handle)
+#define next_unused  (get_win32u_process()->fonts.unused_handle)
+
 #define FIRST_FONT_HANDLE 1
-#define MAX_FONT_HANDLES  5000
-
-struct font_handle_entry
-{
-    struct gdi_font *font;
-    WORD generation; /* generation count for reusing handle values */
-};
-
-static struct font_handle_entry font_handles[MAX_FONT_HANDLES];
-static struct font_handle_entry *next_free;
-static struct font_handle_entry *next_unused = font_handles;
+#define MAX_FONT_HANDLES  ARRAY_SIZE( font_handles )
 
 static struct font_handle_entry *handle_entry( unsigned int handle )
 {
@@ -2427,17 +2439,18 @@ static struct gdi_font *alloc_gdi_font( const WCHAR *file, void *data_ptr, SIZE_
     return font;
 }
 
-static void free_gdi_font( struct gdi_font *font )
+/* ended is set at the end of the process, when its handles have no use anymore */
+static void destroy_gdi_font( struct gdi_font *font, BOOL ended )
 {
     DWORD i;
     struct gdi_font *child, *child_next;
 
     if (font->private) font_funcs->destroy_font( font );
-    free_font_handle( font->handle );
+    if (!ended) free_font_handle( font->handle );
     LIST_FOR_EACH_ENTRY_SAFE( child, child_next, &font->child_fonts, struct gdi_font, entry )
     {
         list_remove( &child->entry );
-        free_gdi_font( child );
+        destroy_gdi_font( child, ended );
     }
     for (i = 0; i < font->gm_size; i++) free( font->gm[i] );
     free( font->otm.otmpFamilyName );
@@ -2448,6 +2461,11 @@ static void free_gdi_font( struct gdi_font *font )
     free( font->kern_pairs );
     free( font->gsub_table );
     free( font );
+}
+
+static void free_gdi_font( struct gdi_font *font )
+{
+    destroy_gdi_font( font, FALSE );
 }
 
 static inline const WCHAR *get_gdi_font_name( struct gdi_font *font )
@@ -2807,9 +2825,9 @@ static void create_child_font_list( struct gdi_font *font )
 
 /* font cache */
 
-static struct list gdi_font_list = LIST_INIT( gdi_font_list );
-static struct list unused_gdi_font_list = LIST_INIT( unused_gdi_font_list );
-static unsigned int unused_font_count;
+#define gdi_font_list        (get_win32u_process()->fonts.realized)
+#define unused_gdi_font_list (get_win32u_process()->fonts.unused)
+#define unused_font_count    (get_win32u_process()->fonts.unused_count)
 #define UNUSED_CACHE_SIZE 10
 
 static BOOL fontcmp( const struct gdi_font *font, DWORD hash, const LOGFONTW *lf,
@@ -2849,9 +2867,7 @@ static DWORD hash_font( const LOGFONTW *lf, const FMAT2 *matrix, BOOL can_use_bi
 
 static void cache_gdi_font( struct gdi_font *font )
 {
-    static DWORD cache_num = 1;
-
-    font->cache_num = cache_num++;
+    font->cache_num = ++get_win32u_process()->fonts.last_cache_num;
     font->hash = hash_font( &font->lf, &font->matrix, font->can_use_bitmap );
     list_add_head( &gdi_font_list, &font->entry );
     TRACE( "font %p\n", font );
@@ -2885,7 +2901,7 @@ static void release_gdi_font( struct gdi_font *font )
     TRACE( "font %p\n", font );
 
     /* add it to the unused list */
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     if (!--font->refcount)
     {
         list_add_head( &unused_gdi_font_list, &font->unused_entry );
@@ -2899,7 +2915,7 @@ static void release_gdi_font( struct gdi_font *font )
         }
         else unused_font_count++;
     }
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
 }
 
 static void add_font_list(HKEY hkey, const struct nls_update_font_list *fl, int dpi)
@@ -3072,8 +3088,8 @@ static void update_codepage( UINT screen_dpi )
 
     for (i = 0; i < ARRAY_SIZE(nls_update_font_list); i++)
     {
-        if (nls_update_font_list[i].ansi_cp == ansi_cp.CodePage &&
-            nls_update_font_list[i].oem_cp == oem_cp.CodePage)
+        if (nls_update_font_list[i].ansi_id == ansi_cp.CodePage &&
+            nls_update_font_list[i].oem_id == oem_cp.CodePage)
         {
             HKEY software_hkey;
             if ((software_hkey = reg_create_key( NULL, software_config_keyW,
@@ -3431,9 +3447,9 @@ static BOOL enum_face_charsets( const struct gdi_font_family *family, struct gdi
                elf.elfLogFont.lfCharSet, type, debugstr_w(elf.elfScript),
                elf.elfLogFont.lfItalic, elf.elfLogFont.lfWeight, ntm.ntmTm.ntmFlags );
         /* release section before callback (FIXME) */
-        pthread_mutex_unlock( &font_lock );
+        unix_mutex_unlock( &font_lock );
         if (!proc( &elf.elfLogFont, (TEXTMETRICW *)&ntm, type, lparam )) return FALSE;
-        pthread_mutex_lock( &font_lock );
+        unix_mutex_lock( &font_lock );
     }
     return TRUE;
 }
@@ -3452,7 +3468,7 @@ static BOOL font_EnumFonts( PHYSDEV dev, LOGFONTW *lf, font_enum_proc proc, LPAR
 
     count = create_enum_charset_list( charset, enum_charsets );
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
 
     if (lf && lf->lfFaceName[0])
     {
@@ -3488,7 +3504,7 @@ static BOOL font_EnumFonts( PHYSDEV dev, LOGFONTW *lf, font_enum_proc proc, LPAR
                 return FALSE; /* enum_face_charsets() unlocked font_lock */
 	}
     }
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return TRUE;
 }
 
@@ -3522,7 +3538,7 @@ static UINT get_glyph_index_symbol( struct gdi_font *font, UINT glyph )
 
 CPTABLEINFO *get_cptable( WORD cp )
 {
-    static CPTABLEINFO tables[100];
+    CPTABLEINFO *tables = get_win32u_process()->fonts.cptables;
     unsigned int i;
     USHORT *ptr;
     SIZE_T size;
@@ -3530,10 +3546,10 @@ CPTABLEINFO *get_cptable( WORD cp )
     if (cp == CP_ACP) return &ansi_cp;
     if (cp == CP_UTF8) return &utf8_cp;
 
-    for (i = 0; i < ARRAY_SIZE(tables) && tables[i].CodePage; i++)
+    for (i = 0; i < ARRAY_SIZE(get_win32u_process()->fonts.cptables) && tables[i].CodePage; i++)
         if (tables[i].CodePage == cp) return &tables[i];
     if (NtGetNlsSectionPtr( 11, cp, NULL, (void **)&ptr, &size )) return NULL;
-    if (i == ARRAY_SIZE(tables))
+    if (i == ARRAY_SIZE(get_win32u_process()->fonts.cptables))
     {
         ERR( "too many code pages\n" );
         return NULL;
@@ -3545,17 +3561,18 @@ CPTABLEINFO *get_cptable( WORD cp )
 /* Based on NlsValidateLocale */
 const NLS_LOCALE_DATA *get_locale_data( LCID lcid )
 {
-    static const NLS_LOCALE_HEADER *locale_table;
-    static const NLS_LOCALE_LCID_INDEX *lcids_index;
+    struct font_process *fonts = &get_win32u_process()->fonts;
+    const NLS_LOCALE_HEADER *locale_table = ReadPointerAcquire( (void **)&fonts->locales );
+    const NLS_LOCALE_LCID_INDEX *lcids_index;
     int min = 0, max;
 
     if (!locale_table)
     {
         LARGE_INTEGER size;
-        void *addr;
+        void *addr, *prev;
         LCID lcid;
         NTSTATUS status;
-        static struct
+        struct
         {
             UINT ctypes;
             UINT unknown1;
@@ -3574,13 +3591,16 @@ const NLS_LOCALE_DATA *get_locale_data( LCID lcid )
             return NULL;
         }
 
-        if (InterlockedCompareExchangePointer( (void **)&header, addr, NULL ))
-            NtUnmapViewOfSection( GetCurrentProcess(), addr );
-
+        header = addr;
         locale_table = (const NLS_LOCALE_HEADER *)((char *)header + header->locales);
-        lcids_index = (const NLS_LOCALE_LCID_INDEX *)((char *)locale_table + locale_table->lcids_offset);
+        if ((prev = InterlockedCompareExchangePointer( (void **)&fonts->locales, (void *)locale_table, NULL )))
+        {
+            NtUnmapViewOfSection( GetCurrentProcess(), addr );
+            locale_table = prev;
+        }
     }
 
+    lcids_index = (const NLS_LOCALE_LCID_INDEX *)((char *)locale_table + locale_table->lcids_offset);
     max = locale_table->nb_lcids - 1;
     while (min <= max)
     {
@@ -3836,13 +3856,13 @@ static BOOL font_GetCharABCWidths( PHYSDEV dev, UINT first, UINT count, WCHAR *c
 
     TRACE( "%p, %u, %u, %p\n", physdev->font, first, count, buffer );
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     for (i = 0; i < count; i++)
     {
         c = chars ? chars[i] : first + i;
         get_glyph_outline( physdev->font, c, GGO_METRICS, NULL, &buffer[i], 0, NULL, NULL );
     }
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return TRUE;
 }
 
@@ -3863,11 +3883,11 @@ static BOOL font_GetCharABCWidthsI( PHYSDEV dev, UINT first, UINT count, WORD *g
 
     TRACE( "%p, %u, %u, %p\n", physdev->font, first, count, buffer );
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     for (c = 0; c < count; c++, buffer++)
         get_glyph_outline( physdev->font, gi ? gi[c] : first + c, GGO_METRICS | GGO_GLYPH_INDEX,
                            NULL, buffer, 0, NULL, NULL );
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return TRUE;
 }
 
@@ -3889,7 +3909,7 @@ static BOOL font_GetCharWidth( PHYSDEV dev, UINT first, UINT count, const WCHAR 
 
     TRACE( "%p, %d, %d, %p\n", physdev->font, first, count, buffer );
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     for (i = 0; i < count; i++)
     {
         c = chars ? chars[i] : i + first;
@@ -3898,7 +3918,7 @@ static BOOL font_GetCharWidth( PHYSDEV dev, UINT first, UINT count, const WCHAR 
         else
             buffer[i] = abc.abcA + abc.abcB + abc.abcC;
     }
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return TRUE;
 }
 
@@ -4023,7 +4043,7 @@ static DWORD font_GetGlyphIndices( PHYSDEV dev, const WCHAR *str, INT count, WOR
         got_default = TRUE;
     }
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
 
     for (i = 0; i < count; i++)
     {
@@ -4052,7 +4072,7 @@ static DWORD font_GetGlyphIndices( PHYSDEV dev, const WCHAR *str, INT count, WOR
         else gi[i] = get_GSUB_vert_glyph( physdev->font, glyph );
     }
 
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return count;
 }
 
@@ -4071,9 +4091,9 @@ static DWORD font_GetGlyphOutline( PHYSDEV dev, UINT glyph, UINT format,
         dev = GET_NEXT_PHYSDEV( dev, pGetGlyphOutline );
         return dev->funcs->pGetGlyphOutline( dev, glyph, format, gm, buflen, buf, mat );
     }
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     ret = get_glyph_outline( physdev->font, glyph, format, gm, NULL, buflen, buf, mat );
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return ret;
 }
 
@@ -4091,11 +4111,11 @@ static DWORD font_GetKerningPairs( PHYSDEV dev, DWORD count, KERNINGPAIR *pairs 
         return dev->funcs->pGetKerningPairs( dev, count, pairs );
     }
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     if (physdev->font->kern_count == -1)
         physdev->font->kern_count = font_funcs->get_kerning_pairs( physdev->font,
                                                                    &physdev->font->kern_pairs );
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
 
     if (count && pairs)
     {
@@ -4188,7 +4208,7 @@ static UINT font_GetOutlineTextMetrics( PHYSDEV dev, UINT size, OUTLINETEXTMETRI
 
     if (!physdev->font->scalable) return 0;
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     if (font_funcs->set_outline_text_metrics( physdev->font ))
     {
 	ret = physdev->font->otm.otmSize;
@@ -4210,7 +4230,7 @@ static UINT font_GetOutlineTextMetrics( PHYSDEV dev, UINT size, OUTLINETEXTMETRI
             scale_outline_font_metrics( physdev->font, metrics );
         }
     }
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return ret;
 }
 
@@ -4249,14 +4269,14 @@ static BOOL font_GetTextExtentExPoint( PHYSDEV dev, const WCHAR *str, INT count,
 
     TRACE( "%p, %s, %d\n", physdev->font, debugstr_wn(str, count), count );
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     for (i = pos = 0; i < count; i++)
     {
         get_glyph_outline( physdev->font, str[i], GGO_METRICS, NULL, &abc, 0, NULL, NULL );
         pos += abc.abcA + abc.abcB + abc.abcC;
         dxs[i] = pos;
     }
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return TRUE;
 }
 
@@ -4278,7 +4298,7 @@ static BOOL font_GetTextExtentExPointI( PHYSDEV dev, const WORD *indices, INT co
 
     TRACE( "%p, %p, %d\n", physdev->font, indices, count );
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     for (i = pos = 0; i < count; i++)
     {
         get_glyph_outline( physdev->font, indices[i], GGO_METRICS | GGO_GLYPH_INDEX,
@@ -4286,7 +4306,7 @@ static BOOL font_GetTextExtentExPointI( PHYSDEV dev, const WORD *indices, INT co
         pos += abc.abcA + abc.abcB + abc.abcC;
         dxs[i] = pos;
     }
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return TRUE;
 }
 
@@ -4375,7 +4395,7 @@ static BOOL font_GetTextMetrics( PHYSDEV dev, TEXTMETRICW *metrics )
         return dev->funcs->pGetTextMetrics( dev, metrics );
     }
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     if (font_funcs->set_outline_text_metrics( physdev->font ) ||
         font_funcs->set_bitmap_text_metrics( physdev->font ))
     {
@@ -4383,7 +4403,7 @@ static BOOL font_GetTextMetrics( PHYSDEV dev, TEXTMETRICW *metrics )
         scale_font_metrics( physdev->font, metrics );
         ret = TRUE;
     }
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return ret;
 }
 
@@ -4581,7 +4601,7 @@ static HFONT font_SelectFont( PHYSDEV dev, HFONT hfont, UINT *aa_flags )
         }
         TRACE( "DC transform %f %f %f %f\n", dcmat.eM11, dcmat.eM12, dcmat.eM21, dcmat.eM22 );
 
-        pthread_mutex_lock( &font_lock );
+        unix_mutex_lock( &font_lock );
 
         font = select_font( &lf, dcmat, can_use_bitmap );
 
@@ -4598,7 +4618,7 @@ static HFONT font_SelectFont( PHYSDEV dev, HFONT hfont, UINT *aa_flags )
             *aa_flags = font_funcs->get_aa_flags( font, *aa_flags, antialias_fakes );
         }
         TRACE( "%p %s %d aa %x\n", hfont, debugstr_w(lf.lfFaceName), lf.lfHeight, *aa_flags );
-        pthread_mutex_unlock( &font_lock );
+        unix_mutex_unlock( &font_lock );
     }
     physdev->font = font;
     if (prev) release_gdi_font( prev );
@@ -4959,10 +4979,10 @@ HFONT WINAPI NtGdiHfontCreate( const void *logfont, ULONG size, ULONG type,
 #define ASSOC_CHARSET_ANSI   2
 #define ASSOC_CHARSET_SYMBOL 4
 
+#define associated_charset (get_win32u_process()->fonts.charset_flags)
+
 static DWORD get_associated_charset_info(void)
 {
-    static int associated_charset = -1;
-
     if (associated_charset == -1)
     {
         char value_buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data[32 * sizeof(WCHAR)])];
@@ -6265,7 +6285,7 @@ ULONG WINAPI NtGdiMakeFontDir( DWORD embed, BYTE *buffer, UINT size, const WCHAR
     if (path[len / sizeof(WCHAR) - 1]) return 0;
     if (wcslen( path ) != len / sizeof(WCHAR) - 1) return 0;
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     if (!(font = alloc_gdi_font( path, NULL, 0 ))) goto done;
     font->lf.lfHeight = 100;
     if (!font_funcs->load_font( font )) goto done;
@@ -6299,12 +6319,12 @@ ULONG WINAPI NtGdiMakeFontDir( DWORD embed, BYTE *buffer, UINT size, const WCHAR
 
     memcpy( buffer, &fontdir, sizeof(fontdir) );
     free_gdi_font( font );
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return fontdir.dfFace + pos;
 
 done:
     if (font) free_gdi_font( font );
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return 0;
 }
 
@@ -6398,16 +6418,16 @@ static int add_system_font_resource( const WCHAR *file, DWORD flags )
 
     /* try in %WINDIR%/fonts, needed for Fotobuch Designer */
     get_fonts_win_dir_path( file, path );
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     ret = font_funcs->add_font( path, flags );
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     /* try in datadir/fonts (or builddir/fonts), needed for Magic the Gathering Online */
     if (!ret)
     {
         get_fonts_data_dir_path( file, path );
-        pthread_mutex_lock( &font_lock );
+        unix_mutex_lock( &font_lock );
         ret = font_funcs->add_font( path, flags );
-        pthread_mutex_unlock( &font_lock );
+        unix_mutex_unlock( &font_lock );
     }
     return ret;
 }
@@ -6435,9 +6455,9 @@ static int add_font_resource( LPCWSTR file, DWORD flags )
         DWORD addfont_flags = ADDFONT_ALLOW_BITMAP | ADDFONT_ADD_RESOURCE;
 
         if (!(flags & FR_PRIVATE)) addfont_flags |= ADDFONT_ADD_TO_CACHE;
-        pthread_mutex_lock( &font_lock );
+        unix_mutex_lock( &font_lock );
         ret = font_funcs->add_font( file, addfont_flags );
-        pthread_mutex_unlock( &font_lock );
+        unix_mutex_unlock( &font_lock );
     }
     else if (!wcschr( file, '\\' ))
         ret = add_system_font_resource( file, ADDFONT_ALLOW_BITMAP | ADDFONT_ADD_RESOURCE );
@@ -6519,7 +6539,9 @@ static void load_directory_fonts( WCHAR *path, UINT flags )
             {
                 memcpy( path + len, info->FileName, info->FileNameLength );
                 path[len + info->FileNameLength / sizeof(WCHAR)] = 0;
+                unix_mutex_lock( &font_lock );
                 font_funcs->add_font( path, flags );
+                unix_mutex_unlock( &font_lock );
             }
             if (!info->NextEntryOffset) break;
             info = (FILE_BOTH_DIR_INFORMATION *)((char *)info + info->NextEntryOffset);
@@ -6723,11 +6745,27 @@ static HKEY open_hkcu(void)
     return reg_open_key( NULL, bufferW, len * sizeof(WCHAR) );
 }
 
+static UINT options_dpi;
+
+/* the options of the session; the first process reads them through its own keys */
+static int init_session_font_options(void)
+{
+    options_dpi = init_font_options();
+    return !is_thread_terminating();
+}
+
+static int init_font_backend(void)
+{
+    font_funcs = init_freetype_lib();
+    return 1;
+}
+
 /***********************************************************************
  *              font_init
  */
 UINT font_init(void)
 {
+    static struct unix_once options_once = UNIX_ONCE_INIT, backend_once = UNIX_ONCE_INIT;
     OBJECT_ATTRIBUTES attr = { sizeof(attr) };
     UNICODE_STRING name;
     HANDLE mutex;
@@ -6743,16 +6781,18 @@ UINT font_init(void)
 
     if (!(hkcu_key = open_hkcu())) return 0;
     wine_fonts_key = reg_create_key( hkcu_key, wine_fonts_keyW, sizeof(wine_fonts_keyW), 0, NULL );
-    if (wine_fonts_key) dpi = init_font_options();
+    if (wine_fonts_key && unix_once( &options_once, init_session_font_options )) dpi = options_dpi;
     if (!dpi) return 96;
     update_codepage( dpi );
 
-    if (!(font_funcs = init_freetype_lib()))
-        return dpi;
+    unix_once( &backend_once, init_font_backend );
+    if (!font_funcs) return dpi;
 
     load_system_bitmap_fonts();
     load_file_system_fonts();
+    unix_mutex_lock( &font_lock );
     font_funcs->load_fonts();
+    unix_mutex_unlock( &font_lock );
 
     attr.Attributes = OBJ_OPENIF;
     attr.ObjectName = &name;
@@ -6798,15 +6838,21 @@ INT WINAPI NtGdiAddFontResourceW( const WCHAR *str, ULONG size, ULONG files, DWO
     return add_font_resource( str, flags );
 }
 
+struct memory_font
+{
+    struct list entry;
+    char        data[];
+};
+
 /***********************************************************************
  *           NtGdiAddFontMemResourceEx    (win32u.@)
  */
 HANDLE WINAPI NtGdiAddFontMemResourceEx( void *ptr, DWORD size, void *dv, ULONG dv_size,
                                          DWORD *count )
 {
+    struct memory_font *copy;
     HANDLE ret;
     DWORD num_fonts;
-    void *copy;
 
     if (!ptr || !size || !count)
     {
@@ -6814,12 +6860,13 @@ HANDLE WINAPI NtGdiAddFontMemResourceEx( void *ptr, DWORD size, void *dv, ULONG 
         return NULL;
     }
     if (!font_funcs) return NULL;
-    if (!(copy = malloc( size ))) return NULL;
-    memcpy( copy, ptr, size );
+    if (!(copy = malloc( offsetof( struct memory_font, data ) + size ))) return NULL;
+    memcpy( copy->data, ptr, size );
 
-    pthread_mutex_lock( &font_lock );
-    num_fonts = font_funcs->add_mem_font( copy, size, ADDFONT_ALLOW_BITMAP | ADDFONT_ADD_RESOURCE );
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_lock( &font_lock );
+    num_fonts = font_funcs->add_mem_font( copy->data, size, ADDFONT_ALLOW_BITMAP | ADDFONT_ADD_RESOURCE );
+    if (num_fonts) list_add_tail( &get_win32u_process()->fonts.memory_fonts, &copy->entry );
+    unix_mutex_unlock( &font_lock );
 
     if (!num_fonts)
     {
@@ -6830,7 +6877,7 @@ HANDLE WINAPI NtGdiAddFontMemResourceEx( void *ptr, DWORD size, void *dv, ULONG 
     /* FIXME: is the handle only for use in RemoveFontMemResourceEx or should it be a true handle?
      * For now return something unique but quite random
      */
-    ret = (HANDLE)((INT_PTR)copy ^ 0x87654321);
+    ret = (HANDLE)((INT_PTR)copy->data ^ 0x87654321);
 
     __TRY
     {
@@ -6845,6 +6892,50 @@ HANDLE WINAPI NtGdiAddFontMemResourceEx( void *ptr, DWORD size, void *dv, ULONG 
     __ENDTRY
     TRACE( "Returning handle %p\n", ret );
     return ret;
+}
+
+/***********************************************************************
+ *           free_process_fonts
+ *
+ * Frees the fonts of a process that has ended. Returns FALSE while a thread of another process uses
+ * the font backend, which knows the realized fonts.
+ */
+BOOL free_process_fonts( struct win32u_process *process )
+{
+    struct font_process *fonts = &process->fonts;
+    struct gdi_font *font, *next_font;
+    struct gdi_font_family *family, *next_family;
+    struct gdi_font_face *face, *next_face;
+    struct gdi_font_subst *subst, *next_subst;
+    struct gdi_font_link *link, *next_link;
+    struct gdi_font_link_entry *entry, *next_entry;
+    struct memory_font *copy, *next_copy;
+
+    if (!unix_mutex_trylock( &font_lock )) return FALSE;
+
+    LIST_FOR_EACH_ENTRY_SAFE( font, next_font, &fonts->realized, struct gdi_font, entry )
+        destroy_gdi_font( font, TRUE );
+
+    WINE_RB_FOR_EACH_ENTRY_DESTRUCTOR( family, next_family, &fonts->families, struct gdi_font_family, name_entry )
+    {
+        LIST_FOR_EACH_ENTRY_SAFE( face, next_face, &family->faces, struct gdi_font_face, entry )
+            free_face( face );
+        free( family );
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( subst, next_subst, &fonts->substitutes, struct gdi_font_subst, entry )
+        free( subst );
+    LIST_FOR_EACH_ENTRY_SAFE( link, next_link, &fonts->links, struct gdi_font_link, entry )
+    {
+        LIST_FOR_EACH_ENTRY_SAFE( entry, next_entry, &link->links, struct gdi_font_link_entry, entry )
+            free( entry );
+        free( link );
+    }
+    /* the faces and the realized fonts that were made from these are gone now */
+    LIST_FOR_EACH_ENTRY_SAFE( copy, next_copy, &fonts->memory_fonts, struct memory_font, entry )
+        free( copy );
+
+    unix_mutex_unlock( &font_lock );
+    return TRUE;
 }
 
 /***********************************************************************
@@ -6957,7 +7048,7 @@ BOOL WINAPI NtGdiGetFontFileData( DWORD instance_id, DWORD file_index, UINT64 *o
     BOOL ret = FALSE;
 
     if (!font_funcs) return FALSE;
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
     if ((font = get_font_from_handle( instance_id )))
     {
         if (font->ttc_item_offset) tag = MS_TTCF_TAG;
@@ -6967,7 +7058,7 @@ BOOL WINAPI NtGdiGetFontFileData( DWORD instance_id, DWORD file_index, UINT64 *o
         else
             RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
     }
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     return ret;
 }
 
@@ -6981,7 +7072,7 @@ BOOL WINAPI NtGdiGetFontFileInfo( DWORD instance_id, DWORD file_index, struct fo
     struct gdi_font *font;
     BOOL ret = FALSE;
 
-    pthread_mutex_lock( &font_lock );
+    unix_mutex_lock( &font_lock );
 
     if ((font = get_font_from_handle( instance_id )))
     {
@@ -6996,7 +7087,7 @@ BOOL WINAPI NtGdiGetFontFileInfo( DWORD instance_id, DWORD file_index, struct fo
         else RtlSetLastWin32Error( ERROR_INSUFFICIENT_BUFFER );
     }
 
-    pthread_mutex_unlock( &font_lock );
+    unix_mutex_unlock( &font_lock );
     if (needed) *needed = required_size;
     return ret;
 }

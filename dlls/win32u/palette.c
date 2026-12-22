@@ -3,6 +3,7 @@
  *
  * Copyright 1993,1994 Alexandre Julliard
  * Copyright 1996 Alex Korobka
+ * Changed for Paneport on 2026-12-22: keeps the realized palettes of each Windows process apart, and frees its palettes at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -47,18 +48,20 @@ typedef struct tagPALETTEOBJ
 static INT PALETTE_GetObject( HGDIOBJ handle, INT count, LPVOID buffer );
 static BOOL PALETTE_UnrealizeObject( HGDIOBJ handle );
 static BOOL PALETTE_DeleteObject( HGDIOBJ handle );
+static void PALETTE_FreeObject( struct gdi_obj_header *obj );
 
 static const struct gdi_obj_funcs palette_funcs =
 {
     PALETTE_GetObject,        /* pGetObjectW */
     PALETTE_UnrealizeObject,  /* pUnrealizeObject */
-    PALETTE_DeleteObject      /* pDeleteObject */
+    PALETTE_DeleteObject,     /* pDeleteObject */
+    PALETTE_FreeObject        /* pFreeObject */
 };
 
 static UINT SystemPaletteUse = SYSPAL_STATIC;  /* currently not considered */
 
-static HPALETTE hPrimaryPalette = 0; /* used for WM_PALETTECHANGED */
-static HPALETTE hLastRealizedPalette = 0; /* UnrealizeObject() needs it */
+#define hPrimaryPalette      (get_win32u_process()->palettes.primary)  /* used for WM_PALETTECHANGED */
+#define hLastRealizedPalette (get_win32u_process()->palettes.realized) /* UnrealizeObject() needs it */
 
 
 /***********************************************************************
@@ -497,9 +500,20 @@ static BOOL PALETTE_DeleteObject( HGDIOBJ handle )
 
     PALETTE_UnrealizeObject( handle );
     if (!(obj = free_gdi_handle( handle ))) return FALSE;
+    PALETTE_FreeObject( &obj->obj );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           PALETTE_FreeObject
+ */
+static void PALETTE_FreeObject( struct gdi_obj_header *header )
+{
+    PALETTEOBJ *obj = CONTAINING_RECORD( header, PALETTEOBJ, obj );
+
     free( obj->entries );
     free( obj );
-    return TRUE;
 }
 
 

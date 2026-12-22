@@ -3,6 +3,7 @@
  *
  * Copyright 1993, 1994 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: knows the desktop window that the server created for this process.
+ * Changed for Paneport on 2026-12-22: keeps the user objects, the client surfaces and the startup flags of each Windows process apart, and frees them at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -40,7 +41,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(win);
 
 static const struct ratio no_dpi;
 
-static void *client_objects[MAX_USER_HANDLES];
+#define client_objects (get_win32u_process()->windows.objects)
+#define client_object_types (get_win32u_process()->windows.object_types)
 
 #define SWP_AGG_NOGEOMETRYCHANGE \
     (SWP_NOSIZE | SWP_NOCLIENTSIZE | SWP_NOZORDER)
@@ -55,8 +57,8 @@ static void *client_objects[MAX_USER_HANDLES];
 #define PLACE_MAX		0x0002
 #define PLACE_RECT		0x0004
 
-static volatile unsigned int startup_info_flags;
-static unsigned int startup_show_window;
+#define startup_info_flags  (get_win32u_process()->windows.startup_flags)
+#define startup_show_window (get_win32u_process()->windows.startup_show)
 
 static unsigned int set_startup_info_flags( unsigned int mask, unsigned int flags )
 {
@@ -97,6 +99,7 @@ HANDLE alloc_user_handle( void *ptr, unsigned short type )
         UINT index = USER_HANDLE_TO_INDEX( handle );
 
         assert( index < MAX_USER_HANDLES );
+        client_object_types[index] = type;
         InterlockedExchangePointer( &client_objects[index], ptr );
     }
     return handle;
@@ -257,6 +260,7 @@ static void set_user_handle_ptr( HANDLE handle, void *ptr )
 {
     WORD index = USER_HANDLE_TO_INDEX(handle);
     assert( index < MAX_USER_HANDLES );
+    client_object_types[index] = NTUSER_OBJ_WINDOW;
     InterlockedExchangePointer( &client_objects[index], ptr );
 }
 
@@ -292,9 +296,9 @@ void *free_user_handle( HANDLE handle, unsigned short type )
     return ptr;
 }
 
-static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct list client_surfaces = LIST_INIT( client_surfaces ); /* non-owning used client surfaces */
-static struct list unused_surfaces = LIST_INIT( unused_surfaces ); /* owning unused client surfaces */
+#define surfaces_lock   (get_win32u_process()->windows.clients_lock)
+#define client_surfaces (get_win32u_process()->windows.used_clients)
+#define unused_surfaces (get_win32u_process()->windows.unused_clients)
 
 static void client_surface_detach_locked( struct client_surface *surface )
 {
@@ -323,14 +327,14 @@ void detach_client_surfaces( HWND hwnd )
 {
     struct client_surface *surface, *next;
 
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
 
     LIST_FOR_EACH_ENTRY_SAFE( surface, next, &client_surfaces, struct client_surface, entry )
         if (surface->hwnd == hwnd) client_surface_detach_locked( surface );
     LIST_FOR_EACH_ENTRY_SAFE( surface, next, &unused_surfaces, struct client_surface, entry )
         if (surface->hwnd == hwnd) client_surface_release_locked( surface );
 
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 }
 
 static RECT get_client_surface_rects( HWND toplevel, HWND hwnd, RECT *monitor_rect )
@@ -380,7 +384,7 @@ void update_client_surfaces( HWND hwnd )
     struct client_surface *surface, *next;
     UINT count = 0;
 
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
 
     LIST_FOR_EACH_ENTRY_SAFE( surface, next, &client_surfaces, struct client_surface, entry )
     {
@@ -392,7 +396,7 @@ void update_client_surfaces( HWND hwnd )
     LIST_FOR_EACH_ENTRY_SAFE( surface, next, &unused_surfaces, struct client_surface, entry )
         if (surface->hwnd == hwnd && count++) client_surface_release_locked( surface );
 
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 }
 
 void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd, int format, BOOL raw )
@@ -423,9 +427,9 @@ void client_surface_add_ref( struct client_surface *surface )
 
 void client_surface_release( struct client_surface *surface )
 {
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
     client_surface_release_locked( surface );
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 }
 
 void client_surface_present( struct client_surface *surface )
@@ -433,7 +437,7 @@ void client_surface_present( struct client_surface *surface )
     HDC hdc = 0;
     HWND hwnd;
 
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
     if ((hwnd = surface->hwnd))
     {
         client_surface_update_locked( surface );
@@ -441,24 +445,24 @@ void client_surface_present( struct client_surface *surface )
         surface->funcs->present( surface, hdc );
         if (hdc) NtUserReleaseDC( hwnd, hdc );
     }
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 }
 
 void client_surface_update( struct client_surface *surface )
 {
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
     if (surface->hwnd) client_surface_update_locked( surface );
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 }
 
 BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space )
 {
     BOOL ret;
 
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
     if (!surface->hwnd || !surface->funcs->set_color_space) ret = FALSE;
     else ret = surface->funcs->set_color_space( surface, color_space );
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 
     return ret;
 }
@@ -467,7 +471,7 @@ BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size
 {
     BOOL updated;
 
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
 
     virtual_size->cx = max( 1, surface->virtual_rect.right - surface->virtual_rect.left );
     virtual_size->cy = max( 1, surface->virtual_rect.bottom - surface->virtual_rect.top );
@@ -476,7 +480,7 @@ BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size
     updated = surface->updated;
     surface->updated = FALSE;
 
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 
     return updated;
 }
@@ -485,7 +489,7 @@ void use_window_client_surface( struct client_surface *surface, BOOL use )
 {
     TRACE( "surface %s, use %u\n", debugstr_client_surface( surface ), use );
 
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
 
     if (!surface->hwnd)
         WARN( "surface %s has been detached already, ignoring.\n", debugstr_client_surface( surface ) );
@@ -502,14 +506,14 @@ void use_window_client_surface( struct client_surface *surface, BOOL use )
         client_surface_add_ref( surface );
     }
 
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 }
 
 struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL raw )
 {
     struct client_surface *surface;
 
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
 
     LIST_FOR_EACH_ENTRY( surface, &unused_surfaces, struct client_surface, entry )
     {
@@ -521,7 +525,7 @@ struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL ra
     }
     if (&surface->entry == &unused_surfaces) surface = NULL;
 
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 
     if (surface) TRACE( "Reusing surface %s\n", debugstr_client_surface( surface ) );
     return surface ? surface : user_driver->pCreateClientSurface( hwnd, format, raw );
@@ -532,10 +536,10 @@ BOOL is_client_surface_window( struct client_surface *surface, HWND hwnd )
     BOOL ret;
 
     if (!surface) return FALSE;
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
     if (hwnd) ret = surface->hwnd == hwnd;
     else ret = surface->hwnd != NULL;
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 
     return ret;
 }
@@ -5461,6 +5465,57 @@ static void free_window_handle( HWND hwnd )
         free( win->text );
         free( win );
     }
+}
+
+/***********************************************************************
+ *           free_process_user_objects
+ *
+ * Frees what the user handles of a process that has ended stood for, and its client surfaces.
+ */
+void free_process_user_objects( struct win32u_process *process )
+{
+    struct client_surface *surface, *next;
+    UINT i;
+
+    for (i = 0; i < MAX_USER_HANDLES; i++)
+    {
+        void *ptr = process->windows.objects[i];
+
+        if (!ptr) continue;
+        switch (process->windows.object_types[i])
+        {
+        case NTUSER_OBJ_WINDOW:
+        {
+            WND *win = ptr;
+
+            free_process_surface( win->surface );
+            free( win->pScroll );
+            free( win->text );
+            free( win );
+            break;
+        }
+        case NTUSER_OBJ_WINPOS:
+        {
+            DWP *dwp = ptr;
+
+            free( dwp->winpos );
+            free( dwp );
+            break;
+        }
+        case NTUSER_OBJ_MENU:
+            free_menu( ptr );
+            break;
+        case NTUSER_OBJ_ICON:
+            free_icon( ptr );
+            break;
+        default:  /* a single block */
+            free( ptr );
+            break;
+        }
+    }
+
+    LIST_FOR_EACH_ENTRY_SAFE( surface, next, &process->windows.unused_clients, struct client_surface, entry )
+        client_surface_release_locked( surface );
 }
 
 /***********************************************************************

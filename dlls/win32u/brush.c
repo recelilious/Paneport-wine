@@ -2,6 +2,7 @@
  * GDI brush objects
  *
  * Copyright 1993, 1994  Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: frees the objects of a Windows process that has ended.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -45,12 +46,14 @@ typedef struct
 
 static INT BRUSH_GetObject( HGDIOBJ handle, INT count, LPVOID buffer );
 static BOOL BRUSH_DeleteObject( HGDIOBJ handle );
+static void BRUSH_FreeObject( struct gdi_obj_header *obj );
 
 static const struct gdi_obj_funcs brush_funcs =
 {
     BRUSH_GetObject,     /* pGetObjectW */
     NULL,                /* pUnrealizeObject */
-    BRUSH_DeleteObject   /* pDeleteObject */
+    BRUSH_DeleteObject,  /* pDeleteObject */
+    BRUSH_FreeObject     /* pFreeObject */
 };
 
 
@@ -345,9 +348,20 @@ static BOOL BRUSH_DeleteObject( HGDIOBJ handle )
     BRUSHOBJ *brush = free_gdi_handle( handle );
 
     if (!brush) return FALSE;
+    BRUSH_FreeObject( &brush->obj );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           BRUSH_FreeObject
+ */
+static void BRUSH_FreeObject( struct gdi_obj_header *obj )
+{
+    BRUSHOBJ *brush = CONTAINING_RECORD( obj, BRUSHOBJ, obj );
+
     free_brush_pattern( &brush->pattern );
     free( brush );
-    return TRUE;
 }
 
 
