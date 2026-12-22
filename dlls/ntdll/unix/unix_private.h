@@ -111,6 +111,9 @@ static inline ULONG_PTR get_system_affinity_mask(void)
 #define FD_CACHE_ENTRIES          128
 #define INPROC_SYNC_CACHE_ENTRIES 128
 
+/* how many records there can be at once; the slot of a record is below it, and 0 is first_process's */
+#define PROCESS_SLOTS 64
+
 struct ntdll_process
 {
     struct unix_process unix_process;   /* the part that every Unix library sees */
@@ -588,12 +591,21 @@ struct wine_address_space_stats
                             * it stops counting once the host has its room */
 };
 
+/* the views of memory of one process */
+struct wine_process_memory_stats
+{
+    ULONG64 views;         /* number of its allocations and of the files and images that it maps */
+    ULONG64 bytes;         /* and their size, with the pages that are only reserved */
+};
+
 extern BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned int count );
 extern void virtual_get_jit_pool_stats( struct wine_jit_pool_stats *stats );
 extern void virtual_get_jit_pool_failure( char *buffer, size_t size );
 extern BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULONG64 *ranges,
                                                unsigned int count );
 extern void virtual_get_address_space_stats( struct wine_address_space_stats *stats );
+extern void virtual_get_process_stats( const struct ntdll_process *process,
+                                       struct wine_process_memory_stats *stats );
 extern void wait_suspend( CONTEXT *context );
 extern NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
                                   CONTEXT *context, BOOL first_chance );

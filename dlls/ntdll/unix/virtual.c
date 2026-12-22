@@ -141,6 +141,7 @@ struct file_view
     void         *base;          /* base address */
     size_t        size;          /* size in bytes */
     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
+    unsigned int  owner;         /* slot of the process that made it, 0 for one that all processes share */
 };
 
 /* per-page protection flags */
@@ -257,6 +258,7 @@ static int uffd_fd, pagemap_fd;
 
 static struct file_view *view_block_start, *view_block_end, *next_free_view;
 static const size_t view_block_size = 0x100000;
+static struct wine_process_memory_stats owner_stats[PROCESS_SLOTS];  /* the views of each owner */
 #define force_exec_prot         (get_process()->force_exec)
 #define enable_write_exceptions (get_process()->write_exceptions)
 
@@ -2295,6 +2297,8 @@ static void unregister_view( struct file_view *view )
 {
     mem_area_remove_view( view );
     wine_rb_remove( &views_tree, &view->entry );
+    owner_stats[view->owner].views--;
+    owner_stats[view->owner].bytes -= view->size;
 }
 
 
@@ -2393,6 +2397,24 @@ static void register_view( struct file_view *view )
 {
     wine_rb_put( &views_tree, view->base, &view->entry );
     mem_area_add_view( view );
+    owner_stats[view->owner].views++;
+    owner_stats[view->owner].bytes += view->size;
+}
+
+
+/***********************************************************************
+ *           share_view
+ *
+ * Make a view one of those that every process of single-process mode uses, and that stay when the
+ * process that made it ends. virtual_mutex must be held by caller.
+ */
+static void share_view( struct file_view *view )
+{
+    owner_stats[view->owner].views--;
+    owner_stats[view->owner].bytes -= view->size;
+    view->owner = 0;
+    owner_stats[view->owner].views++;
+    owner_stats[view->owner].bytes += view->size;
 }
 
 
@@ -2433,6 +2455,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
     view->base    = base;
     view->size    = size;
     view->protect = vprot;
+    view->owner   = get_process()->unix_process.slot;
     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
     set_page_vprot( base, size, vprot );
 
@@ -3213,6 +3236,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
         new_view->base    = base + size;
         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
         new_view->protect = view->protect;
+        new_view->owner   = view->owner;
 
         unregister_view( view );
         view->size = base - (char *)view->base;
@@ -3645,6 +3669,17 @@ BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULO
 void virtual_get_address_space_stats( struct wine_address_space_stats *stats )
 {
     *stats = session_address_stats;
+}
+
+
+/***********************************************************************
+ *           virtual_get_process_stats
+ *
+ * Any thread, one of no process too.
+ */
+void virtual_get_process_stats( const struct ntdll_process *process, struct wine_process_memory_stats *stats )
+{
+    *stats = owner_stats[process->unix_process.slot];
 }
 
 
@@ -5577,6 +5612,7 @@ static int reserve_user_shared_data(void)
     user_shared_data = view->base;
 #endif
 
+    share_view( view );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return TRUE;
 }
@@ -5744,15 +5780,17 @@ struct thread_data *virtual_alloc_thread_data(void)
 
 
 /***********************************************************************
- *           free_thread_memory
+ *           free_process_memory
  *
- * Free a block of private memory that belonged to a thread. virtual_mutex must be held by caller.
+ * Free a block of private memory of a process, which may be another than the caller's. The address
+ * may come from memory that the process can write. virtual_mutex must be held by caller.
  */
-static void free_thread_memory( void *base )
+static void free_process_memory( struct ntdll_process *process, void *base )
 {
     struct file_view *view = find_view( base, 0 );
 
-    if (view && view->base == base && is_view_valloc( view )) delete_view( view );
+    if (!view || view->base != base || view->owner != process->unix_process.slot) return;
+    if (is_view_valloc( view )) delete_view( view );
 }
 
 
@@ -5772,12 +5810,12 @@ void virtual_free_thread_data( struct thread_data *data )
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!(teb = data->teb)) goto done;
 
-    if (teb->DeallocationStack) free_thread_memory( teb->DeallocationStack );
+    if (teb->DeallocationStack) free_process_memory( process, teb->DeallocationStack );
 #ifdef __aarch64__
-    if (teb->ChpeV2CpuAreaInfo) free_thread_memory( teb->ChpeV2CpuAreaInfo );
+    if (teb->ChpeV2CpuAreaInfo) free_process_memory( process, teb->ChpeV2CpuAreaInfo );
 #endif
     if ((wow_teb = get_wow_teb( teb )) && (ptr = ULongToPtr( wow_teb->DeallocationStack )))
-        free_thread_memory( ptr );
+        free_process_memory( process, ptr );
 
     signal_free_thread( teb );
     list_remove( &data->entry );
@@ -5787,7 +5825,7 @@ void virtual_free_thread_data( struct thread_data *data )
     process->free_tebs = ptr;
 
  done:
-    free_thread_memory( data );
+    free_process_memory( process, data );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 }
 

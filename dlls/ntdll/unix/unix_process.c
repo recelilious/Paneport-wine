@@ -189,7 +189,7 @@ struct process_slot
     unsigned int          reaped;    /* counts the processes that were reaped, to tell the oldest */
 };
 
-static struct process_slot process_slots[64] = { { &first_process } };
+static struct process_slot process_slots[PROCESS_SLOTS] = { { &first_process } };
 
 C_ASSERT( ARRAY_SIZE(process_slots) == 8 * sizeof(((struct unix_library *)0)->processes) );
 
