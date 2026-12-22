@@ -8,7 +8,7 @@
  * Changed for Paneport on 2026-12-05: the render callback of the virtual device takes no lock.
  * Changed for Paneport on 2026-12-05: an event-driven stream of the virtual device has at least 100 ms of buffer.
  * Changed for Paneport on 2026-12-05: the outputs of the virtual device are checked for polling streams too.
- * Changed for Paneport on 2026-12-22: takes a stream's lock through the counted functions of wine/unix_process.h.
+ * Changed for Paneport on 2026-12-22: a stream belongs to a Windows process, and its lock is counted (wine/unix_process.h).
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -83,6 +83,7 @@
 #include "wine/unix_process.h"
 
 #include "unixlib.h"
+#include "audio_process.h"
 #include "output.h"
 
 #if !TARGET_OS_IPHONE && (!defined(MAC_OS_VERSION_12_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_12_0)
@@ -93,6 +94,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
 
 struct coreaudio_stream
 {
+    struct audio_process *process; /* whose stream it is */
+    struct list entry;     /* in the process's list */
+
     os_unfair_lock lock;
     AudioComponentInstance unit;
     AudioConverterRef converter;
@@ -125,7 +129,50 @@ struct coreaudio_stream
     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
 };
 
-static ULONG_PTR zero_bits = 0;
+#define zero_bits (get_audio_process()->zero_bits)
+
+/* Held to change the list of a process's streams, and to go through it at the process's end. */
+static pthread_mutex_t streams_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* The state of a process, made at the first call. Two threads of the process can come here at once. */
+static struct audio_process *make_process(struct unix_process *process)
+{
+    void **slot = &process->libs[UNIX_PROCESS_AUDIO], *other = NULL;
+    struct audio_process *state;
+
+    if((state = __atomic_load_n(slot, __ATOMIC_ACQUIRE))) return state;
+    if(!(state = calloc(1, sizeof(*state)))) return NULL;
+    list_init(&state->streams);
+    if(__atomic_compare_exchange_n(slot, &other, state, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return state;
+    free(state);
+    return other;
+}
+
+struct audio_process *get_audio_process(void)
+{
+    return make_process(get_unix_process());
+}
+
+/* ntdll calls this for a process that loads the driver. A process that came here without it gets its
+ * state from its first call that needs it. */
+DECLSPEC_EXPORT int __wine_unix_process_init(struct unix_process *process)
+{
+    return make_process(process) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+static void add_stream(struct coreaudio_stream *stream)
+{
+    unix_mutex_lock(&streams_mutex);
+    list_add_tail(&stream->process->streams, &stream->entry);
+    unix_mutex_unlock(&streams_mutex);
+}
+
+static void remove_stream(struct coreaudio_stream *stream)
+{
+    unix_mutex_lock(&streams_mutex);
+    list_remove(&stream->entry);
+    unix_mutex_unlock(&streams_mutex);
+}
 
 static NTSTATUS unix_not_implemented(void *args)
 {
@@ -915,11 +962,12 @@ static NTSTATUS hal_create_stream(void *args)
 
     params->result = S_OK;
 
-    if (!(stream = calloc(1, sizeof(*stream)))) {
+    if (!get_audio_process() || !(stream = calloc(1, sizeof(*stream)))) {
         params->result = E_OUTOFMEMORY;
         return STATUS_SUCCESS;
     }
 
+    stream->process = get_audio_process();
     stream->fmt = clone_format(params->fmt);
     if(!stream->fmt){
         params->result = E_OUTOFMEMORY;
@@ -1013,6 +1061,7 @@ end:
         free(stream->fmt);
         free(stream);
     } else {
+        add_stream(stream);
         *params->channel_count = params->fmt->nChannels;
         *params->stream = (stream_handle)(UINT_PTR)stream;
     }
@@ -1033,6 +1082,11 @@ static NTSTATUS unix_release_stream( void *args )
         NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
         NtClose(stream->timer_thread);
     }
+
+    /* the end of the process finds a stream in the list only, so this thread must not end between
+     * here and the last step: the count of a lock keeps it */
+    __wine_unix_lock_enter();
+    remove_stream(stream);
 
     if(stream->output) output_close(stream->output);
     free(stream->volumes);
@@ -1058,6 +1112,7 @@ static NTSTATUS unix_release_stream( void *args )
     }
     free(stream->fmt);
     free(stream);
+    __wine_unix_lock_leave();
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -2155,11 +2210,12 @@ static NTSTATUS virtual_create_stream(void *args)
         return STATUS_SUCCESS;
     }
 
-    if(!(stream = calloc(1, sizeof(*stream)))){
+    if(!get_audio_process() || !(stream = calloc(1, sizeof(*stream)))){
         params->result = E_OUTOFMEMORY;
         return STATUS_SUCCESS;
     }
 
+    stream->process = get_audio_process();
     stream->flow = params->flow;
     stream->flags = params->flags;
     stream->share = params->share;
@@ -2205,8 +2261,8 @@ static NTSTATUS virtual_create_stream(void *args)
         mask = ((WAVEFORMATEXTENSIBLE *)stream->fmt)->dwChannelMask;
 
     /* as with a device, the output runs from here on and plays silence until the stream starts */
-    if(output_open(&stream->dev_desc, mask, stream->period_frames, virtual_render_cb, stream,
-                   &stream->output) != noErr){
+    if(output_open(stream->process, &stream->dev_desc, mask, stream->period_frames, virtual_render_cb,
+                   stream, &stream->output) != noErr){
         WARN("Couldn't open the output\n");
         params->result = AUDCLNT_E_ENDPOINT_CREATE_FAILED;
     }
@@ -2221,6 +2277,7 @@ end:
         free(stream->fmt);
         free(stream);
     }else{
+        add_stream(stream);
         *params->channel_count = params->fmt->nChannels;
         *params->stream = (stream_handle)(UINT_PTR)stream;
     }
@@ -2307,10 +2364,18 @@ static NTSTATUS unix_get_endpoint_ids(void *args)
 
 static NTSTATUS unix_create_stream(void *args)
 {
+    NTSTATUS status;
+
+    /* as in unix_release_stream: the thread must not end between the start of a stream's device
+     * and the stream's place in the list */
+    __wine_unix_lock_enter();
 #if !TARGET_OS_IPHONE
-    if(!output_available()) return hal_create_stream(args);
+    if(!output_available()) status = hal_create_stream(args);
+    else
 #endif
-    return virtual_create_stream(args);
+    status = virtual_create_stream(args);
+    __wine_unix_lock_leave();
+    return status;
 }
 
 static NTSTATUS unix_get_mix_format(void *args)
@@ -2415,6 +2480,7 @@ static NTSTATUS unix_wow64_process_attach(void *args)
 {
     SYSTEM_BASIC_INFORMATION info;
 
+    if(!get_audio_process()) return STATUS_NO_MEMORY;
     NtQuerySystemInformation(SystemEmulationBasicInformation, &info, sizeof(info), NULL);
     zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
     return STATUS_SUCCESS;

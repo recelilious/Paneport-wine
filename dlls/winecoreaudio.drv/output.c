@@ -140,7 +140,8 @@ static int register_handler(void)
     return 1;
 }
 
-OSStatus output_open( const AudioStreamBasicDescription *desc, UInt32 channel_mask,
+OSStatus output_open( const struct audio_process *process,
+                      const AudioStreamBasicDescription *desc, UInt32 channel_mask,
                       UInt32 period_frames, AURenderCallback render, void *user,
                       struct output **ret )
 {
@@ -153,6 +154,7 @@ OSStatus output_open( const AudioStreamBasicDescription *desc, UInt32 channel_ma
     output->period_frames = period_frames;
     output->render = render;
     output->user = user;
+    output->process = process;
 
     block_signals( &old_set );
     unix_once( &bridge_once, register_handler );

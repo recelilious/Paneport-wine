@@ -38,6 +38,7 @@
 
 #include <AudioUnit/AudioUnit.h>
 
+struct audio_process;
 struct output;
 
 struct output_backend
@@ -62,20 +63,22 @@ struct output
     UInt32 period_frames;
     AURenderCallback render;
     void *user;
-    unsigned int id;     /* counts the outputs of the process from 1 */
+    const struct audio_process *process; /* the Windows process whose stream it plays */
+    unsigned int id;     /* counts the outputs of the session from 1 */
     void *device;        /* the back end's, or NULL while the audio is inactive or after a failed start */
     int failed;          /* whether the last start failed */
     struct output *prev, *next;
 };
 
-/* Whether the streams of this process play through the virtual device. Where it returns 0, which
- * only macOS does, the driver drives the Mac's devices as upstream does. */
+/* Whether the session's streams play through the virtual device. Where it returns 0, which only
+ * macOS does, the driver drives the Mac's devices as upstream does. */
 extern int output_available(void);
 
 /* Opens an output and, while the audio is active, starts its device. A device that does not start
  * does not fail the call, which fails only for want of memory: the output stays, without sound,
  * until a later check or change of the audio's state starts it. */
-extern OSStatus output_open( const AudioStreamBasicDescription *desc, UInt32 channel_mask,
+extern OSStatus output_open( const struct audio_process *process,
+                             const AudioStreamBasicDescription *desc, UInt32 channel_mask,
                              UInt32 period_frames, AURenderCallback render, void *user,
                              struct output **ret );
 extern void output_close( struct output *output );
