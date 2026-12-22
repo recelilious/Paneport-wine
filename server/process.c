@@ -3,7 +3,7 @@
  *
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, never sends SIGKILL, reports the end of each process to the host, and terminates processes for the host.
- * Changed for Paneport on 2026-12-22: names a process that the host ends by the number that ntdll gave it, since the process may not have learned its id yet.
+ * Changed for Paneport on 2026-12-22: names a process that the host ends by the number that ntdll gave it, since the process may not have learned its id yet, and ends the server at once when it is told to stop and no process runs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -545,7 +545,8 @@ void shutdown_master_socket(void)
         remove_timeout_user( shutdown_timeout );
         shutdown_timeout = NULL;
     }
-    close_master_socket( 2 * -TICKS_PER_SEC );  /* for SIGKILL timeouts */
+    /* for SIGKILL timeouts; in single-process mode no process waits for one */
+    close_master_socket( paneport_mode && !running_processes ? 0 : 2 * -TICKS_PER_SEC );
 }
 
 /* final cleanup once we are sure a process is really dead */
