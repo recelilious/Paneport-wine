@@ -60,6 +60,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 # include <mach/mach.h>
+# include <pthread/qos.h>
 # include <TargetConditionals.h>
 #endif
 
@@ -608,6 +609,11 @@ struct paneport_thread
 {
     LONG               used;     /* the slot belongs to a thread */
     LONG               tid;      /* the thread's Unix tid as the server knows it, 0 when free */
+    LONG               serial;   /* counts the slot's owners, so that a name given out again is
+                                  * not taken for the thread that had it before */
+#ifdef __APPLE__
+    mach_port_t        port;     /* our own send right on the thread's port */
+#endif
     LONG               pending;  /* PANEPORT_IRQ_ bits */
     LONG               injected; /* the trampoline is on its way */
     LONG               deferred; /* a SIGUSR2 waits in the kernel for the thread to unblock it */
@@ -633,12 +639,12 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
 {
     struct paneport_thread *thread = NULL;
     unsigned int i;
-
 #ifdef __APPLE__
-    /* a send right of our own keeps the port's name from standing for another thread while the
-     * server may still use it */
-    mach_thread_self();
+    /* a send right of our own keeps the name from standing for another port while the thread holds
+     * its slot; paneport_exit_thread gives it back */
+    mach_port_t port = mach_thread_self();
 #endif
+
     for (i = 0; i < PANEPORT_MAX_THREADS; i++)
     {
         if (InterlockedCompareExchange( &paneport_threads[i].used, 1, 0 )) continue;
@@ -649,11 +655,23 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
         thread->slowpath = 0;
         thread->area = NULL;
         thread->entry_fault = 0;
+#ifdef __APPLE__
+        thread->port = port;
+#endif
+        InterlockedIncrement( &thread->serial );
         WriteRelease( &thread->tid, unix_tid );
         break;
     }
     data->paneport = thread;
-    if (!thread) paneport_log( PP_WINE_LOG_ERROR, "too many threads for thread control" );
+    if (!thread)
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "too many threads for thread control" );
+#ifdef __APPLE__
+        /* the server's interruptions find no slot for the thread. The server still sets the thread's
+         * priority by the name, which libpthread's own right keeps until the thread has ended */
+        mach_port_deallocate( mach_task_self(), port );
+#endif
+    }
     if (bridge && bridge->mark_thread( PP_THREAD_MARK_GUEST ))
         paneport_log( PP_WINE_LOG_ERROR, "the host could not mark a thread as a guest thread" );
 }
@@ -663,6 +681,22 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
  *           paneport_exit_thread
  *
  * Undoes paneport_init_thread when the thread ends, before it closes its server pipes.
+ *
+ * The send right goes back once the slot is clear. An interruption that comes later finds no
+ * slot for the name. One that found the slot before suspends the thread by its name, sees the
+ * slot gone or owned again, and resumes whatever it suspended: libpthread's own right keeps the
+ * name on this thread until the thread has ended, and a name given out again after that comes
+ * with another serial.
+ *
+ * One gap stays open, between the end of the thread and the server's read of its closed pipes.
+ * Until then the server may still use the name, for an interruption that found the slot before or
+ * for the thread's priority, and the name may already stand for something else: for another
+ * thread, whose priority then changes or which stops for a moment, or for a port that is no
+ * thread's. Upstream's get_unix_tid keeps no right either, but there a call that meets such a port
+ * fails, while iOS ends an app that sends it a thread's call. The system gives a name out again
+ * only after many other uses of its place in the table of names, all of which would have to come
+ * within that time. The gap closes when the server gives the right back, once it has handled the
+ * thread's end.
  */
 void paneport_exit_thread( struct thread_data *data )
 {
@@ -670,9 +704,15 @@ void paneport_exit_thread( struct thread_data *data )
 
     if (thread)
     {
+#ifdef __APPLE__
+        mach_port_t port = thread->port;
+#endif
         WriteRelease( &thread->tid, 0 );
         data->paneport = NULL;
         WriteRelease( &thread->used, 0 );
+#ifdef __APPLE__
+        mach_port_deallocate( mach_task_self(), port );
+#endif
     }
     if (bridge) bridge->unmark_thread();
 }
@@ -686,15 +726,34 @@ void paneport_interrupt_entry( struct paneport_save_area *area );
 
 /***********************************************************************
  *           find_thread
+ *
+ * The slot of the thread with this name, and the count of the slot's owners. The count is read
+ * before the name, so that it is never the count of a later owner with the same name.
  */
-static struct paneport_thread *find_thread( unsigned int tid )
+static struct paneport_thread *find_thread( unsigned int tid, LONG *serial )
 {
     unsigned int i;
 
     if (!tid) return NULL;
     for (i = 0; i < PANEPORT_MAX_THREADS; i++)
+    {
+        *serial = ReadAcquire( &paneport_threads[i].serial );
         if ((unsigned int)ReadAcquire( &paneport_threads[i].tid ) == tid) return &paneport_threads[i];
+    }
     return NULL;
+}
+
+/***********************************************************************
+ *           same_thread
+ *
+ * Whether the slot that find_thread gave for a name still belongs to the thread that had it
+ * then, after a suspension by that name.
+ */
+static BOOL same_thread( struct paneport_thread *thread, unsigned int tid, LONG serial )
+{
+    LONG current;
+
+    return find_thread( tid, &current ) == thread && current == serial;
 }
 
 /* The trampoline's entry is paneport_interrupt_restart + 4; a restarted system call comes back
@@ -859,15 +918,15 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
     arm_thread_state64_t state;
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
     unsigned int round;
-    LONG bit;
+    LONG bit, serial;
 
     if (sig == SIGQUIT) bit = PANEPORT_IRQ_QUIT;
     else if (sig == SIGUSR1) bit = PANEPORT_IRQ_USR1;
     else return 1;  /* such as SIGINT for a console's Ctrl+C, which has no console here */
 
-    if (!(thread = find_thread( tid ))) return 0;
+    if (!(thread = find_thread( tid, &serial ))) return 0;
     if (thread_suspend( tid ) != KERN_SUCCESS) return 0;
-    if (find_thread( tid ) != thread)
+    if (!same_thread( thread, tid, serial ))
     {
         thread_resume( tid );
         return 0;
@@ -895,7 +954,7 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
             }
             sched_yield();
             if (thread_suspend( tid ) != KERN_SUCCESS) return 0;
-            if (find_thread( tid ) != thread)
+            if (!same_thread( thread, tid, serial ))
             {
                 thread_resume( tid );
                 return 0;
@@ -1177,6 +1236,67 @@ WCHAR *paneport_initial_directory(void)
 
 
 /***********************************************************************
+ *           get_host_priority
+ *
+ * The base priority that the system gives the calling thread, or -1. The class that a thread reads
+ * back is the one that it asked for, even after a policy took it away; this number is not.
+ */
+static int get_host_priority(void)
+{
+#ifdef __APPLE__
+    thread_extended_info_data_t info;
+    mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+
+    if (!thread_info( pthread_mach_thread_np( pthread_self() ), THREAD_EXTENDED_INFO,
+                      (thread_info_t)&info, &count ))
+        return info.pth_priority;
+#endif
+    return -1;
+}
+
+
+/***********************************************************************
+ *           paneport_set_thread_class
+ *
+ * Gives the calling thread the class of service for a base priority of Windows that it has just
+ * set for itself. The system refuses a class to a thread that has lost its own, which happens when
+ * another thread sets its priority; the server then sets the importances of such a thread
+ * (apply_paneport_priority there), so nothing is left to do. The first thread that gets a class
+ * says so in the host's log, with the signals of thread control blocked, since the host's log takes
+ * a lock and a place in its queue that no suspension or termination may leave held.
+ */
+void paneport_set_thread_class( int base_priority )
+{
+#ifdef __APPLE__
+    static const struct
+    {
+        int          importance;
+        qos_class_t  class;
+        const char  *name;
+    } classes[] =
+    {
+        { WINE_PANEPORT_IMPORTANCE_INTERACTIVE, QOS_CLASS_USER_INTERACTIVE, "user-interactive" },
+        { WINE_PANEPORT_IMPORTANCE_INITIATED,   QOS_CLASS_USER_INITIATED,   "user-initiated" },
+        { WINE_PANEPORT_IMPORTANCE_DEFAULT,     QOS_CLASS_DEFAULT,          "default" },
+        { WINE_PANEPORT_IMPORTANCE_UTILITY,     QOS_CLASS_UTILITY,          "utility" },
+    };
+    static LONG logged[ARRAY_SIZE(classes)];
+    const int importance = wine_paneport_importance( base_priority );
+    unsigned int i = 0;
+    sigset_t old_set;
+
+    while (classes[i].importance != importance) i++;
+    if (pthread_set_qos_class_self_np( classes[i].class, 0 )) return;
+    if (ReadNoFence( &logged[i] ) || InterlockedExchange( &logged[i], 1 )) return;
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+    paneport_log( PP_WINE_LOG_INFO, "thread priority: a guest thread set %d and got the class %s, host priority %d",
+                  base_priority, classes[i].name, get_host_priority() );
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+#endif
+}
+
+
+/***********************************************************************
  *           paneport_process_started
  *
  * On the process's first thread, once the server knows the process and before its PE side
@@ -1184,6 +1304,8 @@ WCHAR *paneport_initial_directory(void)
  */
 void paneport_process_started(void)
 {
+    paneport_log( PP_WINE_LOG_INFO, "thread priority: the first guest thread starts at host priority %d",
+                  get_host_priority() );
     process_id = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
     InterlockedCompareExchange( &process_state, WINE_PANEPORT_PROCESS_RUNNING, WINE_PANEPORT_PROCESS_STARTING );
     bridge->process_started( process_handle );

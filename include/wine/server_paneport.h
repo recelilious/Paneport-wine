@@ -61,6 +61,26 @@ struct wine_paneport_server_args
     void (*process_ended)( unsigned int process_id, unsigned int exit_code );
 };
 
+/* The importance, the distance of a Mach thread's base priority from the system's default, that a
+ * guest thread has at a base priority of Windows. Each is that of a class of service: user
+ * interactive, user initiated, default and utility. ntdll gives a thread that changes its own
+ * priority the class. The server cannot give a class to a thread of its clients, so it sets the
+ * importance when another thread changes the priority. In an app in the foreground no guest thread
+ * gets above the server's own thread, which has the first class. The system gives other processes
+ * less for a class, but not for an importance. */
+#define WINE_PANEPORT_IMPORTANCE_INTERACTIVE  15
+#define WINE_PANEPORT_IMPORTANCE_INITIATED    6
+#define WINE_PANEPORT_IMPORTANCE_DEFAULT      0
+#define WINE_PANEPORT_IMPORTANCE_UTILITY      (-11)
+
+static inline int wine_paneport_importance( int base_priority )
+{
+    if (base_priority >= 2) return WINE_PANEPORT_IMPORTANCE_INTERACTIVE;  /* HIGHEST, TIME_CRITICAL */
+    if (base_priority >= 0) return WINE_PANEPORT_IMPORTANCE_INITIATED;    /* NORMAL, ABOVE_NORMAL */
+    if (base_priority == -1) return WINE_PANEPORT_IMPORTANCE_DEFAULT;     /* BELOW_NORMAL */
+    return WINE_PANEPORT_IMPORTANCE_UTILITY;                              /* LOWEST, IDLE */
+}
+
 /* The names under which wineserver.so exports its entry points. */
 #define WINE_PANEPORT_SERVER_INIT    "__wine_paneport_server_init"
 #define WINE_PANEPORT_SERVER_RUN     "__wine_paneport_server_run"

@@ -1,5 +1,6 @@
 /*
  * Copyright 2019 Hans Leidekker for CodeWeavers
+ * Changed for Paneport on 2026-12-22: leaves out the Mac's trust settings in the iOS build, which has no such interface.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -30,7 +31,10 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
 #include <Security/Security.h>
+#endif
 #endif
 #ifdef SONAME_LIBGNUTLS
 #include <gnutls/pkcs12.h>
@@ -958,7 +962,7 @@ static void load_root_certs(void)
 {
     unsigned int i;
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     const SecTrustSettingsDomain domains[] = {
         kSecTrustSettingsDomainSystem,
         kSecTrustSettingsDomainAdmin,
@@ -989,6 +993,9 @@ static void load_root_certs(void)
             CFRelease(certs);
         }
     }
+#elif defined(__APPLE__)
+    /* iOS gives an app no list of the certificates that it trusts, and the files below are those of
+     * other systems, so the root store holds only the certificates of rootstore.c and of the registry. */
 #endif
 
     for (i = 0; i < ARRAY_SIZE(CRYPT_knownLocations) && list_empty(&root_cert_list); i++)

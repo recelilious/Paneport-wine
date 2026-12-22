@@ -12,7 +12,7 @@
  * Changed for Paneport on 2026-12-18: counts the flushes of the instruction cache that NtFlushInstructionCache made and the bytes that they covered.
  * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
  * Changed for Paneport on 2026-12-22: declares the window of a 32-bit process of wow64_window.c, and includes wine/wow64window.h.
- * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
+ * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch, and paneport_set_thread_class.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_paneport_take_steam_token.
  *
  * This library is free software; you can redistribute it and/or
@@ -353,6 +353,7 @@ extern BOOL paneport_add_guest_reservation( ULONG_PTR base, ULONG_PTR size, ULON
 extern void paneport_remove_guest_reservation( ULONG64 handle );
 extern void paneport_init_thread( struct thread_data *data, int unix_tid );
 extern void paneport_exit_thread( struct thread_data *data );
+extern void paneport_set_thread_class( int base_priority );
 extern struct paneport_save_area *paneport_take_area( struct thread_data *data, ULONG64 *pc, ULONG64 *sp,
                                                       sigset_t *mask );
 extern void paneport_defer( struct thread_data *data );
