@@ -2058,6 +2058,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
     unix_mutex_unlock( &paneport_mutex );
     init_thread_data_key();
     paneport_check_locks = (check_locks = getenv( "PANEPORT_CHECK_LOCKS" )) && !strcmp( check_locks, "1" );
+    if (paneport_check_locks) paneport_log( PP_WINE_LOG_INFO, "the locks are checked at each system call" );
 
 #ifdef __aarch64__
     if (!check_tsd())
