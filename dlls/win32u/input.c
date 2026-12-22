@@ -10,6 +10,7 @@
  * Copyright 1998 Ulrich Weigand
  * Copyright 2001 Eric Pouech
  * Copyright 2002 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the caret and the pointer options of each Windows process apart.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -408,7 +409,7 @@ static const KBDTABLES kbdus_tables =
 };
 
 static LONG clipping_cursor; /* clipping thread counter */
-static LONG enable_mouse_in_pointer = -1;
+#define enable_mouse_in_pointer (get_win32u_process()->input.mouse_in_pointer)
 static LONG last_frame = 0;
 
 struct pointer
@@ -418,9 +419,6 @@ struct pointer
     POINTER_INPUT_TYPE type;
     POINTER_INFO info;
 };
-
-BOOL grab_pointer = TRUE;
-BOOL grab_fullscreen = FALSE;
 
 static void kbd_tables_init_vsc2vk( const KBDTABLES *tables, USHORT vsc2vk[0x300] )
 {
@@ -2372,11 +2370,7 @@ BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
     return ret;
 }
 
-static struct
-{
-    HBITMAP bitmap;
-    unsigned int timeout;
-} caret = {0, 500};
+#define caret (get_win32u_process()->input.text_cursor)
 
 static void display_caret( HWND hwnd, const RECT *r )
 {
@@ -2955,9 +2949,8 @@ INT WINAPI NtUserScheduleDispatchNotification( HWND hwnd )
     return 0;
 }
 
-void destroy_thread_pointers(void)
+void destroy_thread_pointers( struct user_thread_info *thread_info )
 {
-    struct user_thread_info *thread_info = get_user_thread_info();
     struct pointer *pointer, *next;
 
     LIST_FOR_EACH_ENTRY_SAFE( pointer, next, &thread_info->known_pointers, struct pointer, entry )

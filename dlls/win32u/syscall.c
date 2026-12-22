@@ -2,6 +2,7 @@
  * Unix interface for Win32 syscalls
  *
  * Copyright (C) 2021 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the records of a process's threads in its state, so that its end can free them.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -33,8 +34,6 @@
 #include "wine/asm.h"
 #include "wine/unixlib.h"
 #include "win32syscalls.h"
-
-ULONG_PTR zero_bits = 0;
 
 #if defined(__aarch64__) && defined(__APPLE__)
 
@@ -170,21 +169,57 @@ static const char *usercall_names[NtUserCallCount] =
 
 static pthread_key_t user_thread_info_key;
 
+/* runs once for the library; __wine_unix_process_init follows it for each process */
 NTSTATUS __wine_unix_lib_init(void)
 {
-#ifdef _WIN64
-    if (NtCurrentTeb()->WowTebOffset)
-    {
-        SYSTEM_BASIC_INFORMATION info;
-
-        NtQuerySystemInformation(SystemEmulationBasicInformation, &info, sizeof(info), NULL);
-        zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
-    }
-#endif
     KeAddSystemServiceTable( syscalls, NULL, ARRAY_SIZE(syscalls), arguments, 1 );
     ntdll_add_syscall_debug_info( 1, syscall_names, usercall_names );
     pthread_key_create( &user_thread_info_key, NULL );
+    user_lock_init();
     return STATUS_SUCCESS;
+}
+
+static void add_user_thread_info( struct win32u_process *process, struct user_thread_info *info )
+{
+    unix_mutex_lock( &process->threads_lock );
+    list_add_tail( &process->threads, &info->entry );
+    unix_mutex_unlock( &process->threads_lock );
+}
+
+/* free a thread's record with what only the thread uses; it must be on no list */
+void free_user_thread_info( struct user_thread_info *info )
+{
+    destroy_thread_pointers( info );
+    free( info->rawinput );
+    free( info->session_data );
+    free( info->mouse_tracking_info );
+    free( info->opengl_data );  /* not the contexts in it, which only the thread's own detach destroys */
+    free( info );
+}
+
+/* free the records of the threads that were ended by force, which did not come to their detach */
+void free_process_threads( struct win32u_process *process )
+{
+    struct user_thread_info *info, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( info, next, &process->threads, struct user_thread_info, entry )
+        free_user_thread_info( info );
+}
+
+/* Drop the calling thread's record. This is the last step of the thread's detach, and it frees all
+ * at once: a thread may be ended by force in one of the earlier steps, and then the end of the
+ * process frees what the record names. */
+void release_user_thread_info(void)
+{
+    struct win32u_process *process = get_win32u_process();
+    struct user_thread_info *info = pthread_getspecific( user_thread_info_key );
+
+    if (!info) return;
+    pthread_setspecific( user_thread_info_key, NULL );
+    unix_mutex_lock( &process->threads_lock );
+    list_remove( &info->entry );
+    unix_mutex_unlock( &process->threads_lock );
+    free_user_thread_info( info );
 }
 
 struct user_thread_info *get_user_thread_info(void)
@@ -210,6 +245,7 @@ struct user_thread_info *get_user_thread_info(void)
             else
 #endif
             info->client_info = (struct ntuser_thread_info *)teb->Win32ClientInfo;
+            add_user_thread_info( get_win32u_process(), info );
         }
     }
     return info;

@@ -2,6 +2,7 @@
  * Unix call wrappers
  *
  * Copyright 2021 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-22: takes the names of what each Windows process owns from win32u_process.h.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31,12 +32,16 @@
 #include "wine/unixlib.h"
 #include "wine/debug.h"
 #include "wine/server.h"
+#include "win32u_process.h"
 
 
 /* clipboard.c */
 extern void release_clipboard_owner( HWND hwnd );
 
 /* cursoricon.c */
+struct cursoricon_object;
+
+extern void free_icon( struct cursoricon_object *obj );
 extern BOOL process_wine_setcursor( HWND hwnd, HWND window, HCURSOR handle );
 extern HICON alloc_cursoricon_handle( BOOL is_icon );
 extern ULONG_PTR get_icon_param( HICON handle );
@@ -92,8 +97,6 @@ extern BOOL register_imm_window( HWND hwnd );
 extern void unregister_imm_window( HWND hwnd );
 
 /* input.c */
-extern BOOL grab_pointer;
-extern BOOL grab_fullscreen;
 extern BOOL is_mouse_in_pointer_enabled( HWND hwnd );
 extern HWND get_active_window(void);
 extern HWND get_capture(void);
@@ -111,14 +114,16 @@ extern void update_current_mouse_window( HWND hwnd, INT hittest, POINT pos );
 extern BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset );
 extern BOOL clip_fullscreen_window( HWND hwnd, BOOL reset );
 extern USHORT map_scan_to_kbd_vkey( USHORT scan, HKL layout, UINT *mapped );
-extern void destroy_thread_pointers(void);
 extern BOOL process_pointer_message( MSG *msg, UINT hw_id, const struct hardware_msg_data *msg_data );
 extern void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg );
 extern NTSTATUS send_hardware_input( HWND hwnd, UINT flags, const INPUT *input, LPARAM lparam );
 
 /* menu.c */
+struct menu;
+
 extern UINT draw_nc_menu_bar( HDC hdc, RECT *rect, HWND hwnd );
 extern void end_menu( HWND hwnd );
+extern void free_menu( struct menu *menu );
 extern HMENU get_menu( HWND hwnd );
 extern UINT get_menu_bar_height( HWND hwnd, UINT width, INT org_x, INT org_y );
 extern BOOL get_menu_info( HMENU handle, MENUINFO *info );
@@ -160,9 +165,6 @@ extern void track_scroll_bar( HWND hwnd, int scrollbar, POINT pt );
 
 /* sysparams.c */
 extern UINT system_dpi;
-extern BOOL emulate_modeset;
-extern BOOL decorated_mode;
-extern UINT64 thunk_lock_callback;
 extern HBRUSH get_55aa_brush(void);
 extern DWORD get_dialog_base_units(void);
 extern LONG get_char_dimensions( HDC hdc, TEXTMETRICW *metric, int *height );
@@ -200,6 +202,7 @@ extern MONITORINFO monitor_info_from_window( HWND hwnd, UINT flags );
 extern struct ratio monitor_dpi_from_rect( RECT rect, struct ratio dpi, struct ratio *raw_dpi );
 extern BOOL update_display_cache( BOOL force );
 extern void reset_monitor_update_serial(void);
+extern void user_lock_init(void);
 extern void user_lock(void);
 extern void user_unlock(void);
 extern void user_check_not_lock(void);
@@ -268,7 +271,6 @@ extern BOOL shared_object_release_seqlock( const shared_object_t *object, UINT64
  * The data read from the objects may be transient and no logic should be executed based
  * on it, within the loop, or after, unless the function has returned STATUS_SUCCESS.
  */
-extern const session_shm_t *shared_session;
 extern NTSTATUS get_shared_desktop( struct object_lock *lock, const desktop_shm_t **desktop_shm );
 extern NTSTATUS get_shared_queue( struct object_lock *lock, const queue_shm_t **queue_shm );
 extern NTSTATUS get_shared_input( UINT tid, struct object_lock *lock, const input_shm_t **input_shm );
@@ -367,12 +369,8 @@ extern BOOL set_reg_value( HKEY hkey, const WCHAR *name, UINT type, const void *
 extern BOOL reg_delete_tree( HKEY parent, const WCHAR *name, ULONG name_len );
 extern void reg_delete_value( HKEY hkey, const WCHAR *name );
 
-extern HKEY hkcu_key;
-
 /* driver.c */
 extern const struct user_driver_funcs *user_driver;
-
-extern ULONG_PTR zero_bits;
 
 static inline BOOL set_ntstatus( NTSTATUS status )
 {
@@ -384,8 +382,6 @@ static inline WCHAR win32u_towupper( WCHAR ch )
 {
     return RtlUpcaseUnicodeChar( ch );
 }
-
-extern CPTABLEINFO ansi_cp;
 
 CPTABLEINFO *get_cptable( WORD cp );
 const NLS_LOCALE_DATA *get_locale_data( LCID lcid );

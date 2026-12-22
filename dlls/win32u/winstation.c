@@ -3,6 +3,7 @@
  *
  * Copyright 2002 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: in single-process mode, has the server create the desktop window instead of starting explorer.
+ * Changed for Paneport on 2026-12-22: keeps the views of the wineserver's shared objects of each Windows process apart, and frees their records at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -71,8 +72,7 @@ struct session_block
 };
 
 static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct list session_blocks = LIST_INIT(session_blocks);
-const session_shm_t *shared_session;
+#define session_blocks (get_win32u_process()->session.blocks)
 
 static struct session_thread_data *get_session_thread_data(void)
 {
@@ -151,14 +151,14 @@ static NTSTATUS find_shared_session_block( SIZE_T offset, SIZE_T size, struct se
 
     assert( offset + size > offset );
 
-    pthread_mutex_lock( &session_lock );
+    unix_mutex_lock( &session_lock );
 
     LIST_FOR_EACH_ENTRY( block, &session_blocks, struct session_block, entry )
     {
         if (block->offset < offset && offset + size <= block->offset + block->size)
         {
             *ret = block;
-            pthread_mutex_unlock( &session_lock );
+            unix_mutex_unlock( &session_lock );
             return STATUS_SUCCESS;
         }
     }
@@ -169,7 +169,7 @@ static NTSTATUS find_shared_session_block( SIZE_T offset, SIZE_T size, struct se
             wine_dbgstr_longlong(offset), wine_dbgstr_longlong(size), status );
     }
 
-    pthread_mutex_unlock( &session_lock );
+    unix_mutex_unlock( &session_lock );
 
     return status;
 }
@@ -188,6 +188,15 @@ const shared_object_t *find_shared_session_object( object_id_t id, mem_size_t of
     }
 
     return NULL;
+}
+
+/* the views themselves are memory of the process */
+void free_process_session_blocks( struct win32u_process *process )
+{
+    struct session_block *block, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( block, next, &process->session.blocks, struct session_block, entry )
+        free( block );
 }
 
 void shared_session_init(void)
