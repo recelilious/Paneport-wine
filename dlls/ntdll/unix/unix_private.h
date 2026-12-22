@@ -11,6 +11,7 @@
  * Changed for Paneport on 2026-12-09: declares paneport_pool_log and the pool's failure text, and counts the pages that the JIT code pool changed in place, the calls on its memory that the system refused, its image regions and the images that they had no room for.
  * Changed for Paneport on 2026-12-18: counts the flushes of the instruction cache that NtFlushInstructionCache made and the bytes that they covered.
  * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
+ * Changed for Paneport on 2026-12-22: declares the window of a 32-bit process of wow64_window.c, and includes wine/wow64window.h.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -34,6 +35,7 @@
 #include <signal.h>
 #include "unixlib.h"
 #include "wine/unixlib.h"
+#include "wine/wow64window.h"
 #include "wine/server.h"
 #include "wine/list.h"
 #include "wine/debug.h"
@@ -84,6 +86,7 @@ static inline TEB64 *get_teb64( TEB *teb ) { return teb ? (TEB64 *)(ULONG_PTR)te
 
 extern WOW_PEB *wow_peb;
 extern ULONG_PTR user_space_wow_limit;
+extern ULONG_PTR user_space_wow_base;
 extern void *main_module;
 extern SECTION_IMAGE_INFORMATION main_image_info;
 
@@ -108,6 +111,16 @@ static inline BOOL is_arm64ec(void)
 {
     return (current_machine == IMAGE_FILE_MACHINE_ARM64 &&
             main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
+}
+
+/* whether an address lies in the window of the current process (wow64_window.c) */
+static inline BOOL is_wow64_window_ptr( const void *ptr )
+{
+#ifdef _WIN64
+    return user_space_wow_base && (ULONG_PTR)ptr - user_space_wow_base < limit_4g;
+#else
+    return FALSE;
+#endif
 }
 
 static inline ULONG_PTR get_system_affinity_mask(void)
@@ -333,6 +346,9 @@ extern int paneport_server_socket;
 extern unsigned int paneport_umask;
 extern void DECLSPEC_NORETURN paneport_fatal( const char *text );
 extern void paneport_pool_log( BOOL error, const char *format, ... ) __attribute__((format(printf,2,3)));
+extern void paneport_window_log( BOOL error, const char *format, ... ) __attribute__((format(printf,2,3)));
+extern BOOL paneport_add_guest_reservation( ULONG_PTR base, ULONG_PTR size, ULONG64 *handle );
+extern void paneport_remove_guest_reservation( ULONG64 handle );
 extern void paneport_init_thread( struct thread_data *data, int unix_tid );
 extern void paneport_exit_thread( struct thread_data *data );
 extern struct paneport_save_area *paneport_take_area( struct thread_data *data, ULONG64 *pc, ULONG64 *sp,
@@ -456,6 +472,11 @@ extern void virtual_free_thread_data( struct thread_data *data );
 extern NTSTATUS virtual_clear_tls_index( ULONG index );
 extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
                                             SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page );
+extern ULONG_PTR virtual_take_window( ULONG_PTR size, ULONG_PTR guard );
+extern NTSTATUS wow64_window_reserve(void);
+extern void wow64_window_drop(void);
+extern BOOL wow64_window_translate( void **base, ULONG_PTR *limit_low, ULONG_PTR *limit_high, ULONG_PTR lowest );
+extern void wow64_window_map_shared_data(void);
 extern void virtual_map_user_shared_data(void);
 extern void virtual_init_user_shared_data(void);
 extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );

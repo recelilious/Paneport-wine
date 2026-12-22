@@ -9,6 +9,7 @@
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
+ * Changed for Paneport on 2026-12-22: reserves a window of 4 GiB of addresses for a 32-bit process and maps the memory of the process there, translates the limits and image bases that are addresses of the process, gives no page of the window execute permission, and serves the ARM64EC code allocations of a 32-bit process on ARM64.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2512,6 +2513,8 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
  */
 static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 {
+    /* the code of a 32-bit process is translated, and the host never runs it where it lies */
+    if (is_wow64_window_ptr( base )) unix_prot &= ~PROT_EXEC;
     if (jit_pool_count)
     {
         /* with the host's JIT code pool, the host executes no memory outside it: the images of
@@ -2767,6 +2770,9 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size, 
     void *start, *end, *ptr = NULL;
     unsigned int area;
 
+    /* the window of a 32-bit process serves the requests for it, and no others */
+    const BOOL window = is_wow64_window_ptr( limit_low );
+
     limit_low = (void *)ROUND_SIZE( 0, limit_low, align_mask );
     limit_high = ROUND_ADDR( limit_high, host_page_mask );
 
@@ -2776,6 +2782,7 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size, 
         for (area = find_mem_area( end ); end > limit_low; end = mem_area_end( --area ))
         {
             if (mem_area_state( area ) != AREA_RESERVED) continue;
+            if (is_wow64_window_ptr( mem_area_base( area )) != window) continue;
             start = ROUND_ADDR( (char *)mem_area_base( area ) + align_mask, align_mask );
             if ((char *)end - (char *)start < size) continue;
             ptr = ROUND_ADDR( (char *)end - size, align_mask );
@@ -2788,6 +2795,7 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size, 
         for (area = find_mem_area( start ); start < limit_high; start = mem_area_base( ++area ))
         {
             if (mem_area_state( area ) != AREA_RESERVED) continue;
+            if (is_wow64_window_ptr( mem_area_base( area )) != window) continue;
             start = ROUND_ADDR( (char *)start + align_mask, align_mask );
             end = min( limit_high, mem_area_end( area ));
             if ((char *)end - (char *)start < size) continue;
@@ -2867,6 +2875,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
     void *ptr;
     int unix_prot = get_unix_prot( vprot );
     NTSTATUS status;
+    BOOL window = wow64_window_translate( &base, &limit_low, &limit_high, (ULONG_PTR)address_space_start );
 
     if (!align_mask) align_mask = granularity_mask;
     assert( align_mask >= granularity_mask );
@@ -2923,6 +2932,8 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         {
             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
         }
+        /* all of the window is reserved, so nothing else is free there */
+        else if (window) return STATUS_NO_MEMORY;
         else if (start > address_space_start || end < host_addr_space_limit || top_down)
         {
             if (!(ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
@@ -3668,6 +3679,47 @@ static void release_session_ranges(void)
         session_ranges[i].held = FALSE;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+
+
+/***********************************************************************
+ *           virtual_take_window
+ *
+ * Reserve size bytes of host addresses at a multiple of size, with guard bytes on each side that
+ * stay blocked, for the window of a 32-bit process, and return their address, or 0 when there is
+ * no room. In a session of Paneport's single-process mode, addresses that nobody has are taken
+ * first, so that the session's own window keeps its size, and the session's after that. Without
+ * a session, Wine has reserved nearly everything, so its own come first.
+ * virtual_mutex must be held by caller.
+ */
+ULONG_PTR virtual_take_window( ULONG_PTR size, ULONG_PTR guard )
+{
+#ifdef _WIN64
+    ULONG_PTR limit = (ULONG_PTR)min( user_space_limit, host_addr_space_limit );
+    unsigned int pass;
+
+    for (pass = 0; pass < 2; pass++)
+    {
+        enum area_state wanted = !session_address_limit == !pass ? AREA_RESERVED : AREA_FREE;
+        ULONG_PTR base;
+
+        for (base = size; base + size + guard <= limit; base += size)
+        {
+            char *start = (char *)base - guard;
+            unsigned int area = find_mem_area( start );
+
+            if (mem_area_state( area ) != wanted) continue;
+            if ((char *)mem_area_end( area ) < start + size + 2 * guard) continue;
+            if (wanted == AREA_FREE &&
+                anon_mmap_tryfixed( start, size + 2 * guard, PROT_NONE, MAP_NORESERVE ) == MAP_FAILED)
+                continue;
+            set_mem_area_state( start, size + 2 * guard, AREA_BLOCKED );
+            set_mem_area_state( (char *)base + guard, size - guard, AREA_RESERVED );
+            return base;
+        }
+    }
+#endif
+    return 0;
 }
 
 
@@ -4771,6 +4823,10 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     BOOL top_down = (image_info->image_charact & IMAGE_FILE_DLL) &&
                     (image_info->image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated);
 
+    /* the main image of a 32-bit process comes before every other image */
+    if (!is_machine_64bit( image_info->machine ) && is_wow64() && (status = wow64_window_reserve()))
+        return status;
+
     limit_low = max( limit_low, (ULONG_PTR)address_space_start );  /* make sure the DOS area remains free */
     if (!limit_high) limit_high = (ULONG_PTR)user_space_limit;
 
@@ -5380,6 +5436,8 @@ NTSTATUS virtual_relocate_module( void *module )
         image_base = ((const IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase;
 
 
+    /* the base of a 32-bit image is an address of its process */
+    if (is_wow64_window_ptr( module )) image_base += user_space_wow_base;
     if (!(delta = (ULONG_PTR)module - image_base)) return STATUS_SUCCESS;
 
     if (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED)
@@ -5507,15 +5565,21 @@ static struct thread_data *init_thread_data( void *ptr )
 /* enable use of a large address space when allowed by the application */
 static void set_large_address_space(void)
 {
-    if (is_machine_64bit( main_image_info.Machine )) return;
+    char *window = (char *)user_space_wow_base;
+
+    if (is_machine_64bit( main_image_info.Machine ))
+    {
+        wow64_window_drop();
+        return;
+    }
 
     if (main_image_info.Machine == IMAGE_FILE_MACHINE_I386)
     {
         /* reserve the DOS area, and make it accessible (except the low 64K)
          * to hide bugs in broken apps like Excel 2003 */
-        char *end, *start = address_space_start;  /* low 64K */
+        char *end, *start = window + (UINT_PTR)address_space_start;  /* low 64K */
         address_space_start = (void *)0x110000;
-        end = min( address_space_start, main_module );
+        end = min( window + (UINT_PTR)address_space_start, (char *)main_module );
         if (end > start) map_fixed_area( start, end - start, PROT_READ | PROT_WRITE );
     }
 
@@ -5525,12 +5589,12 @@ static void set_large_address_space(void)
         {
             user_space_wow_limit = limit_4g - 1;
             /* block a bit of top memory: some apps break if the entire high 2G is available */
-            set_mem_area_state( (void *)0xfffe0000, 0x20000, AREA_BLOCKED );
+            set_mem_area_state( window + 0xfffe0000, 0x20000, AREA_BLOCKED );
         }
         else
         {
             user_space_wow_limit = limit_2g - 1;
-            set_mem_area_state( (void *)0x7fff0000, 0x10000, AREA_BLOCKED );
+            set_mem_area_state( window + 0x7fff0000, 0x10000, AREA_BLOCKED );
         }
     }
     else if (!(main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE))
@@ -5617,6 +5681,7 @@ void virtual_alloc_first_teb(void)
     if (arm64ec_view) peb->EcCodeBitMap = arm64ec_view->base;
     init_teb( data, ptr );
     VIRTUAL_DEBUG_DUMP_VIEW( view );
+    wow64_window_map_shared_data();
 }
 
 
@@ -6712,7 +6777,15 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         break;
     }
     if (type & MEM_RESERVE_PLACEHOLDER && (protect != PAGE_NOACCESS)) return STATUS_INVALID_PARAMETER;
-    if (!arm64ec_view && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE)) return STATUS_INVALID_PARAMETER;
+    if (!arm64ec_view && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
+    {
+        /* the translator of a 32-bit process on ARM64 marks its code the same way, so that the code
+         * comes from the memory that can run it; such a process has no map of ARM64EC code. The
+         * 32-bit code itself gets none, since that memory is out of its reach: its requests name an
+         * address of the process or a limit, and the translator's name neither. */
+        if (current_machine != IMAGE_FILE_MACHINE_ARM64 || !is_wow64()) return STATUS_INVALID_PARAMETER;
+        if (base || limit_low || limit_high) return STATUS_INVALID_PARAMETER;
+    }
 
     /* Reserve the memory */
 
@@ -6783,7 +6856,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         }
     }
 
-    if (!status && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
+    if (!status && arm64ec_view && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
     {
         commit_arm64ec_map( view );
         set_arm64ec_range( base, size );
@@ -7208,6 +7281,11 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
             *region_end = (char *)view->base + view->size;
             return view;
         }
+    }
+    if (is_wow64_window_ptr( base ))  /* a free range of the window ends with it */
+    {
+        *region_start = max( *region_start, (char *)user_space_wow_base );
+        *region_end   = min( *region_end, (char *)user_space_wow_base + limit_4g );
     }
 #ifdef __i386__
     {
@@ -7717,6 +7795,9 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
 
     TRACE("(%p, %p, info_class=%d, %p, %ld, %p)\n",
           process, addr, info_class, buffer, len, res_len);
+
+    /* a walk of a 32-bit process starts at 0, which its pointers do not translate */
+    if (user_space_wow_base && (ULONG_PTR)addr < limit_4g) addr = (const char *)addr + user_space_wow_base;
 
     switch(info_class)
     {
