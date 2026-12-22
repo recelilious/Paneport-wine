@@ -60,6 +60,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 # include <mach/mach.h>
+# include <pthread/qos.h>
 # include <TargetConditionals.h>
 #endif
 
@@ -1183,6 +1184,67 @@ WCHAR *paneport_initial_directory(void)
 
 
 /***********************************************************************
+ *           get_host_priority
+ *
+ * The base priority that the system gives the calling thread, or -1. The class that a thread reads
+ * back is the one that it asked for, even after a policy took it away; this number is not.
+ */
+static int get_host_priority(void)
+{
+#ifdef __APPLE__
+    thread_extended_info_data_t info;
+    mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+
+    if (!thread_info( pthread_mach_thread_np( pthread_self() ), THREAD_EXTENDED_INFO,
+                      (thread_info_t)&info, &count ))
+        return info.pth_priority;
+#endif
+    return -1;
+}
+
+
+/***********************************************************************
+ *           paneport_set_thread_class
+ *
+ * Gives the calling thread the class of service for a base priority of Windows that it has just
+ * set for itself. The system refuses a class to a thread that has lost its own, which happens when
+ * another thread sets its priority; the server then sets the importances of such a thread
+ * (apply_paneport_priority there), so nothing is left to do. The first thread that gets a class
+ * says so in the host's log, with the signals of thread control blocked, since the host's log takes
+ * a lock and a place in its queue that no suspension or termination may leave held.
+ */
+void paneport_set_thread_class( int base_priority )
+{
+#ifdef __APPLE__
+    static const struct
+    {
+        int          importance;
+        qos_class_t  class;
+        const char  *name;
+    } classes[] =
+    {
+        { WINE_PANEPORT_IMPORTANCE_INTERACTIVE, QOS_CLASS_USER_INTERACTIVE, "user-interactive" },
+        { WINE_PANEPORT_IMPORTANCE_INITIATED,   QOS_CLASS_USER_INITIATED,   "user-initiated" },
+        { WINE_PANEPORT_IMPORTANCE_DEFAULT,     QOS_CLASS_DEFAULT,          "default" },
+        { WINE_PANEPORT_IMPORTANCE_UTILITY,     QOS_CLASS_UTILITY,          "utility" },
+    };
+    static LONG logged[ARRAY_SIZE(classes)];
+    const int importance = wine_paneport_importance( base_priority );
+    unsigned int i = 0;
+    sigset_t old_set;
+
+    while (classes[i].importance != importance) i++;
+    if (pthread_set_qos_class_self_np( classes[i].class, 0 )) return;
+    if (ReadNoFence( &logged[i] ) || InterlockedExchange( &logged[i], 1 )) return;
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+    paneport_log( PP_WINE_LOG_INFO, "thread priority: a guest thread set %d and got the class %s, host priority %d",
+                  base_priority, classes[i].name, get_host_priority() );
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+#endif
+}
+
+
+/***********************************************************************
  *           paneport_process_started
  *
  * On the process's first thread, once the server knows the process and before its PE side
@@ -1190,6 +1252,8 @@ WCHAR *paneport_initial_directory(void)
  */
 void paneport_process_started(void)
 {
+    paneport_log( PP_WINE_LOG_INFO, "thread priority: the first guest thread starts at host priority %d",
+                  get_host_priority() );
     process_id = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
     InterlockedCompareExchange( &process_state, WINE_PANEPORT_PROCESS_RUNNING, WINE_PANEPORT_PROCESS_STARTING );
     bridge->process_started( process_handle );
