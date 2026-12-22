@@ -3,6 +3,7 @@
  *
  * Copyright 2002 Marcus Meissner, SuSE Linux AG
  * Copyright 2010-2013, 2015 André Hentschel
+ * Changed for Paneport on 2026-12-22: finds the entry points of the PE ntdll in the record of the process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

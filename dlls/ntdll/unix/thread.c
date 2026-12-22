@@ -1552,7 +1552,9 @@ void abort_process( int status )
     {
         if (get_thread_data()->lock_depth) leave_killed_thread();
         /* the host's process goes on: the server reports the process's end with its exit code, and
-         * the reaper takes away what the process leaves, once its last thread is gone */
+         * the reaper takes away what the process leaves, once its last thread is gone. A thread that
+         * is on its way out must not be ended again. */
+        pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
         process_exiting = TRUE;
         paneport_wake_reaper();
         pthread_exit_wrapper( status );
