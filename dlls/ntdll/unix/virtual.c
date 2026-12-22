@@ -786,6 +786,7 @@ static NTSTATUS get_unixlib_funcs( void *so_handle, BOOL wow, const void **funcs
 static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs )
 {
     NTSTATUS (*entry)(void) = NULL;
+    void *handle = NULL;
     sigset_t sigset;
     NTSTATUS status = STATUS_DLL_NOT_FOUND;
     struct builtin_module *builtin;
@@ -799,10 +800,10 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
             if (!builtin->unix_handle)
                 WARN_(module)( "failed to load %s: %s\n", debugstr_a(builtin->unix_path), dlerror() );
         }
-        if (builtin->unix_handle) status = get_unixlib_funcs( builtin->unix_handle, wow, funcs, &entry );
+        if ((handle = builtin->unix_handle)) status = get_unixlib_funcs( handle, wow, funcs, &entry );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-    if (!status && entry) status = entry();
+    if (!status) status = init_unix_library( handle, entry );
     return status;
 }
 

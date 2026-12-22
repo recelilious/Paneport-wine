@@ -128,6 +128,9 @@ struct ntdll_process
     struct unix_process unix_process;   /* the part that every Unix library sees */
 };
 
+extern struct ntdll_process first_process;
+extern NTSTATUS init_unix_library( void *handle, NTSTATUS (*entry)(void) );
+
 /* per-thread data for the Unix side, stored at the bottom of the signal stack */
 
 struct thread_data
@@ -148,18 +151,32 @@ struct thread_data
     struct list  entry;             /* entry in TEB list */
     struct paneport_thread *paneport; /* Paneport: the thread's record for thread control */
     struct ntdll_process *process;  /* Paneport: the record of the thread's process */
+    int          lock_depth;        /* Paneport: how many locks of the Unix libraries the thread holds */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
 };
 
 extern pthread_key_t thread_data_key;
-extern struct ntdll_process first_process;
 extern BOOL thread_data_key_valid;
 
 static inline struct thread_data *get_thread_data(void)
 {
     return pthread_getspecific( thread_data_key );
+}
+
+/* Counts the locks of the Unix libraries that the calling thread holds, for code of ntdll; the other
+ * libraries have __wine_unix_lock_enter and __wine_unix_lock_leave (wine/unix_process.h). */
+static inline void enter_unix_lock(void)
+{
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+    if (data) data->lock_depth++;
+}
+
+static inline void leave_unix_lock(void)
+{
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+    if (data) data->lock_depth--;
 }
 
 /* the record of the calling thread's process */
