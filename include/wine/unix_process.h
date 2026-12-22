@@ -20,6 +20,10 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
+#if 0
+#pragma makedep install
+#endif
+
 #ifndef __WINE_WINE_UNIX_PROCESS_H
 #define __WINE_WINE_UNIX_PROCESS_H
 
