@@ -71,8 +71,8 @@ struct session_block
     SIZE_T      size;       /* size of the mmaped data */
 };
 
-static pthread_mutex_t session_lock = PTHREAD_MUTEX_INITIALIZER;
 #define session_blocks (get_win32u_process()->session.blocks)
+#define session_lock   (get_win32u_process()->session.lock)
 
 static struct session_thread_data *get_session_thread_data(void)
 {

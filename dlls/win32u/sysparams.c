@@ -300,8 +300,7 @@ UINT system_dpi;
 #define display_dc      (get_win32u_process()->sysparams.screen_dc)
 #define display_dc_lock (get_win32u_process()->sysparams.dc_lock)
 
-/* one lock for all processes, although what it guards belongs to each of them alone */
-static pthread_mutex_t user_mutex;
+#define user_mutex (get_win32u_process()->user_lock)
 
 static UINT gcd( UINT a, UINT b )
 {
@@ -329,16 +328,6 @@ static struct ratio make_ratio( UINT num, UINT den )
 static struct ratio min_ratio( struct ratio x, struct ratio y )
 {
     return x.num * y.den <= y.num * x.den ? x : y;
-}
-
-void user_lock_init(void)
-{
-    pthread_mutexattr_t attr;
-
-    pthread_mutexattr_init( &attr );
-    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
-    pthread_mutex_init( &user_mutex, &attr );
-    pthread_mutexattr_destroy( &attr );
 }
 
 void user_lock(void)

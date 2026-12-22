@@ -89,6 +89,7 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
 #endif
     pthread_mutex_init( &process->threads_lock, NULL );
     list_init( &process->threads );
+    init_recursive_mutex( &process->user_lock );
 
     init_once( &process->classes.init_once );
     init_once( &process->classes.builtin_once );
@@ -107,6 +108,7 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     list_init( &process->d3dkmt.sources );
 
     list_init( &process->dce.dces );
+    pthread_mutex_init( &process->dce.surfaces_mutex, NULL );
     list_init( &process->dce.surfaces );
 
     process->sysparams.layout    = ~0u;
@@ -131,6 +133,7 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     pthread_mutex_init( &process->rawinput.lock, NULL );
     list_init( &process->rawinput.devices );
 
+    pthread_mutex_init( &process->session.lock, NULL );
     list_init( &process->session.blocks );
 
     unix_process->libs[UNIX_PROCESS_WIN32U] = process;
@@ -166,6 +169,7 @@ DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *unix_process,
     free_process_d3dkmt( process );
 
     pthread_mutex_destroy( &process->threads_lock );
+    pthread_mutex_destroy( &process->user_lock );
     pthread_mutex_destroy( &process->classes.init_once.mutex );
     pthread_mutex_destroy( &process->classes.builtin_once.mutex );
     pthread_mutex_destroy( &process->classes.winprocs_lock );
@@ -174,10 +178,12 @@ DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *unix_process,
     pthread_mutex_destroy( &process->glyphs.lock );
     pthread_mutex_destroy( &process->sysparams.dc_lock );
     pthread_mutex_destroy( &process->d3dkmt.lock );
+    pthread_mutex_destroy( &process->dce.surfaces_mutex );
     pthread_mutex_destroy( &process->windows.clients_lock );
     pthread_mutex_destroy( &process->clipboard.lock );
     pthread_mutex_destroy( &process->imm.lock );
     pthread_mutex_destroy( &process->rawinput.lock );
+    pthread_mutex_destroy( &process->session.lock );
 
     unix_process->libs[UNIX_PROCESS_WIN32U] = NULL;
     free( process );

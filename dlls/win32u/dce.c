@@ -51,7 +51,7 @@ struct dce
 #define DCE_CACHE_SIZE 64
 
 #define window_surfaces (get_win32u_process()->dce.surfaces)
-static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
+#define surfaces_lock   (get_win32u_process()->dce.surfaces_mutex)
 
 /*******************************************************************
  * Dummy window surface for windows that shouldn't get painted.
@@ -775,7 +775,7 @@ void flush_window_surfaces( BOOL idle )
     DWORD now;
     struct window_surface *surface;
 
-    unix_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &process->surfaces_mutex );
     now = NtGetTickCount();
     if (idle) process->idle_time = now;
     /* if not idle, we only flush if there's evidence that the app never goes idle */
@@ -784,7 +784,7 @@ void flush_window_surfaces( BOOL idle )
     LIST_FOR_EACH_ENTRY( surface, &process->surfaces, struct window_surface, entry )
         window_surface_flush( surface );
 done:
-    unix_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &process->surfaces_mutex );
 }
 
 /***********************************************************************

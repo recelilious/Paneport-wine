@@ -202,7 +202,6 @@ extern MONITORINFO monitor_info_from_window( HWND hwnd, UINT flags );
 extern struct ratio monitor_dpi_from_rect( RECT rect, struct ratio dpi, struct ratio *raw_dpi );
 extern BOOL update_display_cache( BOOL force );
 extern void reset_monitor_update_serial(void);
-extern void user_lock_init(void);
 extern void user_lock(void);
 extern void user_unlock(void);
 extern void user_check_not_lock(void);

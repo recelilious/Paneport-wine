@@ -52,6 +52,10 @@ struct win32u_process
     pthread_mutex_t  threads_lock;
     struct list      threads;       /* the user_thread_info of each thread, under threads_lock */
 
+    /* sysparams.c: what user_lock() takes. It is recursive, and guards the windows, classes, menus,
+     * cursors and DCEs. */
+    pthread_mutex_t  user_lock;
+
     /* class.c */
     struct class_process
     {
@@ -156,13 +160,14 @@ struct win32u_process
         struct d3dkmt_object **table_next; /* where to look for a free entry */
     } d3dkmt;
 
-    /* dce.c. The surfaces are under its surfaces_lock, which the processes share. */
+    /* dce.c */
     struct dce_process
     {
-        struct list dces;             /* they own DCs of the process; under the user lock */
-        struct list surfaces;         /* of the top-level windows; their bitmaps are GDI objects */
-        DWORD       idle_time;        /* when a thread of the process last found no message */
-        HWND        locked;           /* the window of LockWindowUpdate */
+        struct list     dces;           /* they own DCs of the process; under the user lock */
+        pthread_mutex_t surfaces_mutex; /* guards the next two */
+        struct list     surfaces;       /* of the top-level windows; their bitmaps are GDI objects */
+        DWORD           idle_time;      /* when a thread of the process last found no message */
+        HWND            locked;         /* the window of LockWindowUpdate */
     } dce;
 
     /* window.c */
@@ -269,7 +274,8 @@ struct win32u_process
     /* winstation.c: views of the wineserver's shared objects, which are memory of the process */
     struct
     {
-        struct list           blocks;            /* under session_lock */
+        pthread_mutex_t       lock;
+        struct list           blocks;            /* under the lock */
         const session_shm_t  *header;            /* the first object of the section */
     } session;
 };
