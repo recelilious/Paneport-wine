@@ -4,7 +4,7 @@
  * Copyright 1993, 1996, 2003 Alexandre Julliard
  * Copyright 1995 Martin von Loewis
  * Copyright 1998 Juergen Schmied (jsch)
- * Changed for Paneport on 2026-12-22: keeps the classes and window procedures of each Windows process apart, frees them at its end, and keeps what all share under guards of its own.
+ * Changed for Paneport on 2026-12-22: keeps the classes and window procedures of each Windows process apart, frees them at its end, keeps what all share under guards of its own, and does not wait for a class that the server has freed.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -475,8 +475,9 @@ static NTSTATUS get_shared_class( CLASS *class, struct object_lock *lock, const 
     if (!lock->id || !shared_object_release_seqlock( object, lock->seq ))
     {
         shared_object_acquire_seqlock( object, &lock->seq );
+        /* the server has freed the classes of a process that has been ended */
+        if (!(lock->id = object->id)) return STATUS_INVALID_HANDLE;
         *class_shm = &object->shm.class;
-        lock->id = object->id;
         return STATUS_PENDING;
     }
 
