@@ -3,7 +3,7 @@
  *
  * Copyright 1993 Robert J. Amstadt
  * Copyright 1995, 2009 Alexandre Julliard
- * Changed for Paneport on 2026-12-22: keeps the menu tracking, the menu fonts and the menu bitmaps of each Windows process apart.
+ * Changed for Paneport on 2026-12-22: keeps the menu tracking, the menu fonts and the menu bitmaps of each Windows process apart, and frees its menus at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -639,6 +639,16 @@ HMENU WINAPI NtUserCreatePopupMenu(void)
     return create_menu( TRUE );
 }
 
+/* free a menu that has no handle anymore */
+void free_menu( struct menu *menu )
+{
+    UINT i;
+
+    for (i = 0; i < menu->nItems; i++) free( menu->items[i].text );
+    free( menu->items );
+    free( menu );
+}
+
 /**********************************************************************
  *         NtUserDestroyMenu   (win32u.@)
  */
@@ -665,14 +675,10 @@ BOOL WINAPI NtUserDestroyMenu( HMENU handle )
         int i;
 
         for (i = menu->nItems; i > 0; i--, item++)
-        {
             if (item->fType & MF_POPUP) NtUserDestroyMenu( item->hSubMenu );
-            free( item->text );
-        }
-        free( menu->items );
     }
 
-    free( menu );
+    free_menu( menu );
     return TRUE;
 }
 

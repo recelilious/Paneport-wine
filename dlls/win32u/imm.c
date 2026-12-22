@@ -4,7 +4,7 @@
  * Copyright 1998 Patrik Stridvall
  * Copyright 2002, 2003, 2007 CodeWeavers, Aric Stewart
  * Copyright 2022 Jacek Caban for CodeWeavers
- * Changed for Paneport on 2026-12-22: keeps the IME state of each Windows process apart, and counts the lock.
+ * Changed for Paneport on 2026-12-22: keeps the IME state of each Windows process apart, frees it at its end, and counts the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -414,6 +414,18 @@ void cleanup_imm_thread(void)
     }
 
     NtUserDestroyInputContext( thread_info->default_imc );
+}
+
+/* free what a process that has ended kept for its threads, and the updates that they did not fetch */
+void free_process_imm( struct win32u_process *process )
+{
+    struct imm_thread_data *data, *next_data;
+    struct ime_update *update, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( data, next_data, &process->imm.threads, struct imm_thread_data, entry )
+        free( data );
+    LIST_FOR_EACH_ENTRY_SAFE( update, next, &process->imm.updates, struct ime_update, entry )
+        free( update );
 }
 
 /*****************************************************************************

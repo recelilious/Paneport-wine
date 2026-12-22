@@ -2,7 +2,7 @@
  * GDI Device Context functions
  *
  * Copyright 1993 Alexandre Julliard
- * Changed for Paneport on 2026-12-22: keeps the DC attributes of each Windows process apart, under a counted lock.
+ * Changed for Paneport on 2026-12-22: keeps the DC attributes of each Windows process apart, under a counted lock, and frees its DCs at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -55,12 +55,14 @@ struct dc_attr_bucket
 #define dc_attr_buckets (get_win32u_process()->dc.attr_buckets)
 
 static BOOL DC_DeleteObject( HGDIOBJ handle );
+static void DC_FreeObject( struct gdi_obj_header *obj );
 
 static const struct gdi_obj_funcs dc_funcs =
 {
     NULL,             /* pGetObjectW */
     NULL,             /* pUnrealizeObject */
-    DC_DeleteObject   /* pDeleteObject */
+    DC_DeleteObject,  /* pDeleteObject */
+    DC_FreeObject     /* pFreeObject */
 };
 
 
@@ -145,6 +147,16 @@ static void free_dc_attr( DC_ATTR *dc_attr )
     }
 
     unix_mutex_unlock( &dc_attr_lock );
+}
+
+
+/* the attributes themselves are memory of the process */
+void free_process_dc_attrs( struct win32u_process *process )
+{
+    struct dc_attr_bucket *bucket, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( bucket, next, &process->dc.attr_buckets, struct dc_attr_bucket, entry )
+        free( bucket );
 }
 
 
@@ -543,6 +555,34 @@ static BOOL DC_DeleteObject( HGDIOBJ handle )
     reset_dc_state( handle );
     free_dc_ptr( dc );
     return TRUE;
+}
+
+
+/***********************************************************************
+ *           DC_FreeObject
+ *
+ * The attributes are memory of the process, and its fonts were freed before.
+ */
+static void DC_FreeObject( struct gdi_obj_header *obj )
+{
+    DC *dc = CONTAINING_RECORD( obj, DC, obj ), *saved;
+    PHYSDEV physdev;
+
+    free( pop_dc_driver( dc, &font_driver ));
+    dibdrv_free_window_driver( dc );
+    while ((physdev = dc->physDev) != &dc->nulldrv)
+    {
+        dc->physDev = physdev->next;
+        physdev->funcs->pDeleteDC( physdev );
+    }
+    while ((saved = dc->saved_dc))
+    {
+        dc->saved_dc = saved->saved_dc;
+        if (saved->path) free_gdi_path( saved->path );
+        free( saved );
+    }
+    if (dc->path) free_gdi_path( dc->path );
+    free( dc );
 }
 
 

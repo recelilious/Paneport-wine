@@ -8,7 +8,7 @@
  * Copyright 2007 Henri Verbeet
  * Copyright 2009 Vincent Povirk for CodeWeavers
  * Copyright 2016 Dmitry Timoshkov
- * Changed for Paneport on 2026-12-22: keeps the shared icons of each Windows process apart.
+ * Changed for Paneport on 2026-12-22: keeps the shared icons of each Windows process apart, and frees its icons at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -181,6 +181,15 @@ static struct cursoricon_object *get_icon_frame_ptr( HICON handle, UINT step )
     return ret;
 }
 
+/* free an icon or cursor that has no handle anymore; its bitmaps and its frames have handles of their own */
+void free_icon( struct cursoricon_object *obj )
+{
+    if (obj->is_ani) free( obj->ani.frames );
+    if (!IS_INTRESOURCE( obj->resname )) free( obj->resname );
+    if (obj->module.Length) free( obj->module.Buffer );
+    free( obj );
+}
+
 static BOOL free_icon_handle( HICON handle )
 {
     struct cursoricon_object *obj = free_user_handle( handle, NTUSER_OBJ_ICON );
@@ -218,11 +227,8 @@ static BOOL free_icon_handle( HICON handle )
                     }
                 }
             }
-            free( obj->ani.frames );
         }
-        if (!IS_INTRESOURCE( obj->resname )) free( obj->resname );
-        if (obj->module.Length) free(obj->module.Buffer);
-        free( obj );
+        free_icon( obj );
         KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len );
         user_driver->pDestroyCursorIcon( handle );
         return TRUE;

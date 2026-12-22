@@ -197,9 +197,18 @@ void free_user_thread_info( struct user_thread_info *info )
     free( info );
 }
 
+/* free the records of the threads that were ended by force, which did not come to their detach */
+void free_process_threads( struct win32u_process *process )
+{
+    struct user_thread_info *info, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( info, next, &process->threads, struct user_thread_info, entry )
+        free_user_thread_info( info );
+}
+
 /* Drop the calling thread's record. This is the last step of the thread's detach, and it frees all
- * at once: a thread may be ended by force in one of the earlier steps, and the end of the process
- * then frees its record again. */
+ * at once: a thread may be ended by force in one of the earlier steps, and then the end of the
+ * process frees what the record names. */
 void release_user_thread_info(void)
 {
     struct win32u_process *process = get_win32u_process();

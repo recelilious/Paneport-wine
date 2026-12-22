@@ -2,7 +2,7 @@
  * GDI functions
  *
  * Copyright 1993 Alexandre Julliard
- * Changed for Paneport on 2026-12-22: keeps the handle table of each Windows process apart, under a counted lock.
+ * Changed for Paneport on 2026-12-22: keeps the handle table of each Windows process apart, under a counted lock, and frees its objects at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -774,6 +774,28 @@ void *free_gdi_handle( HGDIOBJ handle )
     }
     unix_mutex_unlock( &gdi_lock );
     return object;
+}
+
+
+/***********************************************************************
+ *           free_process_gdi_objects
+ *
+ * Frees the GDI objects of a process that has ended. Their table is still there: it goes with the
+ * memory of the process.
+ */
+void free_process_gdi_objects( struct win32u_process *process )
+{
+    GDI_HANDLE_ENTRY *entry;
+    struct gdi_obj_header *obj;
+
+    if (!process->gdi.table) return;
+    for (entry = process->gdi.table->Handles; entry < process->gdi.first_unused; entry++)
+    {
+        if (!entry->Type) continue;
+        obj = entry_obj( entry );
+        if (obj->funcs && obj->funcs->pFreeObject) obj->funcs->pFreeObject( obj );
+        else free( obj );
+    }
 }
 
 DWORD get_gdi_object_type( HGDIOBJ obj )

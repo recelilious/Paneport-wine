@@ -3,7 +3,7 @@
  *
  * Copyright 1993, 1994 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: knows the desktop window that the server created for this process.
- * Changed for Paneport on 2026-12-22: keeps the user objects, the client surfaces and the startup flags of each Windows process apart.
+ * Changed for Paneport on 2026-12-22: keeps the user objects, the client surfaces and the startup flags of each Windows process apart, and frees them at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -5465,6 +5465,57 @@ static void free_window_handle( HWND hwnd )
         free( win->text );
         free( win );
     }
+}
+
+/***********************************************************************
+ *           free_process_user_objects
+ *
+ * Frees what the user handles of a process that has ended stood for, and its client surfaces.
+ */
+void free_process_user_objects( struct win32u_process *process )
+{
+    struct client_surface *surface, *next;
+    UINT i;
+
+    for (i = 0; i < MAX_USER_HANDLES; i++)
+    {
+        void *ptr = process->windows.objects[i];
+
+        if (!ptr) continue;
+        switch (process->windows.object_types[i])
+        {
+        case NTUSER_OBJ_WINDOW:
+        {
+            WND *win = ptr;
+
+            free_process_surface( win->surface );
+            free( win->pScroll );
+            free( win->text );
+            free( win );
+            break;
+        }
+        case NTUSER_OBJ_WINPOS:
+        {
+            DWP *dwp = ptr;
+
+            free( dwp->winpos );
+            free( dwp );
+            break;
+        }
+        case NTUSER_OBJ_MENU:
+            free_menu( ptr );
+            break;
+        case NTUSER_OBJ_ICON:
+            free_icon( ptr );
+            break;
+        default:  /* a single block */
+            free( ptr );
+            break;
+        }
+    }
+
+    LIST_FOR_EACH_ENTRY_SAFE( surface, next, &process->windows.unused_clients, struct client_surface, entry )
+        client_surface_release_locked( surface );
 }
 
 /***********************************************************************

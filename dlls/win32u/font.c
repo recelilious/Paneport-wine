@@ -4,7 +4,7 @@
  * Copyright 1993 Alexandre Julliard
  *           1997 Alex Korobka
  * Copyright 2002,2003 Shachar Shemesh
- * Changed for Paneport on 2026-12-22: keeps the fonts and code pages of each Windows process apart, and counts the lock.
+ * Changed for Paneport on 2026-12-22: keeps the fonts and code pages of each Windows process apart, frees them at its end, and counts the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1066,6 +1066,15 @@ static void reorder_font_list(void)
     set_default_family( FF_SWISS, ff_swiss_default );
 }
 
+static void free_face( struct gdi_font_face *face )
+{
+    free( face->file );
+    free( face->style_name );
+    free( face->full_name );
+    free( face->cached_enum_data );
+    free( face );
+}
+
 static void release_face( struct gdi_font_face *face )
 {
     if (--face->refcount) return;
@@ -1076,11 +1085,7 @@ static void release_face( struct gdi_font_face *face )
         release_family( face->family );
     }
     if (face_is_in_full_name_tree( face )) wine_rb_remove( &face_full_name_tree, &face->full_name_entry );
-    free( face->file );
-    free( face->style_name );
-    free( face->full_name );
-    free( face->cached_enum_data );
-    free( face );
+    free_face( face );
 }
 
 static int remove_font( const WCHAR *file, DWORD flags )
@@ -2434,17 +2439,18 @@ static struct gdi_font *alloc_gdi_font( const WCHAR *file, void *data_ptr, SIZE_
     return font;
 }
 
-static void free_gdi_font( struct gdi_font *font )
+/* ended is set at the end of the process, when its handles have no use anymore */
+static void destroy_gdi_font( struct gdi_font *font, BOOL ended )
 {
     DWORD i;
     struct gdi_font *child, *child_next;
 
     if (font->private) font_funcs->destroy_font( font );
-    free_font_handle( font->handle );
+    if (!ended) free_font_handle( font->handle );
     LIST_FOR_EACH_ENTRY_SAFE( child, child_next, &font->child_fonts, struct gdi_font, entry )
     {
         list_remove( &child->entry );
-        free_gdi_font( child );
+        destroy_gdi_font( child, ended );
     }
     for (i = 0; i < font->gm_size; i++) free( font->gm[i] );
     free( font->otm.otmpFamilyName );
@@ -2455,6 +2461,11 @@ static void free_gdi_font( struct gdi_font *font )
     free( font->kern_pairs );
     free( font->gsub_table );
     free( font );
+}
+
+static void free_gdi_font( struct gdi_font *font )
+{
+    destroy_gdi_font( font, FALSE );
 }
 
 static inline const WCHAR *get_gdi_font_name( struct gdi_font *font )
@@ -6881,6 +6892,50 @@ HANDLE WINAPI NtGdiAddFontMemResourceEx( void *ptr, DWORD size, void *dv, ULONG 
     __ENDTRY
     TRACE( "Returning handle %p\n", ret );
     return ret;
+}
+
+/***********************************************************************
+ *           free_process_fonts
+ *
+ * Frees the fonts of a process that has ended. Returns FALSE while a thread of another process uses
+ * the font backend, which knows the realized fonts.
+ */
+BOOL free_process_fonts( struct win32u_process *process )
+{
+    struct font_process *fonts = &process->fonts;
+    struct gdi_font *font, *next_font;
+    struct gdi_font_family *family, *next_family;
+    struct gdi_font_face *face, *next_face;
+    struct gdi_font_subst *subst, *next_subst;
+    struct gdi_font_link *link, *next_link;
+    struct gdi_font_link_entry *entry, *next_entry;
+    struct memory_font *copy, *next_copy;
+
+    if (!unix_mutex_trylock( &font_lock )) return FALSE;
+
+    LIST_FOR_EACH_ENTRY_SAFE( font, next_font, &fonts->realized, struct gdi_font, entry )
+        destroy_gdi_font( font, TRUE );
+
+    WINE_RB_FOR_EACH_ENTRY_DESTRUCTOR( family, next_family, &fonts->families, struct gdi_font_family, name_entry )
+    {
+        LIST_FOR_EACH_ENTRY_SAFE( face, next_face, &family->faces, struct gdi_font_face, entry )
+            free_face( face );
+        free( family );
+    }
+    LIST_FOR_EACH_ENTRY_SAFE( subst, next_subst, &fonts->substitutes, struct gdi_font_subst, entry )
+        free( subst );
+    LIST_FOR_EACH_ENTRY_SAFE( link, next_link, &fonts->links, struct gdi_font_link, entry )
+    {
+        LIST_FOR_EACH_ENTRY_SAFE( entry, next_entry, &link->links, struct gdi_font_link_entry, entry )
+            free( entry );
+        free( link );
+    }
+    /* the faces and the realized fonts that were made from these are gone now */
+    LIST_FOR_EACH_ENTRY_SAFE( copy, next_copy, &fonts->memory_fonts, struct memory_font, entry )
+        free( copy );
+
+    unix_mutex_unlock( &font_lock );
+    return TRUE;
 }
 
 /***********************************************************************

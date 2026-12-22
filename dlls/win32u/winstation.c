@@ -3,7 +3,7 @@
  *
  * Copyright 2002 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: in single-process mode, has the server create the desktop window instead of starting explorer.
- * Changed for Paneport on 2026-12-22: keeps the views of the wineserver's shared objects of each Windows process apart.
+ * Changed for Paneport on 2026-12-22: keeps the views of the wineserver's shared objects of each Windows process apart, and frees their records at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -188,6 +188,15 @@ const shared_object_t *find_shared_session_object( object_id_t id, mem_size_t of
     }
 
     return NULL;
+}
+
+/* the views themselves are memory of the process */
+void free_process_session_blocks( struct win32u_process *process )
+{
+    struct session_block *block, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( block, next, &process->session.blocks, struct session_block, entry )
+        free( block );
 }
 
 void shared_session_init(void)

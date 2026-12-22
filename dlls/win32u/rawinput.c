@@ -3,7 +3,7 @@
  *
  * Copyright 2012 Henri Verbeet
  * Copyright 2018 Zebediah Figura for CodeWeavers
- * Changed for Paneport on 2026-12-22: keeps the raw input devices of each Windows process apart, and counts the lock.
+ * Changed for Paneport on 2026-12-22: keeps the raw input devices of each Windows process apart, frees them at its end, and counts the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -303,6 +303,19 @@ static void rawinput_update_device_list( BOOL force )
     enumerate_devices( RIM_TYPEMOUSE, guid_devinterface_mouseW );
     enumerate_devices( RIM_TYPEKEYBOARD, guid_devinterface_keyboardW );
     enumerate_devices( RIM_TYPEHID, guid_devinterface_hidW );
+}
+
+/* free the lists of a process that has ended, whose file handles are closed already */
+void free_process_rawinput( struct win32u_process *process )
+{
+    struct device *device, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( device, next, &process->rawinput.devices, struct device, entry )
+    {
+        free( device->data );
+        free( device );
+    }
+    free( process->rawinput.registered );
 }
 
 static struct device *find_device_from_handle( HANDLE handle, BOOL refresh )

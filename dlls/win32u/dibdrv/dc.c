@@ -2,6 +2,7 @@
  * DIB driver initialization and DC functions.
  *
  * Copyright 2011 Huw Davies
+ * Changed for Paneport on 2026-12-22: frees the DIB engine's part of the DCs of a Windows process that has ended.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -705,6 +706,16 @@ static BOOL windrv_DeleteDC( PHYSDEV dev )
     window_surface_release( physdev->surface );
     free( physdev );
     return TRUE;
+}
+
+/* the same for a DC whose process has ended */
+void dibdrv_free_window_driver( DC *dc )
+{
+    PHYSDEV dev = pop_dc_driver( dc, &window_driver );
+
+    if (!dev) return;
+    free_process_surface( get_windrv_physdev( dev )->surface );
+    free( get_windrv_physdev( dev ));
 }
 
 static BOOL windrv_Ellipse( PHYSDEV dev, INT left, INT top, INT right, INT bottom )

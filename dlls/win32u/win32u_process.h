@@ -297,4 +297,25 @@ extern BOOL is_thread_terminating(void);
 /* font.c */
 extern void init_font_process( struct font_process *fonts );
 
+/* The parts of __wine_unix_process_reap. The last thread of the given process has left, and the
+ * calling thread belongs to no process. So they name the members of the given state, never the
+ * macros above, take no lock that belongs to it, and neither call the server nor touch a TEB. The
+ * memory that the process had for itself is still there, and is freed after them. */
+struct window_surface;
+
+extern BOOL free_process_fonts( struct win32u_process *process );
+extern void free_process_threads( struct win32u_process *process );
+extern void free_process_user_objects( struct win32u_process *process );
+extern void free_process_dces( struct win32u_process *process );
+extern void free_process_surface( struct window_surface *surface );
+extern void free_process_classes( struct win32u_process *process );
+extern void free_process_gdi_objects( struct win32u_process *process );
+extern void free_process_dc_attrs( struct win32u_process *process );
+extern void free_process_glyphs( struct win32u_process *process );
+extern void free_process_session_blocks( struct win32u_process *process );
+extern void free_process_clipboard( struct win32u_process *process );
+extern void free_process_imm( struct win32u_process *process );
+extern void free_process_rawinput( struct win32u_process *process );
+extern void free_process_d3dkmt( struct win32u_process *process );
+
 #endif /* __WINE_WIN32U_PROCESS_H */

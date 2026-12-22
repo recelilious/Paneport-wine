@@ -39,6 +39,9 @@
 extern void release_clipboard_owner( HWND hwnd );
 
 /* cursoricon.c */
+struct cursoricon_object;
+
+extern void free_icon( struct cursoricon_object *obj );
 extern BOOL process_wine_setcursor( HWND hwnd, HWND window, HCURSOR handle );
 extern HICON alloc_cursoricon_handle( BOOL is_icon );
 extern ULONG_PTR get_icon_param( HICON handle );
@@ -116,8 +119,11 @@ extern void update_pointer_from_msg( POINTER_INPUT_TYPE type, const MSG *msg );
 extern NTSTATUS send_hardware_input( HWND hwnd, UINT flags, const INPUT *input, LPARAM lparam );
 
 /* menu.c */
+struct menu;
+
 extern UINT draw_nc_menu_bar( HDC hdc, RECT *rect, HWND hwnd );
 extern void end_menu( HWND hwnd );
+extern void free_menu( struct menu *menu );
 extern HMENU get_menu( HWND hwnd );
 extern UINT get_menu_bar_height( HWND hwnd, UINT width, INT org_x, INT org_y );
 extern BOOL get_menu_info( HMENU handle, MENUINFO *info );

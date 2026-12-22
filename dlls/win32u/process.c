@@ -136,3 +136,50 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     unix_process->libs[UNIX_PROCESS_WIN32U] = process;
     return STATUS_SUCCESS;
 }
+
+
+/***********************************************************************
+ *           __wine_unix_process_reap
+ *
+ * Frees the state of a process at its end. No other process sees anything of the state, so the
+ * steps before the last have nothing to do: what is on the screen is the display driver's. What
+ * OpenGL and Vulkan made for the process stays; neither is there where processes share the library.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *unix_process, enum unix_process_reap step )
+{
+    struct win32u_process *process = unix_process->libs[UNIX_PROCESS_WIN32U];
+
+    if (step != UNIX_PROCESS_REAP_FREE || !process) return 1;
+
+    if (!free_process_fonts( process )) return 0;  /* before anything else, as only this can fail */
+    free_process_threads( process );
+    free_process_user_objects( process );
+    free_process_dces( process );
+    free_process_classes( process );
+    free_process_gdi_objects( process );  /* with the last references to window surfaces */
+    free_process_dc_attrs( process );
+    free_process_glyphs( process );
+    free_process_session_blocks( process );
+    free_process_clipboard( process );
+    free_process_imm( process );
+    free_process_rawinput( process );
+    free_process_d3dkmt( process );
+
+    pthread_mutex_destroy( &process->threads_lock );
+    pthread_mutex_destroy( &process->classes.init_once.mutex );
+    pthread_mutex_destroy( &process->classes.builtin_once.mutex );
+    pthread_mutex_destroy( &process->classes.winprocs_lock );
+    pthread_mutex_destroy( &process->gdi.lock );
+    pthread_mutex_destroy( &process->dc.attr_lock );
+    pthread_mutex_destroy( &process->glyphs.lock );
+    pthread_mutex_destroy( &process->sysparams.dc_lock );
+    pthread_mutex_destroy( &process->d3dkmt.lock );
+    pthread_mutex_destroy( &process->windows.clients_lock );
+    pthread_mutex_destroy( &process->clipboard.lock );
+    pthread_mutex_destroy( &process->imm.lock );
+    pthread_mutex_destroy( &process->rawinput.lock );
+
+    unix_process->libs[UNIX_PROCESS_WIN32U] = NULL;
+    free( process );
+    return 1;
+}

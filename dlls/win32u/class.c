@@ -4,7 +4,7 @@
  * Copyright 1993, 1996, 2003 Alexandre Julliard
  * Copyright 1995 Martin von Loewis
  * Copyright 1998 Juergen Schmied (jsch)
- * Changed for Paneport on 2026-12-22: keeps the classes and window procedures of each Windows process apart, and what all share under guards of its own.
+ * Changed for Paneport on 2026-12-22: keeps the classes and window procedures of each Windows process apart, frees them at its end, and keeps what all share under guards of its own.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -689,6 +689,14 @@ failed:
     free( class );
     return 0;
 
+}
+
+/* free the classes of a process that has ended; their DCEs and icons are freed with the others */
+void free_process_classes( struct win32u_process *process )
+{
+    CLASS *class, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( class, next, &process->classes.list, CLASS, entry ) free( class );
 }
 
 /***********************************************************************

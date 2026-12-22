@@ -6,7 +6,7 @@
  * Copyright 1999 Noel Borthwick
  * Copyright 2003 Ulrich Czekalla for CodeWeavers
  * Copyright 2016 Alexandre Julliard
- * Changed for Paneport on 2026-12-22: keeps the cached formats of each Windows process apart, and counts the lock.
+ * Changed for Paneport on 2026-12-22: keeps the cached formats of each Windows process apart, frees them at its end, and counts the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -131,6 +131,17 @@ static void free_cached_data( struct cached_format *cache )
         break;
     }
     free( cache );
+}
+
+/* free the cache of a process that has ended; its handles went with the process */
+void free_process_clipboard( struct win32u_process *process )
+{
+    struct cached_format *cache, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( cache, next, &process->clipboard.formats, struct cached_format, entry )
+        free( cache );
+    LIST_FOR_EACH_ENTRY_SAFE( cache, next, &process->clipboard.stale_formats, struct cached_format, entry )
+        free( cache );
 }
 
 /* free all the data in the cache */

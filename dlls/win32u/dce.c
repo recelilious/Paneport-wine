@@ -3,7 +3,7 @@
  *
  * Copyright 1993, 1994, 1995, 2001, 2004, 2005, 2008 Alexandre Julliard
  * Copyright 1996, 1997, 1999 Alex Korobka
- * Changed for Paneport on 2026-12-22: keeps the DCEs and the window surfaces of each Windows process apart, and counts the locks.
+ * Changed for Paneport on 2026-12-22: keeps the DCEs and the window surfaces of each Windows process apart, frees them at its end, and counts the locks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -602,6 +602,17 @@ void window_surface_release( struct window_surface *surface )
     }
 }
 
+/* window_surface_release for a reference of a process that has ended: the bitmaps and regions of a
+ * surface are GDI objects of its process, which free_process_gdi_objects frees */
+void free_process_surface( struct window_surface *surface )
+{
+    if (!surface || InterlockedDecrement( &surface->ref ) || surface == &dummy_surface) return;
+    if (surface->funcs == &scaled_surface_funcs) free_process_surface( get_scaled_surface( surface )->target_surface );
+    else surface->funcs->destroy( surface );
+    pthread_mutex_destroy( &surface->mutex );
+    free( surface );
+}
+
 void window_surface_lock( struct window_surface *surface )
 {
     if (surface == &dummy_surface) return;
@@ -903,6 +914,14 @@ static void release_dce( struct dce *dce )
     dce->clip_rgn = 0;
     dce->hwnd     = 0;
     dce->flags   &= DCX_CACHE;
+}
+
+/* free the DCEs of a process that has ended; their DCs and regions are freed with the GDI objects */
+void free_process_dces( struct win32u_process *process )
+{
+    struct dce *dce, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( dce, next, &process->dce.dces, struct dce, entry ) free( dce );
 }
 
 /***********************************************************************

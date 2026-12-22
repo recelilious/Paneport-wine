@@ -1,6 +1,6 @@
 /*
  * Copyright 2024 Rémi Bernon for CodeWeavers
- * Changed for Paneport on 2026-12-22: keeps the D3DKMT objects of each Windows process apart, and counts the lock.
+ * Changed for Paneport on 2026-12-22: keeps the D3DKMT objects of each Windows process apart, frees them at its end, and counts the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -267,6 +267,18 @@ static void free_object_handle( struct d3dkmt_object *object )
     objects[index] = NULL;
     object->local = 0;
     unix_mutex_unlock( &d3dkmt_lock );
+}
+
+/* free the objects of a process that has ended, whose handles of the server are closed already */
+void free_process_d3dkmt( struct win32u_process *process )
+{
+    struct d3dkmt_vidpn_source *source, *next;
+    struct d3dkmt_object **entry;
+
+    LIST_FOR_EACH_ENTRY_SAFE( source, next, &process->d3dkmt.sources, struct d3dkmt_vidpn_source, entry )
+        free( source );
+    for (entry = process->d3dkmt.table; entry < process->d3dkmt.table_end; entry++) free( *entry );
+    free( process->d3dkmt.table );
 }
 
 /* return a pointer to a generic d3dkmt object from its local handle, use type-specific helpers below instead */
