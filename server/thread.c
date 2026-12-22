@@ -775,6 +775,9 @@ struct thread *get_thread_from_pid( int pid )
 {
     struct thread *thread;
 
+    /* every process of single-process mode has the pid of the app, so it stands for no thread */
+    if (paneport_mode) return NULL;
+
     LIST_FOR_EACH_ENTRY( thread, &thread_list, struct thread, entry )
     {
         if (thread->unix_pid == pid) return thread;
