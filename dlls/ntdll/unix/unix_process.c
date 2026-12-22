@@ -114,6 +114,23 @@ DECLSPEC_EXPORT void __wine_unix_lock_leave(void)
 
 
 /***********************************************************************
+ *           find_own_symbol
+ *
+ * A symbol that a library itself exports. dlsym also finds those of the libraries that it needs,
+ * such as win32u's for a driver.
+ */
+static void *find_own_symbol( void *handle, const char *name )
+{
+    void *owner, *symbol = dlsym( handle, name );
+    Dl_info info;
+
+    if (!symbol || !dladdr( symbol, &info ) || !(owner = dlopen( info.dli_fname, RTLD_NOW ))) return NULL;
+    dlclose( owner );
+    return owner == handle ? symbol : NULL;
+}
+
+
+/***********************************************************************
  *           find_unix_library
  *
  * The record of a library that needs one, made at its first use. entry is the library's own entry
@@ -123,18 +140,17 @@ static struct unix_library *find_unix_library( void *handle, void *entry )
 {
     struct unix_library *library;
     Dl_info info;
-    void *init;
 
     LIST_FOR_EACH_ENTRY( library, &unix_libraries, struct unix_library, entry )
         if (library->handle == handle) return library;
 
     if (!(library = calloc( 1, sizeof(*library) ))) return NULL;
     library->handle = handle;
-    library->init   = init = dlsym( handle, "__wine_unix_process_init" );
-    library->reap   = dlsym( handle, "__wine_unix_process_reap" );
+    library->init   = find_own_symbol( handle, "__wine_unix_process_init" );
+    library->reap   = find_own_symbol( handle, "__wine_unix_process_reap" );
     /* a second reference, which nothing gives back: a library that was unloaded and loaded again
      * would have forgotten what its entry point did */
-    if (dladdr( init ? init : entry, &info )) dlopen( info.dli_fname, RTLD_NOW );
+    if (dladdr( library->init ? (void *)library->init : entry, &info )) dlopen( info.dli_fname, RTLD_NOW );
     list_add_tail( &unix_libraries, &library->entry );
     return library;
 }
@@ -152,7 +168,7 @@ NTSTATUS init_unix_library( void *handle, NTSTATUS (*entry)(void) )
     struct unix_library *library;
     NTSTATUS status = STATUS_SUCCESS;
 
-    if (!entry && !dlsym( handle, "__wine_unix_process_init" )) return STATUS_SUCCESS;
+    if (!entry && !find_own_symbol( handle, "__wine_unix_process_init" )) return STATUS_SUCCESS;
 
     unix_mutex_lock( &unix_library_mutex );
     if (!(library = find_unix_library( handle, entry ))) status = STATUS_NO_MEMORY;
