@@ -101,6 +101,9 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     list_init( &process->dc.attr_buckets );
     init_font_process( &process->fonts );
 
+    pthread_mutex_init( &process->d3dkmt.lock, NULL );
+    list_init( &process->d3dkmt.sources );
+
     list_init( &process->dce.dces );
     list_init( &process->dce.surfaces );
 

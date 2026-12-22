@@ -1,5 +1,6 @@
 /*
  * Copyright 2024 Rémi Bernon for CodeWeavers
+ * Changed for Paneport on 2026-12-22: keeps the D3DKMT objects of each Windows process apart, and counts the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -181,10 +182,12 @@ struct d3dkmt_vidpn_source
     struct list entry;                      /* List entry */
 };
 
-static pthread_mutex_t d3dkmt_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct list d3dkmt_vidpn_sources = LIST_INIT( d3dkmt_vidpn_sources );   /* VidPN source information list */
+#define d3dkmt_lock          (get_win32u_process()->d3dkmt.lock)
+#define d3dkmt_vidpn_sources (get_win32u_process()->d3dkmt.sources)  /* VidPN source information list */
 
-static struct d3dkmt_object **objects, **objects_end, **objects_next;
+#define objects              (get_win32u_process()->d3dkmt.table)
+#define objects_end          (get_win32u_process()->d3dkmt.table_end)
+#define objects_next         (get_win32u_process()->d3dkmt.table_next)
 
 #define D3DKMT_HANDLE_BIT  0x40000000
 
@@ -235,7 +238,7 @@ static NTSTATUS alloc_object_handle( struct d3dkmt_object *object )
 {
     struct d3dkmt_object **entry;
 
-    pthread_mutex_lock( &d3dkmt_lock );
+    unix_mutex_lock( &d3dkmt_lock );
     if (!objects && init_handle_table()) goto done;
 
     for (entry = objects_next; entry < objects_end; entry++) if (!*entry) break;
@@ -250,7 +253,7 @@ static NTSTATUS alloc_object_handle( struct d3dkmt_object *object )
     *entry = object;
 
 done:
-    pthread_mutex_unlock( &d3dkmt_lock );
+    unix_mutex_unlock( &d3dkmt_lock );
     return object->local ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
@@ -259,11 +262,11 @@ static void free_object_handle( struct d3dkmt_object *object )
 {
     unsigned int index = handle_to_index( object->local );
 
-    pthread_mutex_lock( &d3dkmt_lock );
+    unix_mutex_lock( &d3dkmt_lock );
     assert( objects + index < objects_end && objects[index] == object );
     objects[index] = NULL;
     object->local = 0;
-    pthread_mutex_unlock( &d3dkmt_lock );
+    unix_mutex_unlock( &d3dkmt_lock );
 }
 
 /* return a pointer to a generic d3dkmt object from its local handle, use type-specific helpers below instead */
@@ -272,10 +275,10 @@ static struct d3dkmt_object *get_d3dkmt_object( D3DKMT_HANDLE local, enum d3dkmt
     unsigned int index = handle_to_index( local );
     struct d3dkmt_object *object;
 
-    pthread_mutex_lock( &d3dkmt_lock );
+    unix_mutex_lock( &d3dkmt_lock );
     if (objects + index >= objects_end) object = NULL;
     else object = objects[index];
-    pthread_mutex_unlock( &d3dkmt_lock );
+    unix_mutex_unlock( &d3dkmt_lock );
 
     if (!object || object->local != local || (type != -1 && object->type != type)) return NULL;
     return object;
@@ -597,7 +600,7 @@ static struct d3dkmt_object *get_d3dkmt_sync( D3DKMT_HANDLE handle )
 
 static struct vulkan_instance *d3dkmt_vulkan_instance; /* Vulkan instance for D3DKMT functions */
 
-static void d3dkmt_init_vulkan(void)
+static int d3dkmt_init_vulkan(void)
 {
     static const struct vulkan_instance_extensions extensions =
     {
@@ -607,12 +610,14 @@ static void d3dkmt_init_vulkan(void)
 
     d3dkmt_vulkan_instance = vulkan_instance_create( &extensions );
     if (!d3dkmt_vulkan_instance) WARN( "Failed to create the vulkan instance\n" );
+    /* without a driver it fails for good, but not when the thread is being ended */
+    return d3dkmt_vulkan_instance || !is_thread_terminating();
 }
 
 static struct vulkan_instance *get_d3dkmt_vulkan_instance(void)
 {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once( &once, d3dkmt_init_vulkan );
+    static struct unix_once once = UNIX_ONCE_INIT;
+    unix_once( &once, d3dkmt_init_vulkan );
     return d3dkmt_vulkan_instance;
 }
 
@@ -916,7 +921,7 @@ NTSTATUS WINAPI NtGdiDdDDISetVidPnSourceOwner( const D3DKMT_SETVIDPNSOURCEOWNER 
     if (!desc || !desc->hDevice || (desc->VidPnSourceCount && (!desc->pType || !desc->pVidPnSourceId)))
         return STATUS_INVALID_PARAMETER;
 
-    pthread_mutex_lock( &d3dkmt_lock );
+    unix_mutex_lock( &d3dkmt_lock );
 
     /* Check parameters */
     for (i = 0; i < desc->VidPnSourceCount; ++i)
@@ -934,7 +939,7 @@ NTSTATUS WINAPI NtGdiDdDDISetVidPnSourceOwner( const D3DKMT_SETVIDPNSOURCEOWNER 
                         (source->type == D3DKMT_VIDPNSOURCEOWNER_EMULATED &&
                          desc->pType[i] == D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVE))
                     {
-                        pthread_mutex_unlock( &d3dkmt_lock );
+                        unix_mutex_unlock( &d3dkmt_lock );
                         return STATUS_INVALID_PARAMETER;
                     }
                 }
@@ -945,7 +950,7 @@ NTSTATUS WINAPI NtGdiDdDDISetVidPnSourceOwner( const D3DKMT_SETVIDPNSOURCEOWNER 
                         (desc->pType[i] == D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVE ||
                          desc->pType[i] == D3DKMT_VIDPNSOURCEOWNER_EMULATED))
                     {
-                        pthread_mutex_unlock( &d3dkmt_lock );
+                        unix_mutex_unlock( &d3dkmt_lock );
                         return STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE;
                     }
                 }
@@ -956,14 +961,14 @@ NTSTATUS WINAPI NtGdiDdDDISetVidPnSourceOwner( const D3DKMT_SETVIDPNSOURCEOWNER 
          * D3DKMT_VIDPNSOURCEOWNER_SHARED come back STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE */
         if (desc->pType[i] == D3DKMT_VIDPNSOURCEOWNER_SHARED)
         {
-            pthread_mutex_unlock( &d3dkmt_lock );
+            unix_mutex_unlock( &d3dkmt_lock );
             return STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE;
         }
 
         /* FIXME: D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVEGDI unsupported */
         if (desc->pType[i] == D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVEGDI || desc->pType[i] > D3DKMT_VIDPNSOURCEOWNER_EMULATED)
         {
-            pthread_mutex_unlock( &d3dkmt_lock );
+            unix_mutex_unlock( &d3dkmt_lock );
             return STATUS_INVALID_PARAMETER;
         }
     }
@@ -980,7 +985,7 @@ NTSTATUS WINAPI NtGdiDdDDISetVidPnSourceOwner( const D3DKMT_SETVIDPNSOURCEOWNER 
             }
         }
 
-        pthread_mutex_unlock( &d3dkmt_lock );
+        unix_mutex_unlock( &d3dkmt_lock );
         return STATUS_SUCCESS;
     }
 
@@ -1003,7 +1008,7 @@ NTSTATUS WINAPI NtGdiDdDDISetVidPnSourceOwner( const D3DKMT_SETVIDPNSOURCEOWNER 
             source = malloc( sizeof(*source) );
             if (!source)
             {
-                pthread_mutex_unlock( &d3dkmt_lock );
+                unix_mutex_unlock( &d3dkmt_lock );
                 return STATUS_NO_MEMORY;
             }
 
@@ -1014,7 +1019,7 @@ NTSTATUS WINAPI NtGdiDdDDISetVidPnSourceOwner( const D3DKMT_SETVIDPNSOURCEOWNER 
         }
     }
 
-    pthread_mutex_unlock( &d3dkmt_lock );
+    unix_mutex_unlock( &d3dkmt_lock );
     return STATUS_SUCCESS;
 }
 
@@ -1035,18 +1040,18 @@ NTSTATUS WINAPI NtGdiDdDDICheckVidPnExclusiveOwnership( const D3DKMT_CHECKVIDPNE
 
     if (!desc || !desc->hAdapter) return STATUS_INVALID_PARAMETER;
 
-    pthread_mutex_lock( &d3dkmt_lock );
+    unix_mutex_lock( &d3dkmt_lock );
 
     LIST_FOR_EACH_ENTRY( source, &d3dkmt_vidpn_sources, struct d3dkmt_vidpn_source, entry )
     {
         if (source->id == desc->VidPnSourceId && source->type == D3DKMT_VIDPNSOURCEOWNER_EXCLUSIVE)
         {
-            pthread_mutex_unlock( &d3dkmt_lock );
+            unix_mutex_unlock( &d3dkmt_lock );
             return STATUS_GRAPHICS_PRESENT_OCCLUDED;
         }
     }
 
-    pthread_mutex_unlock( &d3dkmt_lock );
+    unix_mutex_unlock( &d3dkmt_lock );
     return STATUS_SUCCESS;
 }
 
@@ -1540,9 +1545,9 @@ NTSTATUS d3dkmt_destroy_mutex( D3DKMT_HANDLE local )
 
     if (!(mutex = get_d3dkmt_mutex( local ))) return STATUS_INVALID_PARAMETER;
 
-    pthread_mutex_lock( &d3dkmt_lock );
+    unix_mutex_lock( &d3dkmt_lock );
     owned = mutex->owned;
-    pthread_mutex_unlock( &d3dkmt_lock );
+    unix_mutex_unlock( &d3dkmt_lock );
 
     if (owned)
     {
@@ -1670,9 +1675,9 @@ NTSTATUS WINAPI NtGdiDdDDIAcquireKeyedMutex2( D3DKMT_ACQUIREKEYEDMUTEX2 *params 
 
     if (!status)
     {
-        pthread_mutex_lock( &d3dkmt_lock );
+        unix_mutex_lock( &d3dkmt_lock );
         mutex->owned = TRUE;
-        pthread_mutex_unlock( &d3dkmt_lock );
+        unix_mutex_unlock( &d3dkmt_lock );
     }
     return status;
 }
@@ -1723,9 +1728,9 @@ NTSTATUS WINAPI NtGdiDdDDIReleaseKeyedMutex2( D3DKMT_RELEASEKEYEDMUTEX2 *params 
 
     if (!status)
     {
-        pthread_mutex_lock( &d3dkmt_lock );
+        unix_mutex_lock( &d3dkmt_lock );
         mutex->owned = FALSE;
-        pthread_mutex_unlock( &d3dkmt_lock );
+        unix_mutex_unlock( &d3dkmt_lock );
     }
 
     return status;

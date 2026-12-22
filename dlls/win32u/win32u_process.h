@@ -138,6 +138,16 @@ struct win32u_process
         DWORD           exiting_tid;
     } sysparams;
 
+    /* d3dkmt.c */
+    struct
+    {
+        pthread_mutex_t        lock;       /* guards the others */
+        struct list            sources;    /* the outputs that devices of the process own */
+        struct d3dkmt_object **table;      /* the objects by local handle, a number of the process */
+        struct d3dkmt_object **table_end;
+        struct d3dkmt_object **table_next; /* where to look for a free entry */
+    } d3dkmt;
+
     /* dce.c. The surfaces are under its surfaces_lock, which the processes share. */
     struct dce_process
     {
