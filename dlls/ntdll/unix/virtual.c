@@ -10,7 +10,7 @@
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
  * Changed for Paneport on 2026-12-22: keeps the state of a process in its record, points each thread's data and TEB at it, gives each view of memory the process that owns it, so that a program reaches its own memory and what all processes share, frees the memory of a process of single-process mode that has ended, keeps the range that the host reserved around 0x140000000 for the main images that prefer it, and counts the waits for the lock of the memory.
- * Changed for Paneport on 2026-12-22: reserves a window of 4 GiB of addresses for a 32-bit process and maps the memory of the process there, translates the limits and image bases that are addresses of the process, gives no page of the window execute permission, and serves the ARM64EC code allocations of a 32-bit process on ARM64.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: reserves a window of 4 GiB of addresses for a 32-bit process and maps the memory of the process there, translates the limits and image bases that are addresses of the process, gives no page of the window execute permission, serves the ARM64EC code allocations of a 32-bit process on ARM64, and ends the code watches of the page in a window that another process writes to.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
  *
  * This library is free software; you can redistribute it and/or
@@ -9129,6 +9129,33 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
 
 
 /***********************************************************************
+ *           end_target_code_watches
+ *
+ * End the code watches for a write into another process, as end_code_watches does. An address that a
+ * 32-bit program gives, or one below 4 GiB, means that offset in the window of the target, and only
+ * the server knows which process that is. So the watch of the offset ends in every window: the
+ * translator of a process whose memory stays as it is only translates the page once more.
+ */
+static void end_target_code_watches( char *addr, size_t size )
+{
+    unsigned int i;
+
+    if ((ULONG_PTR)addr >= limit_4g && !is_wow64_window_ptr( addr ))
+    {
+        end_code_watches( addr, size );
+        return;
+    }
+    for (i = 0; i < session_range_count; i++)
+    {
+        const struct ntdll_process *process = get_process_of_slot( session_ranges[i].owner );
+
+        if (!session_ranges[i].window || !process->wow_base) continue;
+        end_code_watches( (char *)process->wow_base + (ULONG)(ULONG_PTR)addr, size );
+    }
+}
+
+
+/***********************************************************************
  *             NtWriteVirtualMemory   (NTDLL.@)
  *             ZwWriteVirtualMemory   (NTDLL.@)
  */
@@ -9146,7 +9173,8 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
         if (local)
         {
             server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-            end_code_watches( addr, size );
+            if (process == GetCurrentProcess()) end_code_watches( addr, size );
+            else end_target_code_watches( addr, size );
         }
         SERVER_START_REQ( write_process_memory )
         {
