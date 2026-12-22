@@ -4,7 +4,7 @@
  * Copyright 1996, 1998 Alexandre Julliard
  * Copyright 2003       Eric Pouech
  * Changed for Paneport on 2026-11-23, 2026-11-24 and 2026-11-25: in single-process mode, takes the standard handles from the launch, starts in the program's folder, runs the boot step in the process instead of wineboot, runs a program not at its base instead of starting it through start.exe, and ends the app through the host instead of exiting after the help of WINEDLLOVERRIDES.
- * Changed for Paneport on 2026-12-22: keeps the process's identity, arguments and user locale in the record of the process.
+ * Changed for Paneport on 2026-12-22: keeps the process's identity, arguments and user locale in the record of the process, and leaves the name of the Unix process alone in single-process mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -479,6 +479,7 @@ static void set_process_name( const char *name )
 {
     const char *p;
 
+    if (paneport_mode) return;  /* the name would be the app's, and the last program's for good */
 #ifdef HAVE_SETPROCTITLE
     setproctitle("-%s", name );
 #endif
