@@ -2,7 +2,7 @@
  * WoW64 virtual memory functions
  *
  * Copyright 2021 Alexandre Julliard
- * Changed for Paneport on 2026-12-22: hands on the highest address of the process as a limit, compares addresses of the process with its window, refuses a request for memory for ARM64EC code, and reads and writes the memory of the process for 64-bit addresses below 4 GiB.
+ * Changed for Paneport on 2026-12-22: hands on the highest address of the process as a limit, compares addresses of the process with its window, refuses a request for memory for ARM64EC code, gives a limit to every request without an address, also for another process, and reads and writes the memory of the process for 64-bit addresses below 4 GiB.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -121,10 +121,12 @@ static NTSTATUS mem_extended_parameters_32to64( MEM_EXTENDED_PARAMETER **ret_par
     {
         if (req32->LowestStartingAddress > highest_user_address) return STATUS_INVALID_PARAMETER;
         if (req32->HighestEndingAddress > highest_user_address) return STATUS_INVALID_PARAMETER;
-        req->LowestStartingAddress = ULongToPtr( req32->LowestStartingAddress );
-        req->HighestEndingAddress  = ULongToPtr( req32->HighestEndingAddress );
+        /* the memory manager puts limits below 4 GiB into the window, and the request may be for
+         * a process whose window is another one */
+        req->LowestStartingAddress = (void *)(ULONG_PTR)req32->LowestStartingAddress;
+        req->HighestEndingAddress  = (void *)(ULONG_PTR)req32->HighestEndingAddress;
         if (!req32->HighestEndingAddress && set_limit)
-            req->HighestEndingAddress = ULongToPtr( highest_user_address );
+            req->HighestEndingAddress = (void *)highest_user_address;
         req->Alignment             = req32->Alignment;
     }
     else if (set_limit)
@@ -200,7 +202,8 @@ NTSTATUS WINAPI wow64_NtAllocateVirtualMemoryEx( UINT *args )
     NTSTATUS status;
     MEM_EXTENDED_PARAMETER *params64;
     BOOL is_current = RtlIsCurrentProcess( process );
-    BOOL set_limit = (!*addr32 && is_current);
+    /* without a limit, another process with a window gets memory outside of it */
+    BOOL set_limit = (!*addr32 && (is_current || wow64_window_base()));
 
     if (!addr) type |= MEM_RESERVE;
 
@@ -525,7 +528,8 @@ NTSTATUS WINAPI wow64_NtMapViewOfSectionEx( UINT *args )
     NTSTATUS status;
     MEM_EXTENDED_PARAMETER *params64;
     BOOL is_current = RtlIsCurrentProcess( process );
-    BOOL set_limit = (!*addr32 && is_current);
+    /* without a limit, another process with a window gets memory outside of it */
+    BOOL set_limit = (!*addr32 && (is_current || wow64_window_base()));
     void *prev = NtCurrentTeb()->Tib.ArbitraryUserPointer;
 
     if (addr32)

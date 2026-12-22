@@ -2,7 +2,7 @@
  * WoW64 User functions
  *
  * Copyright 2021 Jacek Caban for CodeWeavers
- * Changed for Paneport on 2026-12-22: translates the pointers among the numbers of window calls and messages with window32.c, and converts the parameter of NtUserGetPresentRect.
+ * Changed for Paneport on 2026-12-22: translates the pointers among the numbers of window calls and messages with window32.c, and converts the parameter of NtUserGetPresentRect, the table of window procedures of NtUserInitializeClientPfnArrays, and the window procedures and instances that NtUserSetWindowLong and NtUserSetClassLong set.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3420,7 +3420,19 @@ NTSTATUS WINAPI wow64_NtUserInitializeClientPfnArrays( UINT *args )
     const ntuser_client_func_ptr *workers = get_ptr( &args );
     HINSTANCE user_module = get_ptr( &args );
 
-    return NtUserInitializeClientPfnArrays( procsA, procsW, workers, user_module );
+    struct ntuser_client_procs_table table;
+    UINT i;
+
+    /* the 64-bit fields hold pointers of the 32-bit process */
+    for (i = 0; i < NTUSER_NB_PROCS; i++)
+    {
+        table.A[i][0] = UlongToPtr( PtrToUlong( procsA[i][0] ));
+        table.W[i][0] = UlongToPtr( PtrToUlong( procsW[i][0] ));
+    }
+    for (i = 0; i < NTUSER_NB_WORKERS; i++)
+        table.workers[i][0] = UlongToPtr( PtrToUlong( workers[i][0] ));
+
+    return NtUserInitializeClientPfnArrays( table.A, table.W, table.workers, user_module );
 }
 
 NTSTATUS WINAPI wow64_NtUserInitializeTouchInjection( UINT *args )
@@ -4424,6 +4436,10 @@ NTSTATUS WINAPI wow64_NtUserSetClassLong( UINT *args )
     LONG newval = get_ulong( &args );
     BOOL ansi = get_ulong( &args );
 
+    /* win32u compares these with addresses that it got as pointers */
+    if (wow64_window_base() && (offset == GCLP_HMODULE || offset == GCLP_WNDPROC))
+        return NtUserSetClassLongPtr( hwnd, offset, (LONG_PTR)UlongToPtr( newval ), ansi );
+
     return NtUserSetClassLong( hwnd, offset, newval, ansi );
 }
 
@@ -4781,7 +4797,7 @@ NTSTATUS WINAPI wow64_NtUserSetWindowLong( UINT *args )
     {
     case GWLP_HINSTANCE:
     case GWLP_WNDPROC:
-        return NtUserSetWindowLongPtr( hwnd, offset, (ULONG)newval, ansi );
+        return NtUserSetWindowLongPtr( hwnd, offset, (LONG_PTR)UlongToPtr( newval ), ansi );
     }
 
     return NtUserSetWindowLong( hwnd, offset, newval, ansi );

@@ -2,7 +2,7 @@
  * WoW64 GDI functions
  *
  * Copyright 2021 Jacek Caban for CodeWeavers
- * Changed for Paneport on 2026-12-22: translates the pointer to the bitmap of a pen with a DIB pattern.
+ * Changed for Paneport on 2026-12-22: translates the pointer to the bitmap of a pen with a DIB pattern, and treats the timeout and the runtime data of keyed mutexes as pointers.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -414,7 +414,7 @@ NTSTATUS WINAPI wow64_NtGdiDdDDIAcquireKeyedMutex( UINT *args )
     if (!desc32) return STATUS_INVALID_PARAMETER;
     desc.hKeyedMutex = desc32->hKeyedMutex;
     desc.Key = desc32->Key;
-    desc.pTimeout = UlongToHandle( desc32->pTimeout );
+    desc.pTimeout = UlongToPtr( desc32->pTimeout );
     desc.FenceValue = desc32->FenceValue;
     status = NtGdiDdDDIAcquireKeyedMutex( &desc );
     desc32->FenceValue = desc.FenceValue;
@@ -439,9 +439,9 @@ NTSTATUS WINAPI wow64_NtGdiDdDDIAcquireKeyedMutex2( UINT *args )
     if (!desc32) return STATUS_INVALID_PARAMETER;
     desc.hKeyedMutex = desc32->hKeyedMutex;
     desc.Key = desc32->Key;
-    desc.pTimeout = UlongToHandle( desc32->pTimeout );
+    desc.pTimeout = UlongToPtr( desc32->pTimeout );
     desc.FenceValue = desc32->FenceValue;
-    desc.pPrivateRuntimeData = UlongToHandle( desc32->pPrivateRuntimeData );
+    desc.pPrivateRuntimeData = UlongToPtr( desc32->pPrivateRuntimeData );
     desc.PrivateRuntimeDataSize = desc32->PrivateRuntimeDataSize;
     status = NtGdiDdDDIAcquireKeyedMutex2( &desc );
     desc32->FenceValue = desc.FenceValue;
@@ -1503,7 +1503,7 @@ NTSTATUS WINAPI wow64_NtGdiDdDDIReleaseKeyedMutex2( UINT *args )
     desc.hKeyedMutex = desc32->hKeyedMutex;
     desc.Key = desc32->Key;
     desc.FenceValue = desc32->FenceValue;
-    desc.pPrivateRuntimeData = UlongToHandle( desc32->pPrivateRuntimeData );
+    desc.pPrivateRuntimeData = UlongToPtr( desc32->pPrivateRuntimeData );
     desc.PrivateRuntimeDataSize = desc32->PrivateRuntimeDataSize;
     status = NtGdiDdDDIReleaseKeyedMutex2( &desc );
 
