@@ -116,13 +116,25 @@ static const struct user_driver_funcs iosdrv_funcs =
     .pThreadDetach = iosdrv_ThreadDetach,
 };
 
-static NTSTATUS iosdrv_init( void *arg )
+/* The driver starts once for the session: a second start would take the display anew and forget a
+ * change of focus that no thread has posted yet. The host's handlers belong to the session, and
+ * win32u keeps one driver for every process. */
+static int start_driver(void)
 {
-    if (!iosdrv_init_display()) return STATUS_DEVICE_NOT_READY;
+    if (!iosdrv_init_display()) return FALSE;
     /* a session without input still shows its windows */
     iosdrv_init_input();
     __wine_set_user_driver( &iosdrv_funcs, WINE_GDI_DRIVER_VERSION );
-    return STATUS_SUCCESS;
+    return TRUE;
+}
+
+/* The PE half calls this in each process that loads it. The first process alone may do so, since the
+ * driver never calls back into its PE half: the other processes find the driver set in win32u. */
+static NTSTATUS iosdrv_init( void *arg )
+{
+    static struct unix_once start_once = UNIX_ONCE_INIT;
+
+    return unix_once( &start_once, start_driver ) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
