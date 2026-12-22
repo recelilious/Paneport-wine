@@ -3050,6 +3050,7 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size, 
         {
             if (mem_area_state( area ) != AREA_RESERVED) continue;
             start = ROUND_ADDR( (char *)mem_area_base( area ) + align_mask, align_mask );
+            if (paneport_mode && start < limit_low) start = limit_low;  /* it may lie inside the area */
             if ((char *)end - (char *)start < size) continue;
             ptr = ROUND_ADDR( (char *)end - size, align_mask );
             break;
@@ -3126,6 +3127,9 @@ failed:
     return status;
 }
 
+static void *map_session_area( char *start, char *end, size_t size, int top_down, int unix_prot,
+                               size_t align_mask );
+
 /***********************************************************************
  *           map_view
  *
@@ -3192,7 +3196,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
 
-        if ((ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+        if ((ptr = map_session_area( start, end, host_size, top_down, unix_prot, align_mask )))
         {
             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
         }
@@ -3740,8 +3744,8 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, 
  * the address space is the host's too, and the map of an iOS app may end at 63 GiB: reserving
  * every free range there would leave the host nothing to allocate from. So a session reserves
  * a bounded window instead, when it starts: the ranges that the host reserved for it before
- * anything else could take them, which stay out of use until the main image is mapped, since
- * they hold the preferred base of an EXE; then free ranges above the low 4 GiB, the lowest
+ * anything else could take them, which stay out of use until a main image that wants to lie
+ * there is mapped, and are its process's until that ends; then free ranges above the low 4 GiB, the lowest
  * first, until the session's budget is spent. A range that the kernel keeps to itself, as
  * iOS keeps 64 to 448 GiB, refuses the mapping and is passed over. A window that would leave the host less than
  * SESSION_HOST_ROOM of free addresses below the limit is given back, and the session fails.
@@ -3755,7 +3759,8 @@ struct session_range
 {
     void   *base;
     size_t  size;
-    BOOL    held;   /* reserved by the host, and kept for the main image until it is mapped */
+    BOOL    held;   /* reserved by the host, and kept for the main images */
+    unsigned int owner;  /* the process whose main image opened such a range, 0 while it is closed */
 };
 
 static struct session_range session_ranges[SESSION_MAX_RANGES];
@@ -3936,26 +3941,102 @@ void virtual_get_process_stats( const struct ntdll_process *process, struct wine
 
 
 /***********************************************************************
- *           release_session_ranges
+ *           change_range_state
  *
- * Take the ranges that the host reserved for the session into use, right before the main
- * image is mapped: until then they are kept free of everything else, because the preferred
- * base of an EXE lies in them and an EXE without relocations can be mapped nowhere else.
+ * Give the parts of a range that have one state another one.
  */
-static void release_session_ranges(void)
+static void change_range_state( const struct session_range *range, enum area_state old, enum area_state new )
 {
-    sigset_t sigset;
+    char *start = range->base, *end = start + range->size, *next;
+
+    for ( ; start < end; start = next)
+    {
+        unsigned int area = find_mem_area( start );
+
+        next = min( end, (char *)mem_area_end( area ));
+        if (mem_area_state( area ) == old) set_mem_area_state( start, next - start, new );
+    }
+}
+
+
+/***********************************************************************
+ *           open_session_range
+ *
+ * Open the range that the host reserved around the preferred base of a main image to the image's
+ * process, right before the image is mapped. An EXE without relocations can be mapped nowhere
+ * else, so until then the range is kept free of everything, and what the image leaves of it goes
+ * to its process only: when that ends, the range has to be free for the next such image.
+ * virtual_mutex must be held by caller.
+ */
+static void open_session_range( const struct pe_image_info *image )
+{
     unsigned int i;
 
-    if (!session_range_count) return;
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     for (i = 0; i < session_range_count; i++)
     {
-        if (!session_ranges[i].held) continue;
-        set_mem_area_state( session_ranges[i].base, session_ranges[i].size, AREA_RESERVED );
-        session_ranges[i].held = FALSE;
+        struct session_range *range = &session_ranges[i];
+
+        if (!range->held || range->owner) continue;
+        if (image->base < (ULONG_PTR)range->base || image->base - (ULONG_PTR)range->base >= range->size) continue;
+        change_range_state( range, AREA_FREE, AREA_RESERVED );
+        range->owner = get_process()->unix_process.slot;
     }
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+
+
+/***********************************************************************
+ *           close_session_ranges
+ *
+ * Close the range that a process's main image opened, once the process has no view left. Another
+ * process's view may lie there, if that asked for its address, and stays until its process ends.
+ * virtual_mutex must be held by caller.
+ */
+static void close_session_ranges( unsigned int owner )
+{
+    unsigned int i;
+
+    for (i = 0; i < session_range_count; i++)
+    {
+        struct session_range *range = &session_ranges[i];
+
+        if (!range->held || (range->owner && range->owner != owner)) continue;
+        change_range_state( range, AREA_RESERVED, AREA_FREE );
+        range->owner = 0;
+    }
+}
+
+
+/***********************************************************************
+ *           map_session_area
+ *
+ * Map some space inside a reserved area, as map_reserved_area does, but not in a range that is kept
+ * for the main image of another process. virtual_mutex must be held by caller.
+ */
+static void *map_session_area( char *start, char *end, size_t size, int top_down, int unix_prot,
+                               size_t align_mask )
+{
+    unsigned int i;
+    void *ptr;
+
+    for (i = 0; i < session_range_count; i++)
+    {
+        const struct session_range *range = &session_ranges[i];
+        char *low = range->base, *high = low + range->size;
+
+        if (!range->held || start >= high || end <= low) continue;
+        if (range->owner && range->owner == get_process()->unix_process.slot) continue;
+        /* look on both sides of it */
+        if (top_down)
+        {
+            if (end > high && (ptr = map_session_area( high, end, size, top_down, unix_prot, align_mask )))
+                return ptr;
+            return start < low ? map_session_area( start, low, size, top_down, unix_prot, align_mask ) : NULL;
+        }
+        if (start < low && (ptr = map_session_area( start, low, size, top_down, unix_prot, align_mask )))
+            return ptr;
+        return end > high ? map_session_area( high, end, size, top_down, unix_prot, align_mask ) : NULL;
+    }
+    return map_reserved_area( start, end, size, top_down, unix_prot, align_mask );
 }
 
 
@@ -5165,6 +5246,9 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
+    /* an image in the pool lies where its slot is, whatever base it prefers */
+    if (addr_ptr == &main_module && !pool_image) open_session_range( &pe_mapping->image );
+
 #ifdef __aarch64__
     /* the pool's addresses are given, and a view of it is unmapped as a whole */
     if (pool_image && (offset || (alloc_type & MEM_REPLACE_PLACEHOLDER))) status = STATUS_NOT_SUPPORTED;
@@ -5411,7 +5495,7 @@ void virtual_init(void)
         if (paneport_mode && session_address_limit)
         {
             /* the session reserved its bounded window when it started; the ranges that the
-             * host reserved for the main image come into use when that image is mapped. Nothing
+             * host reserved for main images come into use when such an image is mapped. Nothing
              * is reserved above the kernel's ranges beside it: the map of an iOS app may end a
              * few GiB above them, and all of that would be taken */
             for (unsigned int i = 0; i < session_range_count; i++)
@@ -5585,7 +5669,6 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
 
     if (!is_machine_64bit( pe_mapping->image.machine )) limit_high = (limit_2g - 1) & ~granularity_mask;
     main_module = NULL;
-    release_session_ranges();
 
     /* check if we can replace that mapping with the builtin */
     status = load_builtin( pe_mapping, machine, &main_image_info, &main_module, &size, 0, limit_high, 0 );
@@ -6129,6 +6212,7 @@ BOOL virtual_reap_process( struct ntdll_process *process, unsigned int max_views
         process->tebs_left = 0;
         process->free_tebs = NULL;
         list_init( &process->teb_threads );
+        close_session_ranges( owner );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return ret;
@@ -6164,6 +6248,7 @@ WORD ldt_update_entry( WORD sel, LDT_ENTRY entry )
         if (map_view( &view, NULL, sizeof(*ldt_copy), MEM_TOP_DOWN,
                       VPROT_COMMITTED | VPROT_READ | VPROT_WRITE,
                       is_win64 ? limit_2g : 0, limit_4g, 0 )) return 0;
+        share_view( view );  /* there is one LDT for all processes */
         ldt_copy = view->base;
         if (is_win64) wow_peb->SpareUlongs[0] = PtrToUlong( ldt_copy );
         else peb->SpareUlongs[0] = PtrToUlong( ldt_copy );
