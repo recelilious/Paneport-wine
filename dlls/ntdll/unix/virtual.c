@@ -1224,6 +1224,75 @@ static struct file_view *find_view( const void *addr, size_t size )
 }
 
 
+/* The processes of single-process mode share the addresses, so that the search for free ones, the
+ * faults and all that works by address goes by every view. What a program asks for reaches only the
+ * views of its process and, unless it would take their contents away, those that all share; where
+ * another process has a view, there is nothing for it, but an allocation there conflicts. */
+
+/***********************************************************************
+ *           is_own_view
+ *
+ * Whether the current process made a view.
+ */
+static inline BOOL is_own_view( const struct file_view *view )
+{
+    return view->owner == get_process()->unix_process.slot;
+}
+
+
+/***********************************************************************
+ *           is_visible_view
+ */
+static inline BOOL is_visible_view( const struct file_view *view )
+{
+    return !view->owner || is_own_view( view );
+}
+
+
+/***********************************************************************
+ *           find_own_view
+ *
+ * Find a view as find_view does, for a request of the current process that takes the view or its
+ * contents away.
+ */
+static struct file_view *find_own_view( const void *addr, size_t size )
+{
+    struct file_view *view = find_view( addr, size );
+
+    return view && is_own_view( view ) ? view : NULL;
+}
+
+
+/***********************************************************************
+ *           find_visible_view
+ *
+ * Find a view as find_view does, for any other request of the current process.
+ */
+static struct file_view *find_visible_view( const void *addr, size_t size )
+{
+    struct file_view *view = find_view( addr, size );
+
+    return view && is_visible_view( view ) ? view : NULL;
+}
+
+
+/***********************************************************************
+ *           is_visible_range
+ *
+ * Whether every address of a range lies in a view that the current process sees.
+ * virtual_mutex must be held by caller.
+ */
+static BOOL is_visible_range( const char *addr, size_t size )
+{
+    const char *end = addr + size;
+    struct file_view *view;
+
+    for ( ; addr < end; addr = (const char *)view->base + view->size)
+        if (!(view = find_visible_view( addr, 0 ))) return FALSE;
+    return TRUE;
+}
+
+
 /***********************************************************************
  *           is_write_watch_range
  */
@@ -3040,7 +3109,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
     {
         struct file_view *view;
 
-        if (!(view = find_view( base, 0 ))) return STATUS_INVALID_PARAMETER;
+        if (!(view = find_own_view( base, 0 ))) return STATUS_INVALID_PARAMETER;
         if (view->base != base || view->size != size) return STATUS_CONFLICTING_ADDRESSES;
         if (!(view->protect & VPROT_FREE_PLACEHOLDER)) return STATUS_INVALID_PARAMETER;
 
@@ -3519,6 +3588,7 @@ static NTSTATUS coalesce_placeholders( struct file_view *view, char *base, size_
         if (!(next = rb_next( &curr_view->entry ))) break;
         next_view = RB_ENTRY_VALUE( next, struct file_view, entry );
         if ((char *)curr_view->base + curr_view->size != next_view->base) break;
+        if (next_view->owner != view->owner) break;
         curr_view = next_view;
     }
 
@@ -6931,6 +7001,7 @@ void virtual_set_force_exec( BOOL enable )
             /* file mappings are always accessible */
             BYTE commit = is_view_valloc( view ) ? 0 : VPROT_COMMITTED;
 
+            if (!is_own_view( view )) continue;
             mprotect_range( view->base, view->size, commit, 0 );
         }
     }
@@ -6950,7 +7021,7 @@ void virtual_enable_write_exceptions( BOOL enable )
     if (!enable_write_exceptions && enable)  /* change all existing views */
     {
         WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
-            if (set_page_vprot_exec_write_protect( view->base, view->size ))
+            if (is_own_view( view ) && set_page_vprot_exec_write_protect( view->base, view->size ))
                 mprotect_range( view->base, view->size, 0, 0 );
     }
     enable_write_exceptions = enable;
@@ -7072,12 +7143,12 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     }
     else if (type & MEM_RESET)
     {
-        if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+        if (!(view = find_own_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (!is_jit_pool_address( base )) madvise( base, size, MADV_DONTNEED );
     }
     else  /* commit the pages */
     {
-        if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+        if (!(view = find_visible_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
         else
@@ -7375,7 +7446,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
 #endif
         status = STATUS_INVALID_PARAMETER;
     }
-    else if (!(view = find_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
+    else if (!(view = find_own_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
     else if (!is_view_valloc( view )) status = STATUS_INVALID_PARAMETER;
     else if (!size && base != view->base) status = STATUS_FREE_VM_NOT_AT_BASE;
     else if ((char *)view->base + view->size - base < size && !(type & MEM_COALESCE_PLACEHOLDERS))
@@ -7465,7 +7536,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    if ((view = find_view( base, size )))
+    if ((view = find_visible_view( base, size )))
     {
         /* Make sure all the pages are committed */
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
@@ -7520,7 +7591,10 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
         {
             *region_start = view->base;
             *region_end = (char *)view->base + view->size;
-            return view;
+            if (is_visible_view( view )) return view;
+            /* what another process has is not free, and nothing to see */
+            *fake_reserved = TRUE;
+            return NULL;
         }
     }
 #ifdef __i386__
@@ -7720,7 +7794,7 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
         info->AllocationProtect = PAGE_NOACCESS;
         info->RegionType = 0; /* FIXME */
         info->RegionSize = region_end - region_start;
-        info->CommitSize = 0;
+        if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId)) info->CommitSize = 0;
     }
 
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -7931,7 +8005,7 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
     {
         if (start < (char *)view->base) start = view->base;
         while (r != ref + count && r->addr < start) ++r;
-        while (start != (char *)view->base + view->size && r != ref + count
+        while (is_visible_view( view ) && start != (char *)view->base + view->size && r != ref + count
                && r->addr < (char *)view->base + view->size)
         {
             start += get_committed_size( view, start, end - start, &vprot, (BYTE)~(VPROT_WRITEWATCH | VPROT_CODEWATCH) );
@@ -8105,6 +8179,26 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
 
 
 /***********************************************************************
+ *           can_lock_range
+ *
+ * Whether NtLockVirtualMemory and NtUnlockVirtualMemory may leave a range to the system, which
+ * refuses one with nothing there: in single-process mode, it would take another process's memory
+ * and the host's.
+ */
+static BOOL can_lock_range( const void *addr, size_t size )
+{
+    sigset_t sigset;
+    BOOL ret;
+
+    if (!paneport_mode) return TRUE;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    ret = is_visible_range( addr, size );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return ret;
+}
+
+
+/***********************************************************************
  *             NtLockVirtualMemory   (NTDLL.@)
  *             ZwLockVirtualMemory   (NTDLL.@)
  */
@@ -8136,7 +8230,8 @@ NTSTATUS WINAPI NtLockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size, 
     *size = ROUND_SIZE( *addr, *size, page_mask );
     *addr = ROUND_ADDR( *addr, page_mask );
 
-    if (mlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
+    if (!can_lock_range( *addr, *size ) ||
+        mlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
         status = STATUS_ACCESS_DENIED;
     return status;
 }
@@ -8174,7 +8269,8 @@ NTSTATUS WINAPI NtUnlockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size
     *size = ROUND_SIZE( *addr, *size, page_mask );
     *addr = ROUND_ADDR( *addr, page_mask );
 
-    if (munlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
+    if (!can_lock_range( *addr, *size ) ||
+        munlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
         status = STATUS_ACCESS_DENIED;
     return status;
 }
@@ -8365,7 +8461,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     }
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if (!(view = find_view( addr, 0 )) || is_view_valloc( view )) goto done;
+    if (!(view = find_own_view( addr, 0 )) || is_view_valloc( view )) goto done;
 
     if (flags & MEM_PRESERVE_PLACEHOLDER && !(view->protect & VPROT_PLACEHOLDER))
     {
@@ -8555,7 +8651,7 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, LPCVOID *addr_ptr,
     }
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if (!(view = find_view( addr, *size_ptr ))) status = STATUS_INVALID_PARAMETER;
+    if (!(view = find_visible_view( addr, *size_ptr ))) status = STATUS_INVALID_PARAMETER;
     else
     {
         if (!*size_ptr) *size_ptr = view->size;
@@ -8594,7 +8690,7 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    if (is_write_watch_range( base, size ))
+    if (find_visible_view( base, size ) && is_write_watch_range( base, size ))
     {
         ULONG_PTR pos = 0;
         char *addr = base;
@@ -8647,7 +8743,7 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    if (is_write_watch_range( base, size ))
+    if (find_visible_view( base, size ) && is_write_watch_range( base, size ))
         reset_write_watches( base, size );
     else
         status = STATUS_INVALID_PARAMETER;
@@ -8746,8 +8842,8 @@ NTSTATUS WINAPI NtAreMappedFilesTheSame(PVOID addr1, PVOID addr2)
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    view1 = find_view( addr1, 0 );
-    view2 = find_view( addr2, 0 );
+    view1 = find_visible_view( addr1, 0 );
+    view2 = find_visible_view( addr2, 0 );
 
     if (!view1 || !view2)
         status = STATUS_INVALID_ADDRESS;
@@ -8815,7 +8911,7 @@ static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY
     {
         void *base = ROUND_ADDR( addresses[i].VirtualAddress, page_mask );
         SIZE_T size = ROUND_SIZE( addresses[i].VirtualAddress, addresses[i].NumberOfBytes, page_mask );
-        struct file_view *view = find_view( base, size );
+        struct file_view *view = find_visible_view( base, size );
 
         if (!view)
         {
