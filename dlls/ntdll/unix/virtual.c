@@ -9,7 +9,7 @@
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
- * Changed for Paneport on 2026-12-22 and 2026-12-23: keeps the state of a process in its record, points each thread's data and TEB at it, gives each view of memory the process that owns it, so that a program reaches its own memory and what all processes share, frees the memory of a process of single-process mode that has ended, keeps the range that the host reserved around 0x140000000 for the main images that prefer it, counts the waits for the lock of the memory, and keeps room in the JIT code pool for the generated code of each process.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: keeps the state of a process in its record, points each thread's data and TEB at it, gives each view of memory the process that owns it, so that a program reaches its own memory and what all processes share, frees the memory of a process of single-process mode that has ended, keeps the range that the host reserved around 0x140000000 for the main images that can run nowhere else, counts the waits for the lock of the memory, and keeps room in the JIT code pool for the generated code of each process.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
  *
  * This library is free software; you can redistribute it and/or
@@ -4247,6 +4247,22 @@ static void change_range_state( const struct session_range *range, enum area_sta
 
 
 /***********************************************************************
+ *           can_leave_base
+ *
+ * Whether a program does without the base that it prefers. The processes of single-process mode
+ * share one address space, and nearly all 64-bit programs prefer the same base. One that Windows
+ * moves at each start leaves it to one that has no relocations and can run nowhere else, such as
+ * the game that a launcher starts.
+ */
+static BOOL can_leave_base( const struct pe_image_info *image )
+{
+    return paneport_mode && image->base >= limit_4g &&
+           !(image->image_charact & (IMAGE_FILE_DLL | IMAGE_FILE_RELOCS_STRIPPED)) &&
+           (image->dll_charact & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE);
+}
+
+
+/***********************************************************************
  *           open_session_range
  *
  * Open the range that the host reserved around the preferred base of a main image to the image's
@@ -4259,6 +4275,7 @@ static void open_session_range( const struct pe_image_info *image )
 {
     unsigned int i;
 
+    if (can_leave_base( image )) return;
     for (i = 0; i < session_range_count; i++)
     {
         struct session_range *range = &session_ranges[i];
@@ -5449,7 +5466,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     else
     {
         base = wine_server_get_ptr( image_info->base );
-        if ((ULONG_PTR)base != image_info->base) base = NULL;
+        if ((ULONG_PTR)base != image_info->base || can_leave_base( image_info )) base = NULL;
     }
     if (base)
     {
