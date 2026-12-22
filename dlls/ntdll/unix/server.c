@@ -1785,7 +1785,7 @@ void server_init_process( struct thread_data *data )
         fatal_error( "'%s' is a 64-bit installation, it cannot be used with a 32-bit wineserver.\n",
                      config_dir );
 
-    native_machine = supported_machines[0];
+    if (!native_machine) native_machine = supported_machines[0];  /* the same for every process */
     if (is_machine_64bit( native_machine ))
     {
         if (arch && !strcmp( arch, "win32" ))

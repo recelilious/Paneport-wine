@@ -1041,8 +1041,9 @@ static void add_dynamic_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size )
     unsigned int i;
     char str[22];
 
-    if (build_dir) unix_to_nt_file_name( build_dir, &nt_build_dir, FILE_OPEN );
-    if (data_dir) unix_to_nt_file_name( data_dir, &nt_data_dir, FILE_OPEN );
+    /* the same for every process of single-process mode, whose first one has set them */
+    if (build_dir && !nt_build_dir) unix_to_nt_file_name( build_dir, &nt_build_dir, FILE_OPEN );
+    if (data_dir && !nt_data_dir) unix_to_nt_file_name( data_dir, &nt_data_dir, FILE_OPEN );
 
     append_envW( env, pos, size, "WINEBUILDDIR", nt_build_dir );
     append_envW( env, pos, size, "WINEDATADIR", nt_data_dir );
