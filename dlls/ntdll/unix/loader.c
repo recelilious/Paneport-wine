@@ -6,6 +6,7 @@
  * Changed for Paneport on 2026-11-23: starts a process on a thread of the host in single-process mode, where a fatal error goes to the host's log.
  * Changed for Paneport on 2026-11-28: adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
  * Changed for Paneport on 2026-11-30: builds for iOS, without CoreServices and the main thread's run loop, and finds the Unix libraries, the server and the NLS files from the folders of a session in the framework layout.
+ * Changed for Paneport on 2026-12-22: adds the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
  * Changed for Paneport on 2026-12-22: adds the Unix call of __wine_paneport_take_steam_token.
  *
  * This library is free software; you can redistribute it and/or
@@ -1070,6 +1071,7 @@ static const unixlib_entry_t unix_call_funcs[] =
     unixcall_jit_write_protect,
     unixcall_jit_get_write_address,
     unixcall_jit_get_code_limit,
+    unixcall_code_watch,
     unixcall_paneport_take_steam_token,
 };
 
