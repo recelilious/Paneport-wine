@@ -149,6 +149,18 @@ static void fatal_error( const char *err, ... )
     exit(1);
 }
 
+/* a process without its PE ntdll cannot go on; in single-process mode the others can */
+static void DECLSPEC_NORETURN load_failed( const char *name, unsigned int status )
+{
+    if (paneport_mode)
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "process %04x ends, since %s could not be loaded (%08x)",
+                      (unsigned int)get_process()->pid, name, status );
+        NtTerminateProcess( GetCurrentProcess(), status );
+    }
+    fatal_error( "failed to load %s error %x\n", name, status );
+}
+
 static void set_max_limit( int limit )
 {
     struct rlimit rlimit;
@@ -1778,7 +1790,7 @@ static void load_ntdll(void)
         status = open_builtin_so_file( name, &attr, &module, &info, machine, 0, FALSE );
     }
     if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( module );
-    if (status) fatal_error( "failed to load %s error %x\n", name, status );
+    if (status) load_failed( name, status );
     free( name );
     load_ntdll_functions( module );
     if (is_arm64ec()) redirect_ntdll_functions( module );
@@ -1878,7 +1890,7 @@ static void load_wow64_ntdll( USHORT machine )
     init_unicode_string( &nt_name, path );
     status = find_builtin_dll( &nt_name, NULL, &module, &size, &info, 0, 0, machine, 0, FALSE, 0 );
     if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( module );
-    if (status) fatal_error( "failed to load %s error %x\n", debugstr_w(path), status );
+    if (status) load_failed( debugstr_w(path), status );
     load_ntdll_wow64_functions( module );
     TRACE("loaded %s at %p\n", debugstr_w(path), module );
     free( path );
@@ -2227,7 +2239,7 @@ BOOL paneport_init_paths( const struct wine_paneport_session *session )
 {
     Dl_info info;
     size_t len;
-    BOOL frameworks = session->struct_size >= sizeof(*session) &&
+    BOOL frameworks = session->struct_size >= WINE_PANEPORT_SESSION_SIZE_V4 &&
                       session->layout == WINE_PANEPORT_LAYOUT_FRAMEWORKS;
 
     if (!frameworks)
