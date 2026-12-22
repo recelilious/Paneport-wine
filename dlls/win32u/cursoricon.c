@@ -8,6 +8,7 @@
  * Copyright 2007 Henri Verbeet
  * Copyright 2009 Vincent Povirk for CodeWeavers
  * Copyright 2016 Dmitry Timoshkov
+ * Changed for Paneport on 2026-12-22: keeps the shared icons of each Windows process apart.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -61,9 +62,8 @@ struct cursoricon_object
     };
 };
 
-static struct list icon_cache = LIST_INIT( icon_cache );
-
-static LONG has_set_cursor = 0;
+#define icon_cache     (get_win32u_process()->cursors.icons)
+#define has_set_cursor (get_win32u_process()->cursors.was_set)
 
 static struct cursoricon_object *get_icon_ptr( HICON handle )
 {

@@ -3,6 +3,7 @@
  *
  * Copyright 1993 Martin Ayotte
  * Copyright 1994, 1996 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the scroll bar tracking of each Windows process apart.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -64,13 +65,13 @@ static struct scroll_info *set_control_state( HWND hwnd, struct scroll_info *sta
 #define SA_SSI_REPAINT_ARROWS  0x0008
 
 /* Scroll Bar tracking information */
-static struct SCROLL_TRACKING_INFO g_tracking_info;
+#define g_tracking_info      (get_win32u_process()->scroll.info)
 
 /* Is the moving thumb being displayed? */
-static BOOL scroll_moving_thumb = FALSE;
+#define scroll_moving_thumb  (get_win32u_process()->scroll.moving)
 
 /* is there currently a running timer for scrolling delay ?*/
-static BOOL scroll_timer_running = FALSE;
+#define scroll_timer_running (get_win32u_process()->scroll.timer)
 
 /* data for window that has (one or two) scroll bars */
 struct win_scroll_bar_info
@@ -541,15 +542,7 @@ void update_scroll_timer(HWND hwnd, HWND owner_hwnd, HWND ctl_hwnd, enum SCROLL_
  */
 void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
 {
-    /* Previous mouse position for timer events. */
-    static POINT prev_pt;
-    /* Thumb position when tracking started. */
-    static UINT track_thumb_pos;
-    /* Position in the scroll-bar of the last button-down event. */
-    static int last_click_pos;
-    /* Position in the scroll-bar of the last mouse event. */
-    static int last_mouse_pos;
-
+    struct scroll_process *scroll = &get_win32u_process()->scroll;
     int arrow_size, thumb_size, thumb_pos;
     enum SCROLL_HITTEST hittest;
     HWND owner_hwnd, ctl_hwnd;
@@ -574,12 +567,12 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
         case WM_LBUTTONDOWN:  /* Initialise mouse tracking */
             NtUserHideCaret( hwnd ); /* hide caret while holding down LBUTTON */
             NtUserSetCapture( hwnd );
-            prev_pt = pt;
+            scroll->point = pt;
             g_tracking_info.hit_test = hittest = SCROLL_THUMB;
             break;
         case WM_MOUSEMOVE:
             get_client_rect( get_parent( get_parent( hwnd )), &rect, get_thread_dpi() );
-            prev_pt = pt;
+            scroll->point = pt;
             break;
         case WM_LBUTTONUP:
             NtUserReleaseCapture();
@@ -587,7 +580,7 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
             if (hwnd == get_focus()) NtUserShowCaret( hwnd );
             break;
         case WM_SYSTIMER:
-            pt = prev_pt;
+            pt = scroll->point;
             break;
         }
         return;
@@ -604,10 +597,10 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
         NtUserHideCaret( hwnd ); /* hide caret while holding down LBUTTON */
         g_tracking_info.vertical = vertical;
         g_tracking_info.hit_test = hittest = scroll_hit_test( hwnd, bar, pt, FALSE );
-        last_click_pos  = vertical ? pt.y - rect.top : pt.x - rect.left;
-        last_mouse_pos  = last_click_pos;
-        track_thumb_pos = thumb_pos;
-        prev_pt = pt;
+        scroll->click_pos = vertical ? pt.y - rect.top : pt.x - rect.left;
+        scroll->mouse_pos = scroll->click_pos;
+        scroll->thumb_pos = thumb_pos;
+        scroll->point = pt;
         if (bar == SB_CTL && (get_window_long( hwnd, GWL_STYLE ) & WS_TABSTOP))
             NtUserSetFocus( hwnd );
         NtUserSetCapture( hwnd );
@@ -616,7 +609,7 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
     case WM_MOUSEMOVE:
         hittest = scroll_hit_test( hwnd, bar, pt,
                                    vertical == g_tracking_info.vertical && get_capture() == hwnd );
-        prev_pt = pt;
+        scroll->point = pt;
 
         if (bar != SB_CTL)
             break;
@@ -635,7 +628,7 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
     case WM_NCMOUSEMOVE:
         hittest = scroll_hit_test( hwnd, bar, pt,
                                    vertical == g_tracking_info.vertical && get_capture() == hwnd );
-        prev_pt = pt;
+        scroll->point = pt;
 
         if (bar == SB_CTL)
             break;
@@ -675,7 +668,7 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
         break;
 
     case WM_SYSTIMER:
-        pt = prev_pt;
+        pt = scroll->point;
         hittest = scroll_hit_test( hwnd, bar, pt, FALSE );
         break;
 
@@ -714,7 +707,7 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
         {
             g_tracking_info.win = hwnd;
             g_tracking_info.bar = bar;
-            g_tracking_info.thumb_pos = track_thumb_pos + last_mouse_pos - last_click_pos;
+            g_tracking_info.thumb_pos = scroll->thumb_pos + scroll->mouse_pos - scroll->click_pos;
             g_tracking_info.thumb_val = get_thumb_val( hwnd, bar, &rect, vertical,
                                                        g_tracking_info.thumb_pos );
             if (!scroll_moving_thumb)
@@ -731,16 +724,16 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
         {
             int pos;
 
-            if (!point_in_scroll_rect( &rect, pt, vertical )) pos = last_click_pos;
+            if (!point_in_scroll_rect( &rect, pt, vertical )) pos = scroll->click_pos;
             else
             {
                 pt = clip_scroll_pos( &rect, pt );
                 pos = vertical ? pt.y - rect.top : pt.x - rect.left;
             }
-            if (pos != last_mouse_pos || !scroll_moving_thumb)
+            if (pos != scroll->mouse_pos || !scroll_moving_thumb)
             {
-                last_mouse_pos = pos;
-                g_tracking_info.thumb_pos = track_thumb_pos + pos - last_click_pos;
+                scroll->mouse_pos = pos;
+                g_tracking_info.thumb_pos = scroll->thumb_pos + pos - scroll->click_pos;
                 g_tracking_info.thumb_val = get_thumb_val( hwnd, bar, &rect, vertical,
                                                            g_tracking_info.thumb_pos );
                 send_message( owner_hwnd, vertical ? WM_VSCROLL : WM_HSCROLL,
@@ -769,7 +762,7 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
         if (hittest == SCROLL_THUMB)
         {
             UINT val = get_thumb_val( hwnd, bar, &rect, vertical,
-                                      track_thumb_pos + last_mouse_pos - last_click_pos );
+                                      scroll->thumb_pos + scroll->mouse_pos - scroll->click_pos );
             send_message( owner_hwnd, vertical ? WM_VSCROLL : WM_HSCROLL,
                           MAKEWPARAM( SB_THUMBTRACK, val ), (LPARAM)ctl_hwnd );
         }
@@ -783,7 +776,7 @@ void handle_scroll_event( HWND hwnd, int bar, UINT msg, POINT pt )
         if (hittest == SCROLL_THUMB)
         {
             UINT val = get_thumb_val( hwnd, bar, &rect, vertical,
-                                      track_thumb_pos + last_mouse_pos - last_click_pos );
+                                      scroll->thumb_pos + scroll->mouse_pos - scroll->click_pos );
             send_message( owner_hwnd, vertical ? WM_VSCROLL : WM_HSCROLL,
                           MAKEWPARAM( SB_THUMBPOSITION, val ), (LPARAM)ctl_hwnd );
         }

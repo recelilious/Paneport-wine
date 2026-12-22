@@ -3,6 +3,7 @@
  *
  * Copyright 1993,1994 Alexandre Julliard
  * Copyright 1996 Alex Korobka
+ * Changed for Paneport on 2026-12-22: keeps the realized palettes of each Windows process apart.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -57,8 +58,8 @@ static const struct gdi_obj_funcs palette_funcs =
 
 static UINT SystemPaletteUse = SYSPAL_STATIC;  /* currently not considered */
 
-static HPALETTE hPrimaryPalette = 0; /* used for WM_PALETTECHANGED */
-static HPALETTE hLastRealizedPalette = 0; /* UnrealizeObject() needs it */
+#define hPrimaryPalette      (get_win32u_process()->palettes.primary)  /* used for WM_PALETTECHANGED */
+#define hLastRealizedPalette (get_win32u_process()->palettes.realized) /* UnrealizeObject() needs it */
 
 
 /***********************************************************************

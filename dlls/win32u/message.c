@@ -4,6 +4,7 @@
  * Copyright 2001 Alexandre Julliard
  * Copyright 2008 Maarten Lankhorst
  * Changed for Paneport on 2026-11-15: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20.
+ * Changed for Paneport on 2026-12-22: keeps the double click tracking of each Windows process apart.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2606,8 +2607,7 @@ static WORD pointer_buttons_from_mouse_buttons( WORD mouse_flags )
 static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, HWND hwnd_filter,
                                    UINT first, UINT last, BOOL remove )
 {
-    static MSG clk_msg;
-
+    MSG *clk_msg = &get_win32u_process()->last_click;
     POINT pt;
     UINT message;
     INT hittest;
@@ -2763,24 +2763,24 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
             hittest != HTCLIENT ||
             (get_class_long( msg->hwnd, GCL_STYLE, FALSE ) & CS_DBLCLKS))
         {
-           if ((msg->message == clk_msg.message) &&
-               (msg->hwnd == clk_msg.hwnd) &&
-               (msg->wParam == clk_msg.wParam) &&
-               (msg->time - clk_msg.time < NtUserGetDoubleClickTime()) &&
-               (abs(msg->pt.x - clk_msg.pt.x) < get_system_metrics( SM_CXDOUBLECLK ) / 2) &&
-               (abs(msg->pt.y - clk_msg.pt.y) < get_system_metrics( SM_CYDOUBLECLK ) / 2))
+           if ((msg->message == clk_msg->message) &&
+               (msg->hwnd == clk_msg->hwnd) &&
+               (msg->wParam == clk_msg->wParam) &&
+               (msg->time - clk_msg->time < NtUserGetDoubleClickTime()) &&
+               (abs(msg->pt.x - clk_msg->pt.x) < get_system_metrics( SM_CXDOUBLECLK ) / 2) &&
+               (abs(msg->pt.y - clk_msg->pt.y) < get_system_metrics( SM_CYDOUBLECLK ) / 2))
            {
                message += (WM_LBUTTONDBLCLK - WM_LBUTTONDOWN);
                if (update)
                {
-                   clk_msg.message = 0;  /* clear the double click conditions */
+                   clk_msg->message = 0;  /* clear the double click conditions */
                    update = FALSE;
                }
            }
         }
         if (message < first || message > last) return FALSE;
-        /* update static double click conditions */
-        if (update) clk_msg = *msg;
+        /* update the double click conditions of the process */
+        if (update) *clk_msg = *msg;
     }
     else
     {

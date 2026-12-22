@@ -159,6 +159,62 @@ struct win32u_process
         BYTE                  object_types[MAX_USER_HANDLES];
     } windows;
 
+    /* clipboard.c */
+    struct
+    {
+        pthread_mutex_t lock;              /* guards the lists, also over the requests they follow */
+        struct list     formats;           /* the data that the process has a handle of its own for */
+        struct list     stale_formats;     /* replaced since; freed when the clipboard is emptied */
+    } clipboard;
+
+    /* cursoricon.c */
+    struct
+    {
+        struct list icons;                 /* the shared ones of its modules; under the user lock */
+        LONG        was_set;               /* whether the process has set a cursor */
+    } cursors;
+
+    /* defwnd.c: whether the release of F10 or Alt opens the menu */
+    struct
+    {
+        short f10;
+        short alt;
+    } menu_keys;
+
+    /* menu.c: what the process tracks, which is one menu at a time, and what it draws menus with */
+    struct menu_process
+    {
+        HWND    popup;                     /* the window and the menu that the tracking began with */
+        HMENU   popup_menu;
+        BOOL    exit;                      /* ends the tracking */
+        SIZE    char_size;
+        UINT    item_height;               /* the default for an item that the owner draws */
+        HFONT   font, font_bold;
+        HBITMAP arrow, close;
+    } menus;
+
+    /* message.c: the last press of a mouse button, to find double clicks */
+    MSG last_click;
+
+    /* palette.c */
+    struct
+    {
+        HPALETTE primary;
+        HPALETTE realized;                 /* the last one that was realized */
+    } palettes;
+
+    /* scroll.c: the scroll bar that the mouse drags or holds */
+    struct scroll_process
+    {
+        struct SCROLL_TRACKING_INFO info;
+        BOOL  moving;                      /* whether the moving thumb is shown */
+        BOOL  timer;                       /* whether the timer of the repetition runs */
+        POINT point;                       /* where the last event was, for the timer's */
+        UINT  thumb_pos;                   /* where the thumb was when the tracking began */
+        int   click_pos;                   /* where in the bar the button was pressed, */
+        int   mouse_pos;                   /* and where the last event was */
+    } scroll;
+
     /* winstation.c: views of the wineserver's shared objects, which are memory of the process */
     struct
     {
