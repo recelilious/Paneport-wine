@@ -56,8 +56,9 @@ struct window
 static struct list windows = LIST_INIT( windows );
 static DWORD *screen;
 static SIZE screen_size;
-static HWND inactive_window;  /* the window that the driver took focus from, or 0 */
+static HWND inactive_window;  /* the window that the driver took focus from or gives it to, or 0 */
 static BOOL inactive_covered; /* that window covered the monitor when the driver took focus */
+static BOOL focus_open;       /* a process ended, and no thread has looked whether focus went with it */
 
 
 /* A window of a process that has ended stays in the list until the process's last thread has left,
@@ -314,6 +315,24 @@ void iosdrv_fit_windows( SIZE old_size )
 }
 
 
+/* The topmost window that can have focus. This is win32u's choice when a window goes, except that a
+ * window with WS_EX_NOACTIVATE only gets focus from its program. */
+static HWND next_window(void)
+{
+    HWND hwnd = NtUserGetWindowRelative( NtUserGetDesktopWindow(), GW_CHILD );
+
+    for (; hwnd; hwnd = NtUserGetWindowRelative( hwnd, GW_HWNDNEXT ))
+    {
+        DWORD style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+
+        if (!(style & WS_VISIBLE) || (style & (WS_DISABLED | WS_MINIMIZE))) continue;
+        if ((style & (WS_POPUP | WS_CHILD)) == WS_CHILD) continue;
+        if (!(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE)) break;
+    }
+    return hwnd;
+}
+
+
 /***********************************************************************
  *           iosdrv_post_activation
  *
@@ -321,9 +340,14 @@ void iosdrv_fit_windows( SIZE old_size )
  * front, or that it has focus again when the layer came back, on the thread that took the change.
  * The active window and the focus belong to the input of the window's thread, so the driver posts
  * to the window concerned, and that thread makes the change.
+ *
+ * A window that is destroyed passes focus on to the next one. The windows of a process that ends
+ * without that are destroyed by the server, which passes nothing on, and on other systems the
+ * window manager then picks the next window. Here the driver does, after iosdrv_end_focus.
  */
 void iosdrv_post_activation( BOOL active )
 {
+    BOOL open;
     HWND hwnd;
 
     TRACE( "active %d\n", active );
@@ -337,6 +361,8 @@ void iosdrv_post_activation( BOOL active )
 
     iosdrv_lock();
     hwnd = inactive_window;
+    open = focus_open;
+    focus_open = FALSE;
     iosdrv_unlock();
     if (hwnd && !NtUserPostMessage( hwnd, WM_IOSDRV_ACTIVATE, TRUE, 0 ))
     {
@@ -345,7 +371,23 @@ void iosdrv_post_activation( BOOL active )
         iosdrv_lock();
         if (inactive_window == hwnd) inactive_window = 0;
         iosdrv_unlock();
+        hwnd = 0;
     }
+
+    if (hwnd || !open || NtUserGetForegroundWindow() || !(hwnd = next_window())) return;
+    TRACE( "next window %p\n", hwnd );
+    iosdrv_lock();
+    inactive_window = hwnd;
+    inactive_covered = FALSE;
+    iosdrv_unlock();
+    NtUserPostMessage( hwnd, WM_IOSDRV_ACTIVATE, TRUE, 0 );
+}
+
+/* The end of a process may leave no window with focus. The thread that next posts the program's focus
+ * looks, once the layer is there. Lock held. */
+void iosdrv_end_focus(void)
+{
+    focus_open = TRUE;
 }
 
 
@@ -392,7 +434,7 @@ static void deactivate_app( HWND hwnd )
 
 
 /* Gives focus back to the window that the driver took it from, on that window's thread, when the
- * layer came back. */
+ * layer came back, or to the next window after the end of a process. */
 static void activate_app( HWND hwnd )
 {
     HWND saved;

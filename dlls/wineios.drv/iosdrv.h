@@ -139,6 +139,7 @@ extern void iosdrv_free_cursors( struct iosdrv_process *process );
 /* window.c */
 extern void iosdrv_compose(void);       /* lock held, and given up while it waits for the GPU */
 extern void iosdrv_free_windows( struct iosdrv_process *process );
+extern void iosdrv_end_focus(void);
 extern BOOL iosdrv_window_visible( HWND hwnd );  /* lock held */
 extern HWND iosdrv_toplevel_window( HWND hwnd );
 extern SIZE iosdrv_desktop_size(void);
