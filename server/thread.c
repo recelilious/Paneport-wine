@@ -2,6 +2,7 @@
  * Server-side thread management
  *
  * Copyright (C) 1998 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: leaves the priority of a Unix thread alone once its thread is gone, and in single-process mode keeps the class of service that the host or ntdll gave it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -59,6 +60,8 @@
 #include "request.h"
 #include "user.h"
 #include "security.h"
+#include "paneport.h"
+#include "wine/server_paneport.h"
 
 
 /* thread queues */
@@ -240,6 +243,41 @@ static int get_mach_importance( int effective_priority )
     return min + (effective_priority - 1) * range / 14;
 }
 
+/* In single-process mode every guest thread starts with the class of service that the host gives
+ * it for the base priority 0, and any policy set from here takes a class away for good. So only a
+ * priority that asks for another importance sets one. A policy of upstream's below would also put
+ * a guest thread above the server's own. The host's log says the first use of each importance,
+ * with the base priority that the system then gives the thread. */
+static void apply_paneport_priority( struct thread *thread )
+{
+    static unsigned int logged;  /* a bit for each importance */
+    int importance = wine_paneport_importance( thread->base_priority );
+    struct thread_precedence_policy policy = { importance };
+    thread_extended_info_data_t info;
+    mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+    mach_msg_type_name_t type;
+    mach_port_t port;
+    unsigned int bit = 1u << (importance - WINE_PANEPORT_IMPORTANCE_UTILITY);
+
+    if (importance == wine_paneport_importance( thread->host_priority )) return;
+    if (mach_port_extract_right( mach_task_self(), thread->unix_tid, MACH_MSG_TYPE_COPY_SEND, &port, &type ))
+        return;
+    if (!thread_policy_set( port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&policy,
+                            THREAD_PRECEDENCE_POLICY_COUNT ))
+    {
+        thread->host_priority = thread->base_priority;
+        thread->host_policy = 1;
+        if (!(logged & bit) &&
+            !thread_info( port, THREAD_EXTENDED_INFO, (thread_info_t)&info, &count ))
+        {
+            logged |= bit;
+            paneport_log( 1, "thread priority: the server set the importance %d for %d, host priority %d",
+                          importance, thread->base_priority, info.pth_priority );
+        }
+    }
+    mach_port_deallocate( mach_task_self(), port );
+}
+
 static void apply_thread_priority( struct thread *thread )
 {
     kern_return_t kr;
@@ -250,6 +288,11 @@ static void apply_thread_priority( struct thread *thread )
     mach_port_t thread_port, process_port = thread->process->trace_data;
     int effective_priority = get_effective_thread_priority( thread );
 
+    if (paneport_mode)
+    {
+        apply_paneport_priority( thread );
+        return;
+    }
     if (!process_port) return;
     kr = mach_port_extract_right( process_port, thread->unix_tid,
                                   MACH_MSG_TYPE_COPY_SEND, &thread_port, &type );
@@ -368,6 +411,8 @@ static inline void init_thread_structure( struct thread *thread )
     thread->exit_code       = 0;
     thread->priority        = 0;
     thread->base_priority   = 0;
+    thread->host_priority   = 0;
+    thread->host_policy     = 0;
     thread->disable_boost   = 0;
     thread->suspend         = 0;
     thread->dbg_hidden      = 0;
@@ -843,7 +888,8 @@ unsigned int set_thread_base_priority( struct thread *thread, int base_priority 
 void set_thread_disable_boost( struct thread *thread, int disable_boost )
 {
     thread->disable_boost = disable_boost;
-    apply_thread_priority( thread );
+    /* the name of a Unix thread that is gone may stand for another one's */
+    if (thread->state == RUNNING && thread->unix_tid != -1) apply_thread_priority( thread );
 }
 
 /* set all information about a thread */
@@ -857,8 +903,23 @@ static void set_thread_info( struct thread *thread,
     }
     if (req->mask & SET_THREAD_INFO_BASE_PRIORITY)
     {
-        unsigned int status = set_thread_base_priority( thread, req->base_priority );
-        if (status) set_error( status );
+        int base_priority = thread->base_priority, host_priority = thread->host_priority;
+        unsigned int status;
+
+        /* A thread that names itself by the pseudo-handle takes the class from ntdll's Unix side, as
+         * long as it can have one. If a policy for another thread's request comes before it does, the
+         * system refuses the class, and the policy stays, as the priority here does. */
+        if (paneport_mode && req->handle == 0xfffffffe && !thread->host_policy)
+            thread->host_priority = req->base_priority;
+        if ((status = set_thread_base_priority( thread, req->base_priority )))
+        {
+            if (paneport_mode)  /* a refused priority must not reach the host with a later change */
+            {
+                thread->base_priority = base_priority;
+                thread->host_priority = host_priority;
+            }
+            set_error( status );
+        }
     }
     if (req->mask & SET_THREAD_INFO_AFFINITY)
     {

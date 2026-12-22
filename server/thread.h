@@ -86,6 +86,8 @@ struct thread
     affinity_t             affinity;      /* affinity mask */
     int                    priority;      /* current thread priority */
     int                    base_priority; /* base priority level (relative to process base priority class) */
+    int                    host_priority; /* base priority that the Unix thread follows, in single-process mode */
+    bool                   host_policy;   /* a policy of ours took the class of the Unix thread away */
     int                    disable_boost; /* disable thread priority boost */
     int                    suspend;       /* suspend count */
     bool                   is_system;     /* system thread (kernel mode only) */
