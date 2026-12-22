@@ -1952,16 +1952,16 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         !session->prefix_folder || session->prefix_folder[0] != '/')
         return PP_WINE_E_INVALID_ARGUMENT;
 
-    pthread_mutex_lock( &paneport_mutex );
+    unix_mutex_lock( &paneport_mutex );
     if (session_started)
     {
-        pthread_mutex_unlock( &paneport_mutex );
+        unix_mutex_unlock( &paneport_mutex );
         return PP_WINE_E_BUSY;
     }
     session_started = TRUE;
     bridge = host_bridge;
     paneport_mode = TRUE;
-    pthread_mutex_unlock( &paneport_mutex );
+    unix_mutex_unlock( &paneport_mutex );
     init_thread_data_key();
 
 #ifdef __aarch64__

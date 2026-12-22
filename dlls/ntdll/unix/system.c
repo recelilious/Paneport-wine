@@ -1657,9 +1657,9 @@ static void init_tsc_frequency(void)
 
 #endif
 
-static pthread_once_t logical_proc_init_once = PTHREAD_ONCE_INIT;
+static struct unix_once logical_proc_init_once = UNIX_ONCE_INIT;
 
-static void init_logical_proc_info(void)
+static int init_logical_proc_info(void)
 {
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *p;
     unsigned numa_node_count = 0;
@@ -1705,6 +1705,7 @@ static void init_logical_proc_info(void)
         numa_info.ActiveProcessorsGroupAffinity[0].Mask = system_cpu_mask;
     }
     numa_info.HighestNodeNumber = numa_node_count - 1;
+    return TRUE;  /* a failure is final too */
 }
 
 static void read_dev_urandom( void *buf, ULONG len )
@@ -2173,7 +2174,7 @@ static void create_smbios_processors( struct smbios_buffer *buf )
     WORD proc_handle;
 #endif
 
-    pthread_once( &logical_proc_init_once, init_logical_proc_info );
+    unix_once( &logical_proc_init_once, init_logical_proc_info );
     strcpy( name, cpu_name );
     for (i = strlen(name); i > 0 && name[i - 1] == ' '; i--) name[i - 1] = 0;
 
@@ -3777,7 +3778,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         SYSTEM_NUMA_INFORMATION *ret_info = info;
         ULONG data_size;
 
-        pthread_once( &logical_proc_init_once, init_logical_proc_info );
+        unix_once( &logical_proc_init_once, init_logical_proc_info );
 
         len = sizeof(ULONG);
         if (size < len)
@@ -3903,7 +3904,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
     }
 
     case SystemLogicalProcessorInformation:  /* 73 */
-        pthread_once( &logical_proc_init_once, init_logical_proc_info );
+        unix_once( &logical_proc_init_once, init_logical_proc_info );
         if (!logical_proc_info)
         {
             ret = STATUS_NOT_IMPLEMENTED;
@@ -4161,7 +4162,7 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
 
     TRACE( "(0x%08x,%p,%u,%p,%u,%p) stub\n", class, query, query_len, info, size, ret_size );
 
-    pthread_once( &logical_proc_init_once, init_logical_proc_info );
+    unix_once( &logical_proc_init_once, init_logical_proc_info );
 
     switch (class)
     {
