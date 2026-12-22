@@ -114,19 +114,20 @@ DECLSPEC_EXPORT void __wine_unix_lock_leave(void)
 
 
 /***********************************************************************
- *           find_own_symbol
+ *           find_process_hook
  *
- * A symbol that a library itself exports. dlsym also finds those of the libraries that it needs,
- * such as win32u's for a driver.
+ * An entry point that a library has for the start or the end of a process. dlsym also finds those of
+ * the libraries that it needs, such as win32u's for a driver: what a record has already stays with
+ * that record, so that it runs once. unix_library_mutex must be held by caller.
  */
-static void *find_own_symbol( void *handle, const char *name )
+static void *find_process_hook( void *handle, const char *name )
 {
-    void *owner, *symbol = dlsym( handle, name );
-    Dl_info info;
+    void *hook = dlsym( handle, name );
+    struct unix_library *library;
 
-    if (!symbol || !dladdr( symbol, &info ) || !(owner = dlopen( info.dli_fname, RTLD_NOW ))) return NULL;
-    dlclose( owner );
-    return owner == handle ? symbol : NULL;
+    LIST_FOR_EACH_ENTRY( library, &unix_libraries, struct unix_library, entry )
+        if ((void *)library->init == hook || (void *)library->reap == hook) return NULL;
+    return hook;
 }
 
 
@@ -134,20 +135,28 @@ static void *find_own_symbol( void *handle, const char *name )
  *           find_unix_library
  *
  * The record of a library that needs one, made at its first use. entry is the library's own entry
- * point, or NULL when it has only one for a process. unix_library_mutex must be held by caller.
+ * point, or NULL when it has only one for a process. Returns NULL for a library that needs no
+ * record, and for lack of memory with a status. unix_library_mutex must be held by caller.
  */
-static struct unix_library *find_unix_library( void *handle, void *entry )
+static struct unix_library *find_unix_library( void *handle, void *entry, NTSTATUS *status )
 {
     struct unix_library *library;
+    unix_process_init_t *init;
     Dl_info info;
 
     LIST_FOR_EACH_ENTRY( library, &unix_libraries, struct unix_library, entry )
         if (library->handle == handle) return library;
 
-    if (!(library = calloc( 1, sizeof(*library) ))) return NULL;
+    init = find_process_hook( handle, "__wine_unix_process_init" );
+    if (!entry && !init) return NULL;
+    if (!(library = calloc( 1, sizeof(*library) )))
+    {
+        *status = STATUS_NO_MEMORY;
+        return NULL;
+    }
     library->handle = handle;
-    library->init   = find_own_symbol( handle, "__wine_unix_process_init" );
-    library->reap   = find_own_symbol( handle, "__wine_unix_process_reap" );
+    library->init   = init;
+    library->reap   = find_process_hook( handle, "__wine_unix_process_reap" );
     /* a second reference, which nothing gives back: a library that was unloaded and loaded again
      * would have forgotten what its entry point did */
     if (dladdr( library->init ? (void *)library->init : entry, &info )) dlopen( info.dli_fname, RTLD_NOW );
@@ -168,16 +177,13 @@ NTSTATUS init_unix_library( void *handle, NTSTATUS (*entry)(void) )
     struct unix_library *library;
     NTSTATUS status = STATUS_SUCCESS;
 
-    if (!entry && !find_own_symbol( handle, "__wine_unix_process_init" )) return STATUS_SUCCESS;
-
     unix_mutex_lock( &unix_library_mutex );
-    if (!(library = find_unix_library( handle, entry ))) status = STATUS_NO_MEMORY;
-    else if (!library->init_done)
+    if ((library = find_unix_library( handle, entry, &status )) && !library->init_done)
     {
         if (entry) status = entry();
         library->init_done = !status;
     }
-    if (!status && library->init && !(library->processes & ((ULONG64)1 << process->slot)))
+    if (!status && library && library->init && !(library->processes & ((ULONG64)1 << process->slot)))
     {
         if (!(status = library->init( process ))) library->processes |= (ULONG64)1 << process->slot;
     }
@@ -486,7 +492,9 @@ void paneport_thread_left( struct thread_data *data )
  *           join_threads
  *
  * Joins the threads of a process that nobody has joined yet: all of them once the last one has
- * left, and else those that were killed, which no thread of the process joins.
+ * left, and else those that were killed, which no thread of the process joins. Their memory stays
+ * until it goes with the rest of the process's: other threads still use what a killed thread left on
+ * its stack, such as its entry in the lists of ntdll's waits on addresses.
  */
 static void join_threads( struct ntdll_process *process, BOOL all )
 {
@@ -502,12 +510,8 @@ static void join_threads( struct ntdll_process *process, BOOL all )
     }
     mutex_unlock( &process->threads_mutex );
 
-    LIST_FOR_EACH_ENTRY_SAFE( data, next, &joinable, struct thread_data, thread_entry )
-    {
+    LIST_FOR_EACH_ENTRY( data, &joinable, struct thread_data, thread_entry )
         pthread_join( data->pthread_id, NULL );
-        /* the data of the last ones goes with the rest of the process's memory */
-        if (!all) virtual_free_thread_data( data );
-    }
 }
 
 
@@ -676,10 +680,11 @@ static void reaper_main( void *unused )
         waiting = FALSE;
         for (i = 1; i < ARRAY_SIZE(process_slots); i++)
         {
+            /* the state comes second: a slot that a new process gets loses its state first */
+            if (!ReadPointerAcquire( (void *const volatile *)&process_slots[i].process )) continue;
             /* before the server has the process, its record is the launch's */
             if (!ReadAcquire( &process_slots[i].state )) continue;
-            if (ReadPointerAcquire( (void *const volatile *)&process_slots[i].process ))
-                waiting |= reap_process( &process_slots[i], last );
+            waiting |= reap_process( &process_slots[i], last );
         }
         if (last)
         {
@@ -887,9 +892,10 @@ static int duplicate_std_fd( int fd, int flags )
  *           set_program_drive
  *
  * Maps the drive of the launches to a program's folder. The prefix has one such drive, so the
- * programs that run at the same time have to come from one folder.
+ * programs that run at the same time have to come from one folder. A launch that has not reached the
+ * server yet counts too, because it will open its program there.
  */
-static BOOL set_program_drive( const char *folder )
+static BOOL set_program_drive( const struct ntdll_process *process, const char *folder )
 {
     char link[] = "dosdevices/?:", target[2048];
     struct process_slot *slot;
@@ -906,7 +912,7 @@ static BOOL set_program_drive( const char *folder )
     else
     {
         for (slot = process_slots + 1; slot < process_slots + ARRAY_SIZE(process_slots); slot++)
-            if (slot->handle && ReadAcquire( &slot->state ) &&
+            if (slot->handle && slot->process != process &&
                 ReadAcquire( &slot->state ) != WINE_PANEPORT_PROCESS_EXITED) others++;
         if (others) errno = EBUSY;
         else
@@ -926,12 +932,12 @@ static BOOL set_program_drive( const char *folder )
  *
  * The program as a Windows path: on the launches' drive when the launch names a folder.
  */
-static char *make_program_path( const struct wine_paneport_launch *launch )
+static char *make_program_path( const struct ntdll_process *process, const struct wine_paneport_launch *launch )
 {
     char *ret, *p;
 
     if (!launch->program_folder) return strdup( launch->program );
-    if (!set_program_drive( launch->program_folder )) return NULL;
+    if (!set_program_drive( process, launch->program_folder )) return NULL;
     if (!(ret = malloc( strlen( launch->program ) + 4 ))) return NULL;
     sprintf( ret, "%c:\\%s", PANEPORT_PROGRAM_DRIVE - 'a' + 'A', launch->program );
     for (p = ret; *p; p++) if (*p == '/') *p = '\\';
@@ -1035,7 +1041,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
     if ((process->std_fds[0] = duplicate_std_fd( launch->stdin_fd, O_RDONLY )) == -1 ||
         (process->std_fds[1] = duplicate_std_fd( launch->stdout_fd, O_WRONLY )) == -1 ||
         (process->std_fds[2] = duplicate_std_fd( launch->stderr_fd, O_WRONLY )) == -1 ||
-        !(process->program_path = make_program_path( launch )) ||
+        !(process->program_path = make_program_path( process, launch )) ||
         !(process->argv = make_argv( process->program_path, launch->arguments, &process->argc )) ||
         !(data = alloc_start_data( process )) ||
         !connect_process( process ))

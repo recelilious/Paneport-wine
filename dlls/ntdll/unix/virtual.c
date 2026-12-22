@@ -6235,6 +6235,7 @@ BOOL virtual_reap_process( struct ntdll_process *process, unsigned int max_views
     BOOL ret;
 
     assert( owner );  /* the views without an owner stay as long as the Unix process */
+    if (!mem_areas) return FALSE;  /* the session's first process did not get as far as virtual_init */
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     for (ptr = rb_head( views_tree.root ); ptr && max_views; ptr = next)
