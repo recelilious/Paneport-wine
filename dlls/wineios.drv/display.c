@@ -250,6 +250,12 @@ void iosdrv_end_display( struct iosdrv_process *process )
     activation_changed = TRUE;
 }
 
+/* Has the next thread that has a window post the focus that the program should have. Lock held. */
+void iosdrv_activate_later(void)
+{
+    activation_changed = TRUE;
+}
+
 
 /* Whether the display changed since the last call, for the one thread that handles the change. The
  * activation is the change of focus that no thread has posted yet: 1 to give it, 0 to take it and -1

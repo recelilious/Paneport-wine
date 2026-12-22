@@ -149,19 +149,20 @@ DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *process, enum
     struct iosdrv_process *state = __atomic_load_n( &process->libs[UNIX_PROCESS_DISPLAY], __ATOMIC_ACQUIRE );
     int ret;
 
-    if (!state || step == UNIX_PROCESS_REAP_STOP) return 1;
+    if (step == UNIX_PROCESS_REAP_STOP || (!state && step == UNIX_PROCESS_REAP_FREE)) return 1;
     if (!iosdrv_trylock()) return 0;
 
     /* a thread can have come here for the first time after its process's end */
-    if (step == UNIX_PROCESS_REAP_ENDED || !state->ended)
+    if (state && (step == UNIX_PROCESS_REAP_ENDED || !state->ended))
     {
         __atomic_store_n( &state->ended, TRUE, __ATOMIC_RELEASE );
         iosdrv_end_cursor( state );
         iosdrv_end_display( state );
-        iosdrv_end_focus();
     }
     if (step == UNIX_PROCESS_REAP_ENDED)
     {
+        /* also after a process that never came here, such as a game that ends before its first window */
+        iosdrv_end_focus();
         ret = iosdrv_try_wake_threads();
         iosdrv_unlock();
         return ret;
