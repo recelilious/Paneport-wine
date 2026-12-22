@@ -106,6 +106,7 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
 
     process->sysparams.layout    = ~0u;
     process->sysparams.decorated = TRUE;
+    process->sysparams.grab      = TRUE;
     pthread_mutex_init( &process->sysparams.dc_lock, NULL );
 
     pthread_mutex_init( &process->windows.clients_lock, NULL );
@@ -116,6 +117,14 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     list_init( &process->clipboard.formats );
     list_init( &process->clipboard.stale_formats );
     list_init( &process->cursors.icons );
+
+    pthread_mutex_init( &process->imm.lock, NULL );
+    list_init( &process->imm.threads );
+    list_init( &process->imm.updates );
+    process->input.mouse_in_pointer    = -1;
+    process->input.text_cursor.timeout = 500;
+    pthread_mutex_init( &process->rawinput.lock, NULL );
+    list_init( &process->rawinput.devices );
 
     list_init( &process->session.blocks );
 

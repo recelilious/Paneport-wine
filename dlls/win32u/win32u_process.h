@@ -122,6 +122,8 @@ struct win32u_process
         HKEY            volatile_keys[11];
         BOOL            modeset;           /* the options that a program can have of its own */
         BOOL            decorated;
+        BOOL            grab;              /* whether it may clip the cursor, and does in full screen */
+        BOOL            grab_screen;
         UINT64          thunk_callback;    /* a function of the process's user32 */
         RECT            work_rect;         /* in the DPI of the thread that asked first */
         char            loaded_params[1];  /* one for each enum spi_index */
@@ -181,6 +183,27 @@ struct win32u_process
         short alt;
     } menu_keys;
 
+    /* imm.c */
+    struct
+    {
+        pthread_mutex_t lock;              /* guards the lists */
+        struct list     threads;           /* the imm_thread_data of each thread */
+        struct list     updates;           /* those that the driver has sent to its windows */
+        UINT            last_update;       /* the number of the last one */
+        BOOL            disabled;          /* for all threads */
+    } imm;
+
+    /* input.c */
+    struct
+    {
+        LONG mouse_in_pointer;             /* -1 until the process chooses, which it does once */
+        struct
+        {
+            HBITMAP      bitmap;
+            unsigned int timeout;
+        } text_cursor;
+    } input;
+
     /* menu.c: what the process tracks, which is one menu at a time, and what it draws menus with */
     struct menu_process
     {
@@ -202,6 +225,16 @@ struct win32u_process
         HPALETTE primary;
         HPALETTE realized;                 /* the last one that was realized */
     } palettes;
+
+    /* rawinput.c */
+    struct
+    {
+        pthread_mutex_t lock;              /* guards the others */
+        RAWINPUTDEVICE *registered;        /* what the process wants to get, sorted by usage */
+        unsigned int    registered_count;
+        struct list     devices;           /* each has a file handle of the process */
+        unsigned int    last_check;        /* when the list was made */
+    } rawinput;
 
     /* scroll.c: the scroll bar that the mouse drags or holds */
     struct scroll_process
@@ -236,6 +269,8 @@ static inline struct win32u_process *get_win32u_process(void)
 #define ansi_cp             (get_win32u_process()->fonts.ansi)
 #define emulate_modeset     (get_win32u_process()->sysparams.modeset)
 #define decorated_mode      (get_win32u_process()->sysparams.decorated)
+#define grab_pointer        (get_win32u_process()->sysparams.grab)
+#define grab_fullscreen     (get_win32u_process()->sysparams.grab_screen)
 #define thunk_lock_callback (get_win32u_process()->sysparams.thunk_callback)
 
 /* process.c */

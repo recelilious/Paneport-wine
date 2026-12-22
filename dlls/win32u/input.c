@@ -409,7 +409,7 @@ static const KBDTABLES kbdus_tables =
 };
 
 static LONG clipping_cursor; /* clipping thread counter */
-static LONG enable_mouse_in_pointer = -1;
+#define enable_mouse_in_pointer (get_win32u_process()->input.mouse_in_pointer)
 static LONG last_frame = 0;
 
 struct pointer
@@ -419,9 +419,6 @@ struct pointer
     POINTER_INPUT_TYPE type;
     POINTER_INFO info;
 };
-
-BOOL grab_pointer = TRUE;
-BOOL grab_fullscreen = FALSE;
 
 static void kbd_tables_init_vsc2vk( const KBDTABLES *tables, USHORT vsc2vk[0x300] )
 {
@@ -2373,11 +2370,7 @@ BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL internal )
     return ret;
 }
 
-static struct
-{
-    HBITMAP bitmap;
-    unsigned int timeout;
-} caret = {0, 500};
+#define caret (get_win32u_process()->input.text_cursor)
 
 static void display_caret( HWND hwnd, const RECT *r )
 {
