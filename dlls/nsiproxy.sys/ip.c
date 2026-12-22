@@ -24,6 +24,7 @@
 #endif
 
 #include "config.h"
+#include <errno.h>
 #include <stdarg.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -1210,6 +1211,36 @@ static void update_static_address_found( DWORD address, UINT if_index, struct ns
     }
 }
 
+#if !defined(__linux__) && defined(HAVE_SYS_SYSCTL_H)
+/* Read the routes or the neighbours of the host. The table can grow after the host told its size.
+ * A host that keeps it to itself, as iOS may, gives an empty one: GetAdaptersAddresses fails as a
+ * whole without the routes. The caller frees the buffer. */
+static NTSTATUS read_routing_table( int *mib, UINT mib_len, char **buf, size_t *size )
+{
+    char *new_buf;
+    int attempt;
+
+    *buf = NULL;
+    for (attempt = 0; attempt < 5; attempt++)
+    {
+        *size = 0;
+        if (sysctl( mib, mib_len, NULL, size, NULL, 0 ) == -1 || !*size) goto empty;
+        if (!(new_buf = realloc( *buf, *size ))) break;
+        *buf = new_buf;
+        if (sysctl( mib, mib_len, *buf, size, NULL, 0 ) != -1) return STATUS_SUCCESS;
+        if (errno != ENOMEM) goto empty;
+    }
+    free( *buf );
+    *buf = NULL;
+    return STATUS_NO_MEMORY;
+
+empty:
+    WARN( "The host shows no table, errno %d.\n", errno );
+    *size = 0;
+    return STATUS_SUCCESS;
+}
+#endif
+
 static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, void *rw_data, UINT rw_size,
                                               void *dynamic_data, UINT dynamic_size,
                                               void *static_data, UINT static_size, UINT_PTR *count )
@@ -1324,21 +1355,21 @@ static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, voi
     {
         int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO }, sinarp_len;
         size_t needed;
-        char *buf = NULL, *lim, *next;
+        char *buf, *lim, *next;
         struct rt_msghdr *rtm;
+#ifdef SIN_ROUTER
         struct sockaddr_inarp *sinarp;
+#else
+        struct sockaddr_in *sinarp; /* the same up to the address, in every SDK */
+#endif
         struct sockaddr_dl *sdl;
 
-        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) == -1) needed = 0;
-        if (needed && !(buf = malloc( needed )))
+        if ((status = read_routing_table( mib, ARRAY_SIZE(mib), &buf, &needed )))
         {
             free( luid_tbl );
             free( iface_static );
-            return STATUS_NO_MEMORY;
+            return status;
         }
-        if (needed && sysctl( mib, ARRAY_SIZE(mib), buf, &needed, NULL, 0 ) == -1) needed = 0;
-        /* iOS may keep its neighbours to itself */
-        if (!needed) WARN( "The host shows no neighbours.\n" );
 
         lim = buf + needed;
         next = buf;
@@ -1346,7 +1377,7 @@ static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, voi
         {
             rtm = (struct rt_msghdr *)next;
             if (rtm->rtm_msglen < sizeof(*rtm)) break;
-            sinarp = (struct sockaddr_inarp *)(rtm + 1);
+            sinarp = (void *)(rtm + 1);
             if (sinarp->sin_len) sinarp_len = (sinarp->sin_len + sizeof(int)-1) & ~(sizeof(int)-1);
             else sinarp_len = sizeof(int);
             sdl = (struct sockaddr_dl *)((char *)sinarp + sinarp_len);
@@ -1590,14 +1621,10 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
     {
         int mib[6] = { CTL_NET, PF_ROUTE, 0, PF_INET, NET_RT_DUMP, 0 };
         size_t needed;
-        char *buf = NULL, *lim, *next, *addr_ptr;
+        char *buf, *lim, *next, *addr_ptr;
         struct rt_msghdr *rtm;
 
-        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) < 0) needed = 0;
-        if (needed && !(buf = malloc( needed ))) return STATUS_NO_MEMORY;
-        if (needed && sysctl( mib, 6, buf, &needed, NULL, 0 ) < 0) needed = 0;
-        /* GetAdaptersAddresses fails as a whole without this table, and iOS may keep its routes to itself */
-        if (!needed) WARN( "The host shows no routes.\n" );
+        if ((status = read_routing_table( mib, ARRAY_SIZE(mib), &buf, &needed ))) return status;
 
         lim = buf + needed;
         for (next = buf; next < lim; next += rtm->rtm_msglen)
@@ -1681,7 +1708,10 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
                     entry.prefix = addr;
                     dst_family = sa->sa_family;
                     break;
-                case RTA_GATEWAY: entry.next_hop = addr; break;
+                case RTA_GATEWAY:
+                    /* A route on the link itself names an address of its interface here */
+                    if (rtm->rtm_flags & RTF_GATEWAY) entry.next_hop = addr;
+                    break;
                 case RTA_NETMASK: entry.prefix_len = mask_v4_to_prefix( &addr ); break;
                 default:
                     WARN( "Unexpected address type 0x%x\n", i );
@@ -1850,7 +1880,7 @@ static NTSTATUS ipv6_forward_enumerate_all( void *key_data, UINT key_size, void 
         fclose(fp);
     }
 #else
-    FIXME( "not implemented\n" );
+    WARN( "not implemented\n" ); /* asked at every look for the adapters */
     *count = 0;
     return STATUS_SUCCESS;
 #endif

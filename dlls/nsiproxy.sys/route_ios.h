@@ -21,11 +21,12 @@
  */
 
 /* sysctl returns the routing table and the interfaces on iOS as it does on macOS, but the iPhoneOS
- * SDK has neither <net/route.h> nor <netinet/if_ether.h>. The names that this driver uses are
- * defined here after the manual pages route(4) and arp(4). The assertions hold for the headers of
- * the macOS SDK as well, so the macOS build proves that both describe the same bytes.
+ * SDK has no <net/route.h>. What this driver uses of it is defined here. The names come from the
+ * manual page route(4); the places of the members and the values of the constants are what a
+ * program compiled on a Mac printed. The assertions hold for the header of the macOS SDK as well,
+ * so the macOS build proves that both describe the same bytes.
  *
- * Include this file after the two headers that it stands for, <netinet/in.h> and winbase.h. */
+ * Include this file after the header that it stands for and winbase.h. */
 
 #ifndef __WINE_NSIPROXY_ROUTE_IOS_H
 #define __WINE_NSIPROXY_ROUTE_IOS_H
@@ -68,19 +69,6 @@ struct rt_msghdr
 
 #endif  /* HAVE_NET_ROUTE_H */
 
-#ifndef HAVE_NETINET_IF_ETHER_H
-
-struct sockaddr_inarp
-{
-    unsigned char sin_len;
-    unsigned char sin_family;
-    unsigned short sin_port;
-    struct in_addr sin_addr;
-    unsigned char unused[8];
-};
-
-#endif  /* HAVE_NETINET_IF_ETHER_H */
-
 C_ASSERT( sizeof(struct rt_msghdr) == 92 );
 C_ASSERT( offsetof( struct rt_msghdr, rtm_msglen ) == 0 );
 C_ASSERT( offsetof( struct rt_msghdr, rtm_type ) == 3 );
@@ -92,8 +80,7 @@ C_ASSERT( offsetof( struct rt_msghdr, rtm_rmx.rmx_expire ) == 48 );
 C_ASSERT( RTM_GET == 0x4 && RTM_IFINFO == 0xe );
 C_ASSERT( RTF_GATEWAY == 0x2 && RTF_LLINFO == 0x400 && RTF_MULTICAST == 0x800000 );
 C_ASSERT( RTA_DST == 0x1 && RTA_GATEWAY == 0x2 && RTA_NETMASK == 0x4 && RTA_IFP == 0x10 );
-C_ASSERT( sizeof(struct sockaddr_inarp) == 16 );
-C_ASSERT( offsetof( struct sockaddr_inarp, sin_addr ) == 4 );
+
 
 #endif  /* __APPLE__ */
 
