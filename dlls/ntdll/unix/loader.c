@@ -1931,6 +1931,11 @@ static void start_main_thread(void)
     struct thread_data *start_data = paneport_mode ? get_thread_data() : NULL;
     struct thread_data *data = virtual_alloc_first_thread_data();
 
+    if (!data)
+    {
+        paneport_start_failed( start_data );
+        return;
+    }
     if (start_data) paneport_bind_first_thread( data, start_data );
     init_process_environment();
     server_init_process( data );

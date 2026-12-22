@@ -759,6 +759,26 @@ void paneport_close_std_fds(void)
 
 
 /***********************************************************************
+ *           paneport_start_failed
+ *
+ * Ends a process when there is no room for the data of its first thread, the calling one, which
+ * returns to the caller of its main function after this. The server knows no thread of the process
+ * yet, and reports its end once the socket is closed.
+ */
+void paneport_start_failed( struct thread_data *start )
+{
+    struct ntdll_process *process = start->process;
+    int fd = process->fd_socket;
+
+    paneport_log( PP_WINE_LOG_ERROR, "there is no room for the data of the first thread of a process" );
+    close_std_fds( process );
+    process->fd_socket = -1;
+    paneport_thread_left( start );
+    close( fd );
+}
+
+
+/***********************************************************************
  *           paneport_initial_directory
  *
  * The process's first current folder, as an NT path with a final backslash: its program's

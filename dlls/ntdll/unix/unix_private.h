@@ -84,8 +84,6 @@ typedef PEB64 WOW_PEB;
 static inline TEB64 *get_teb64( TEB *teb ) { return teb ? (TEB64 *)(ULONG_PTR)teb->GdiBatchCount : NULL; }
 #endif
 
-extern ULONG_PTR user_space_wow_limit;
-
 static inline WOW_TEB *get_wow_teb( TEB *teb )
 {
     return teb->WowTebOffset ? (WOW_TEB *)((char *)teb + teb->WowTebOffset) : NULL;
@@ -179,6 +177,17 @@ struct ntdll_process
 
     /* system.c */
     EXECUTION_STATE execution_state;
+
+    /* virtual.c, protected by virtual_mutex */
+    void        *space_start;           /* the lowest address that it allocates memory at */
+    ULONG_PTR    wow_limit;             /* the end of a 32-bit program's addresses, 0 for others */
+    BOOL         force_exec;            /* whether to force PROT_EXEC on all PROT_READ mmaps */
+    BOOL         write_exceptions;      /* raise exception on writes to executable memory */
+    void        *teb_memory;            /* the block that the next TEB comes from */
+    int          tebs_left;             /* and how many it still has */
+    size_t       teb_size;              /* the size of a TEB with what lies beside it */
+    void       **free_tebs;             /* the TEBs of ended threads; each starts with the next one */
+    struct list  teb_threads;           /* the threads that have a TEB */
 
     /* unix_process.c, in single-process mode: its start and its end */
     int          std_fds[3];            /* the launch's standard handles until they are wrapped */
@@ -284,6 +293,7 @@ static inline struct ntdll_process *get_process(void)
 #define process_exiting                 (get_process()->exiting)
 #define fd_cache_mutex                  (get_process()->fd_mutex)
 #define inproc_device_fd                (get_process()->inproc_fd)
+#define user_space_wow_limit            (get_process()->wow_limit)
 
 static inline BOOL is_wow64(void)
 {
@@ -494,6 +504,7 @@ extern void paneport_check_lock_depth( const char *when, const char *name, unsig
 
 extern void init_thread_data_key(void);
 extern void paneport_bind_first_thread( struct thread_data *data, struct thread_data *start );
+extern void paneport_start_failed( struct thread_data *start );
 extern void paneport_get_std_fds( int fds[3] );
 extern void paneport_close_std_fds(void);
 extern WCHAR *paneport_initial_directory(void);

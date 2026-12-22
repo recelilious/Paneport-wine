@@ -9,7 +9,7 @@
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
- * Changed for Paneport on 2026-12-22: points each thread's data and TEB at the record of its process.
+ * Changed for Paneport on 2026-12-22: keeps the state of a process in its record, and points each thread's data and TEB at it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -199,7 +199,7 @@ static const UINT_PTR host_page_mask = 0xfff;
 
 /* Note: these are Windows limits, you cannot change them. */
 static void *dos_space_start     = (void *)0x10000;         /* start of available DOS space (between 0 and 64K) */
-static void *address_space_start = (void *)0x10000;
+#define address_space_start (get_process()->space_start)
 #ifdef _WIN64
 static void *address_space_limit = (void *)0x7fffffff0000;  /* top of the total available address space */
 static void *user_space_limit    = (void *)0x7fffffff0000;  /* top of the user address space */
@@ -214,7 +214,6 @@ static void *host_addr_space_limit;  /* top of the host virtual address space */
 
 static struct file_view *arm64ec_view;
 
-ULONG_PTR user_space_wow_limit = 0;
 #if defined(__APPLE__) && defined(__aarch64__)
 /* On Apple Silicon the kernel reserves the low 4GB (including the Windows
  * KUSER_SHARED_DATA address 0x7ffe0000) for the executable page zero, and
@@ -226,12 +225,12 @@ struct _KUSER_SHARED_DATA *user_shared_data __attribute__((visibility("default")
 struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
 #endif
 
-/* TEB allocation blocks */
-static void *teb_block;
-static void **next_free_teb;
-static int teb_block_pos;
-static size_t teb_block_size;
-static struct list teb_list = LIST_INIT( teb_list );
+/* TEB allocation blocks, of the current process */
+#define teb_block      (get_process()->teb_memory)
+#define next_free_teb  (get_process()->free_tebs)
+#define teb_block_pos  (get_process()->tebs_left)
+#define teb_block_size (get_process()->teb_size)
+#define teb_list       (get_process()->teb_threads)
 
 #define ROUND_ADDR(addr,mask) ((void *)((UINT_PTR)(addr) & ~(UINT_PTR)(mask)))
 #define ROUND_SIZE(addr,size,mask) (((SIZE_T)(size) + ((UINT_PTR)(addr) & (mask)) + (mask)) & ~(UINT_PTR)(mask))
@@ -258,8 +257,8 @@ static int uffd_fd, pagemap_fd;
 
 static struct file_view *view_block_start, *view_block_end, *next_free_view;
 static const size_t view_block_size = 0x100000;
-static BOOL force_exec_prot;  /* whether to force PROT_EXEC on all PROT_READ mmaps */
-static BOOL enable_write_exceptions;  /* raise exception on writes to executable memory */
+#define force_exec_prot         (get_process()->force_exec)
+#define enable_write_exceptions (get_process()->write_exceptions)
 
 static UINT_PTR *mem_areas;
 static const UINT_PTR initial_mem_areas[] = { 0, ~(UINT_PTR)0 };
@@ -5065,6 +5064,9 @@ done:
 
 /***********************************************************************
  *           virtual_init
+ *
+ * What every process of the Unix process shares. What a process has of its own is set up in
+ * virtual_alloc_first_thread_data and virtual_alloc_first_teb.
  */
 void virtual_init(void)
 {
@@ -5073,8 +5075,7 @@ void virtual_init(void)
     const struct preload_info *preload_info = preload_info_ptr ? *preload_info_ptr : NULL;
     pthread_mutexattr_t attr;
 
-    pthread_key_create( &thread_data_key, NULL );
-    thread_data_key_valid = TRUE;
+    init_thread_data_key();
     pthread_mutexattr_init( &attr );
     pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
     pthread_mutex_init( &virtual_mutex, &attr );
@@ -5439,7 +5440,7 @@ static void init_teb( struct thread_data *data, void *ptr )
         teb32->Tib.Self = PtrToUlong( teb32 );
         teb32->Tib.ExceptionList = ~0u;
         teb32->Tib.FiberData = 0x1e00;
-        teb32->ClientId.UniqueProcess = pid;
+        teb32->ClientId.UniqueProcess = data->process->pid;
         teb32->ClientId.UniqueThread  = data->tid;
         teb32->ActivationContextStackPointer = PtrToUlong( &teb32->ActivationContextStack );
         teb32->ActivationContextStack.FrameListCache.Flink =
@@ -5463,7 +5464,7 @@ static void init_teb( struct thread_data *data, void *ptr )
         teb64->Tib.Self = PtrToUlong( teb64 );
         teb64->Tib.ExceptionList = PtrToUlong( teb );
         teb64->Tib.FiberData = 0x1e00;
-        teb64->ClientId.UniqueProcess = pid;
+        teb64->ClientId.UniqueProcess = data->process->pid;
         teb64->ClientId.UniqueThread  = data->tid;
         teb64->ActivationContextStackPointer = PtrToUlong( &teb64->ActivationContextStack );
         teb64->ActivationContextStack.FrameListCache.Flink =
@@ -5484,7 +5485,7 @@ static void init_teb( struct thread_data *data, void *ptr )
     teb->Tib.Self = &teb->Tib;
     teb->Tib.StackBase = (void *)~0ul;
     teb->Tib.FiberData = (void *)0x1e00;
-    teb->ClientId = make_client_id( pid, data->tid );
+    teb->ClientId = make_client_id( data->process->pid, data->tid );
     teb->ActivationContextStackPointer = &teb->ActivationContextStack;
     InitializeListHead( &teb->ActivationContextStack.FrameListCache );
     teb->StaticUnicodeString.Buffer = teb->StaticUnicodeBuffer;
@@ -5549,12 +5550,21 @@ static void set_large_address_space(void)
 
 /***********************************************************************
  *           virtual_alloc_first_thread_data
+ *
+ * Returns NULL in single-process mode when there is no room.
  */
 struct thread_data *virtual_alloc_first_thread_data(void)
 {
+    struct ntdll_process *process = get_process();
     unsigned int status;
-    struct thread_data *thread_data;
+    struct thread_data *thread_data = NULL;
     struct file_view *view;
+    sigset_t sigset;
+
+    process->space_start = (void *)0x10000;
+    list_init( &process->teb_threads );
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
     /* reserve space for shared user data */
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -5574,9 +5584,12 @@ struct thread_data *virtual_alloc_first_thread_data(void)
 
     status = map_view( &view, NULL, signal_stack_mask + 1 + kernel_stack_size, MEM_TOP_DOWN,
                        VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, 4 * limit_4g, 0, 0 );
-    assert( !status );
-    thread_data = init_thread_data( view->base, &first_process );
-    pthread_setspecific( thread_data_key, thread_data );
+    assert( !status || paneport_mode );
+    if (!status) thread_data = init_thread_data( view->base, process );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+
+    /* only after the lock is given back, which is counted in the data that the thread had until now */
+    if (thread_data) pthread_setspecific( thread_data_key, thread_data );
     return thread_data;
 }
 
@@ -5591,7 +5604,9 @@ void virtual_alloc_first_teb(void)
     struct file_view *view;
     struct thread_data *data = get_thread_data();
     ULONG_PTR limit_low = 0, limit_high = 0;
+    sigset_t sigset;
 
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     set_large_address_space();
 
     teb_block_size = ROUND_SIZE( 0, sizeof(TEB), page_mask );
@@ -5603,6 +5618,13 @@ void virtual_alloc_first_teb(void)
 
     status = map_view( &view, NULL, 16 * teb_block_size, 0,
                        VPROT_READ | VPROT_WRITE, limit_low, limit_high, 0 );
+    if (status && paneport_mode)
+    {
+        /* the other processes go on */
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        ERR( "no room for the TEBs of the process: %08x\n", status );
+        NtTerminateProcess( GetCurrentProcess(), status );
+    }
     assert( !status );
     teb_block = view->base;
     teb_block_pos = 14;
@@ -5622,6 +5644,7 @@ void virtual_alloc_first_teb(void)
     if (arm64ec_view) peb->EcCodeBitMap = arm64ec_view->base;
     init_teb( data, ptr );
     VIRTUAL_DEBUG_DUMP_VIEW( view );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 }
 
 
@@ -5702,49 +5725,51 @@ struct thread_data *virtual_alloc_thread_data(void)
 
 
 /***********************************************************************
+ *           free_thread_memory
+ *
+ * Free a block of private memory that belonged to a thread. virtual_mutex must be held by caller.
+ */
+static void free_thread_memory( void *base )
+{
+    struct file_view *view = find_view( base, 0 );
+
+    if (view && view->base == base && is_view_valloc( view )) delete_view( view );
+}
+
+
+/***********************************************************************
  *           virtual_free_thread_data
+ *
+ * In single-process mode the caller may belong to no process, when the thread was killed.
  */
 void virtual_free_thread_data( struct thread_data *data )
 {
+    struct ntdll_process *process = data->process;
     TEB *teb;
     void *ptr;
-    SIZE_T size;
     sigset_t sigset;
     WOW_TEB *wow_teb;
 
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!(teb = data->teb)) goto done;
 
-    if (teb->DeallocationStack)
-    {
-        size = 0;
-        NtFreeVirtualMemory( GetCurrentProcess(), &teb->DeallocationStack, &size, MEM_RELEASE );
-    }
+    if (teb->DeallocationStack) free_thread_memory( teb->DeallocationStack );
 #ifdef __aarch64__
-    if (teb->ChpeV2CpuAreaInfo)
-    {
-        size = 0;
-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
-    }
+    if (teb->ChpeV2CpuAreaInfo) free_thread_memory( teb->ChpeV2CpuAreaInfo );
 #endif
     if ((wow_teb = get_wow_teb( teb )) && (ptr = ULongToPtr( wow_teb->DeallocationStack )))
-    {
-        size = 0;
-        NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
-    }
+        free_thread_memory( ptr );
 
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     signal_free_thread( teb );
     list_remove( &data->entry );
     ptr = teb;
     if (is_old_wow64()) ptr = (char *)ptr - teb_offset;
-    *(void **)ptr = next_free_teb;
-    next_free_teb = ptr;
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    *(void **)ptr = process->free_tebs;
+    process->free_tebs = ptr;
 
  done:
-    size = 0;
-    ptr = data;
-    NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
+    free_thread_memory( data );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 }
 
 
@@ -5802,7 +5827,7 @@ NTSTATUS ldt_get_entry( WORD sel, CLIENT_ID client_id, LDT_ENTRY *entry )
     struct ldt_bits bits = { 0 };
     unsigned int idx = sel >> 3;
 
-    if (HandleToULong(client_id.UniqueProcess) == pid)
+    if (HandleToULong(client_id.UniqueProcess) == get_process()->pid)
     {
         if (ldt_copy)
         {
