@@ -32,9 +32,16 @@
  * belongs to one of them, behind its slot in the process's record. */
 struct audio_process
 {
+    int         ended;      /* it has ended for Windows, and no device starts for it any more, though
+                             * a thread of it may still run; atomic */
     uintptr_t   zero_bits;  /* the bound of its buffers' addresses, of a 32-bit process, or 0 */
     struct list streams;    /* guarded by streams_mutex (coreaudio.c) */
 };
+
+static inline int audio_process_ended( const struct audio_process *process )
+{
+    return __atomic_load_n( &process->ended, __ATOMIC_ACQUIRE );
+}
 
 /* The state of the calling thread's process, or NULL for want of memory. It never is NULL again
  * once it was made. A thread that belongs to no process, such as one that pulls a stream's frames,

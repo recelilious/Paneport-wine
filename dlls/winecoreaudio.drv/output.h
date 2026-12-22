@@ -28,9 +28,9 @@
  * inactive, and makes them anew when it is active again. While it is active, the layer also makes
  * anew a device that stopped by itself or did not start.
  *
- * The layer's functions run on threads of Wine and, for a change of the audio's state, on the
- * host's main thread, which is no thread of Wine: neither the layer nor a back end uses Wine's
- * debug channels.
+ * The layer's functions run on threads of Wine, for a change of the audio's state on the host's
+ * main thread, and at the end of a process on the thread of the session that looks after the ends.
+ * The last two are no threads of Wine: neither the layer nor a back end uses Wine's debug channels.
  */
 
 #ifndef __WINE_COREAUDIO_OUTPUT_H
@@ -82,6 +82,12 @@ extern OSStatus output_open( const struct audio_process *process,
                              UInt32 period_frames, AURenderCallback render, void *user,
                              struct output **ret );
 extern void output_close( struct output *output );
+
+/* The end of a process, once it is marked as ended. The first function stops the devices of its
+ * outputs, and the second, which nothing of the process may run beside, frees the outputs. They wait
+ * for no lock: they return 0 when another thread has the layer's, and are called again later. */
+extern int output_end_process( const struct audio_process *process );
+extern int output_free_process( const struct audio_process *process );
 
 /* While the audio is active, makes anew every device that stopped by itself, as a change of the
  * audio route can do, or that did not start. Looks at most once a second, so that a driver can

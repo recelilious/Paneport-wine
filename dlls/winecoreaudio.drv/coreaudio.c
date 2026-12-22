@@ -8,7 +8,7 @@
  * Changed for Paneport on 2026-12-05: the render callback of the virtual device takes no lock.
  * Changed for Paneport on 2026-12-05: an event-driven stream of the virtual device has at least 100 ms of buffer.
  * Changed for Paneport on 2026-12-05: the outputs of the virtual device are checked for polling streams too.
- * Changed for Paneport on 2026-12-22: a stream belongs to a Windows process, and its lock is counted (wine/unix_process.h).
+ * Changed for Paneport on 2026-12-22: a stream belongs to a Windows process, which takes it along at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1071,10 +1071,28 @@ end:
 
 #endif /* !TARGET_OS_IPHONE */
 
+/* Frees what a stream holds beside its output and the two buffers that are memory of its process. */
+static void free_stream(struct coreaudio_stream *stream)
+{
+    if(stream->unit){
+        AudioOutputUnitStop(stream->unit);
+        AudioComponentInstanceDispose(stream->unit);
+    }
+
+    if(stream->converter) AudioConverterDispose(stream->converter);
+    free(stream->resamp_buffer);
+    free(stream->wrap_buffer);
+    free(stream->cap_buffer);
+    free(stream->volumes);
+    free(stream->fmt);
+    free(stream);
+}
+
 static NTSTATUS unix_release_stream( void *args )
 {
     struct release_stream_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+    BYTE *local_buffer, *tmp_buffer;
     SIZE_T size;
 
     if(stream->timer_thread){
@@ -1089,29 +1107,17 @@ static NTSTATUS unix_release_stream( void *args )
     remove_stream(stream);
 
     if(stream->output) output_close(stream->output);
-    free(stream->volumes);
-
-    if(stream->unit){
-        AudioOutputUnitStop(stream->unit);
-        AudioComponentInstanceDispose(stream->unit);
-    }
-
-    if(stream->converter) AudioConverterDispose(stream->converter);
-    free(stream->resamp_buffer);
-    free(stream->wrap_buffer);
-    free(stream->cap_buffer);
-    if(stream->local_buffer){
+    local_buffer = stream->local_buffer;
+    tmp_buffer = stream->tmp_buffer;
+    free_stream(stream);
+    if(local_buffer){
         size = 0;
-        NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer,
-                            &size, MEM_RELEASE);
+        NtFreeVirtualMemory(GetCurrentProcess(), (void **)&local_buffer, &size, MEM_RELEASE);
     }
-    if(stream->tmp_buffer){
+    if(tmp_buffer){
         size = 0;
-        NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer,
-                            &size, MEM_RELEASE);
+        NtFreeVirtualMemory(GetCurrentProcess(), (void **)&tmp_buffer, &size, MEM_RELEASE);
     }
-    free(stream->fmt);
-    free(stream);
     __wine_unix_lock_leave();
     params->result = S_OK;
     return STATUS_SUCCESS;
@@ -2471,6 +2477,55 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
 };
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
+
+/* At a process's end its timer threads leave at their next look, a period later at most. Once it has
+ * ended for Windows, its streams stop as well. */
+static int stop_streams(struct audio_process *process, BOOL ended)
+{
+    struct coreaudio_stream *stream;
+    int ret = 1;
+
+    if(!unix_mutex_trylock(&streams_mutex)) return 0;
+    LIST_FOR_EACH_ENTRY(stream, &process->streams, struct coreaudio_stream, entry){
+        stream->please_quit = TRUE;
+        if(!ended) continue;
+        stream->playing = FALSE;
+        /* as in unix_stop, but this does not wait for a pull that saw the stream playing */
+        if(atomic_load(&stream->pulling)) ret = 0;
+        if(stream->unit) AudioOutputUnitStop(stream->unit);
+    }
+    unix_mutex_unlock(&streams_mutex);
+    return ret;
+}
+
+/***********************************************************************
+ *           __wine_unix_process_reap
+ *
+ * Only a program's release of its audio client ends a stream, and one that is killed releases
+ * nothing. The streams fall silent when the process has ended for Windows. Their memory stays until
+ * its last thread has left, which may still be in the driver with a stream's address. No device may
+ * run after the last step: a pull reads the stream's buffer, which is memory of the process and goes
+ * with it.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_reap(struct unix_process *process, enum unix_process_reap step)
+{
+    struct audio_process *state = __atomic_load_n(&process->libs[UNIX_PROCESS_AUDIO], __ATOMIC_ACQUIRE);
+    struct coreaudio_stream *stream, *next;
+
+    if(!state) return 1;
+    if(step == UNIX_PROCESS_REAP_STOP) return stop_streams(state, FALSE);
+    if(step == UNIX_PROCESS_REAP_ENDED){
+        __atomic_store_n(&state->ended, 1, __ATOMIC_RELEASE);
+        return stop_streams(state, TRUE) && output_end_process(state);
+    }
+
+    if(!output_free_process(state)) return 0;
+    LIST_FOR_EACH_ENTRY_SAFE(stream, next, &state->streams, struct coreaudio_stream, entry)
+        free_stream(stream);
+    process->libs[UNIX_PROCESS_AUDIO] = NULL;
+    free(state);
+    return 1;
+}
 
 #ifdef _WIN64
 

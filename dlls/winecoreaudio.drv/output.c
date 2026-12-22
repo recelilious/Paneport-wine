@@ -36,6 +36,7 @@
 #include "wine/unix_paneport.h"
 #include "wine/unix_process.h"
 
+#include "audio_process.h"
 #include "output.h"
 
 /* The least time between two checks of the outputs, in nanoseconds: a device that refuses to
@@ -85,13 +86,14 @@ static int audio_active(void)
 
 /* Starts the device of an output, with the lock held. A failure is reported once, until a start
  * succeeds: the session goes on without that stream's sound until a later check or change of the
- * audio's state starts it. */
+ * audio's state starts it. A process that has ended gets no device again. */
 static OSStatus start_device( struct output *output )
 {
-    OSStatus sc = output_backend.start( output, &output->device );
+    OSStatus sc;
     char text[128];
 
-    if (sc == noErr)
+    if (audio_process_ended( output->process )) return noErr;
+    if ((sc = output_backend.start( output, &output->device )) == noErr)
     {
         output->failed = 0;
         return noErr;
@@ -111,6 +113,13 @@ static void stop_device( struct output *output )
     if (!output->device) return;
     output_backend.stop( output->device );
     output->device = NULL;
+}
+
+static void remove_output( struct output *output )
+{
+    if (output->prev) output->prev->next = output->next;
+    else outputs = output->next;
+    if (output->next) output->next->prev = output->prev;
 }
 
 /* The bridge's audio handler, on the host's main thread, after each change. Every device is made
@@ -181,11 +190,37 @@ void output_close( struct output *output )
 
     lock_outputs( &old_set );
     stop_device( output );
-    if (output->prev) output->prev->next = output->next;
-    else outputs = output->next;
-    if (output->next) output->next->prev = output->prev;
+    remove_output( output );
     unlock_outputs( &old_set );
     free( output );
+}
+
+int output_end_process( const struct audio_process *process )
+{
+    struct output *output;
+
+    if (!unix_mutex_trylock( &output_mutex )) return 0;
+    for (output = outputs; output; output = output->next)
+        if (output->process == process) stop_device( output );
+    unix_mutex_unlock( &output_mutex );
+    return 1;
+}
+
+int output_free_process( const struct audio_process *process )
+{
+    struct output *output, *next;
+
+    if (!unix_mutex_trylock( &output_mutex )) return 0;
+    for (output = outputs; output; output = next)
+    {
+        next = output->next;
+        if (output->process != process) continue;
+        stop_device( output );
+        remove_output( output );
+        free( output );
+    }
+    unix_mutex_unlock( &output_mutex );
+    return 1;
 }
 
 /* Checks every output, not only the caller's: a stream that is not event-driven has no thread of
