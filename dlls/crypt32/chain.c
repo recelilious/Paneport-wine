@@ -47,7 +47,8 @@ typedef struct _CertificateChainEngine
 {
     LONG       ref;
     HCERTSTORE hRoot;
-    HCERTSTORE hHostRoot; /* roots that the host vouched for, NULL when the program chose its roots */
+    HCERTSTORE hHostRoot; /* the root that the host vouched for, only while one chain is built again */
+    BOOL       ask_host;  /* FALSE when the program chose its roots */
     HCERTSTORE hWorld;
     DWORD      dwFlags;
     DWORD      dwUrlRetrievalTimeout;
@@ -116,28 +117,11 @@ static BOOL CRYPT_CheckRestrictedRoot(HCERTSTORE store)
     return ret;
 }
 
-/* The roots that the host vouched for since the program started. They stay in memory, so that a root which the host stops
- * trusting is gone at the next start. */
-static HCERTSTORE host_root_store;
-
-static HCERTSTORE get_host_root_store(void)
-{
-    HCERTSTORE store;
-
-    if (!host_root_store)
-    {
-        if (!(store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL)))
-            return NULL;
-        if (InterlockedCompareExchangePointer((void **)&host_root_store, store, NULL))
-            CertCloseStore(store, 0);
-    }
-    return CertDuplicateStore(host_root_store);
-}
-
 HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, const CERT_CHAIN_ENGINE_CONFIG *config)
 {
     CertificateChainEngine *engine;
-    HCERTSTORE worldStores[4], host_root = NULL;
+    HCERTSTORE worldStores[4];
+    BOOL ask_host = FALSE;
 
     if (root) {
         root = CertDuplicateStore(root);
@@ -148,25 +132,23 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
             root = CertDuplicateStore(config->hRestrictedRoot);
         else {
             root = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"Root");
-            host_root = get_host_root_store();
+            ask_host = TRUE;
         }
     }
 
-    if(!root) {
-        CertCloseStore(host_root, 0);
+    if(!root)
         return NULL;
-    }
 
     engine = CryptMemAlloc(sizeof(CertificateChainEngine));
     if(!engine) {
         CertCloseStore(root, 0);
-        CertCloseStore(host_root, 0);
         return NULL;
     }
 
     engine->ref = 1;
     engine->hRoot = root;
-    engine->hHostRoot = host_root;
+    engine->hHostRoot = NULL;
+    engine->ask_host = ask_host;
     engine->hWorld = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
     worldStores[0] = CertDuplicateStore(engine->hRoot);
     worldStores[1] = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"CA");
@@ -174,8 +156,6 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
     worldStores[3] = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"Trust");
 
     CRYPT_AddStoresToCollection(engine->hWorld, ARRAY_SIZE(worldStores), worldStores);
-    if (engine->hHostRoot)
-        CRYPT_AddStoresToCollection(engine->hWorld, 1, &engine->hHostRoot);
     CRYPT_AddStoresToCollection(engine->hWorld, config->cAdditionalStore, config->rghAdditionalStore);
     CRYPT_CloseStores(ARRAY_SIZE(worldStores), worldStores);
 
@@ -234,7 +214,6 @@ static void free_chain_engine(CertificateChainEngine *engine)
 
     CertCloseStore(engine->hWorld, 0);
     CertCloseStore(engine->hRoot, 0);
-    CertCloseStore(engine->hHostRoot, 0);
     CryptMemFree(engine);
 }
 
@@ -321,7 +300,6 @@ void default_chain_engine_free(void)
 {
     free_chain_engine(default_cu_engine);
     free_chain_engine(default_lm_engine);
-    CertCloseStore(host_root_store, 0);
 }
 
 typedef struct _CertificateChain
@@ -2969,9 +2947,9 @@ static BOOL build_best_chain(CertificateChainEngine *engine, PCCERT_CONTEXT cert
 }
 
 /* Windows fetches a root that it trusts when a chain first needs it. Here the host is asked, which matters where it does not
- * list its roots, as on iOS. Only the root is taken from its answer: the chain is judged here, as any other is.
- * Returns whether there is a new root. */
-static BOOL add_host_root(const CertificateChainEngine *engine, const CERT_SIMPLE_CHAIN *chain, const FILETIME *time)
+ * list its roots, as on iOS. Returns a store with the root that the host's chain ends in, or NULL when the host does not
+ * trust the chain. The answer is for this chain only: the host may refuse another one that ends in the same root. */
+static HCERTSTORE get_host_root(const CERT_SIMPLE_CHAIN *chain, const FILETIME *time)
 {
     struct find_host_root_params params = { 0 };
     PCCERT_CONTEXT root = NULL;
@@ -2979,7 +2957,7 @@ static BOOL add_host_root(const CertificateChainEngine *engine, const CERT_SIMPL
     BYTE *certs, *ptr;
     FILETIME now;
     NTSTATUS status;
-    BOOL ret = FALSE;
+    HCERTSTORE ret = NULL;
     SIZE_T size = 0;
 
     if (!time)
@@ -3030,9 +3008,12 @@ static BOOL add_host_root(const CertificateChainEngine *engine, const CERT_SIMPL
         TRACE_(chain)("the host's chain does not end in a root\n");
         goto done;
     }
-    /* The chain may fail for another reason although its root is known already. */
-    ret = CertAddCertificateContextToStore(engine->hHostRoot, root, CERT_STORE_ADD_NEW, NULL);
-    TRACE_(chain)("the host vouches for the chain, new root: %d\n", ret);
+    if ((ret = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL)) &&
+        !CertAddCertificateContextToStore(ret, root, CERT_STORE_ADD_ALWAYS, NULL))
+    {
+        CertCloseStore(ret, 0);
+        ret = NULL;
+    }
 
 done:
     if (root)
@@ -3051,6 +3032,7 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
     CertificateChainEngine *engine;
     BOOL ret;
     CertificateChain *chain = NULL;
+    HCERTSTORE host_root;
 
     TRACE("(%p, %p, %s, %p, %p, %08lx, %p, %p)\n", hChainEngine, pCertContext,
      debugstr_filetime(pTime), hAdditionalStore, pChainPara, dwFlags,
@@ -3078,16 +3060,26 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
     /* FIXME: what about HCCE_LOCAL_MACHINE? */
     ret = build_best_chain(engine, pCertContext, pTime, hAdditionalStore,
      dwFlags, &chain);
-    if (ret && engine->hHostRoot &&
+    if (ret && engine->ask_host &&
         !(dwFlags & CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE) &&
         (chain->context.TrustStatus.dwErrorStatus &
          (CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN)) &&
-        add_host_root(engine, chain->context.rgpChain[0], pTime))
+        (host_root = get_host_root(chain->context.rgpChain[0], pTime)))
     {
+        CertificateChainEngine vouched = *engine;
+        HCERTSTORE additional = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0,
+         CERT_STORE_CREATE_NEW_FLAG, NULL);
+
+        vouched.hHostRoot = host_root;
+        CertAddStoreToCollection(additional, host_root, 0, 0);
+        if (hAdditionalStore)
+            CertAddStoreToCollection(additional, hAdditionalStore, 0, 0);
         CertFreeCertificateChain((PCCERT_CHAIN_CONTEXT)chain);
         chain = NULL;
-        ret = build_best_chain(engine, pCertContext, pTime, hAdditionalStore,
+        ret = build_best_chain(&vouched, pCertContext, pTime, additional,
          dwFlags, &chain);
+        CertCloseStore(additional, 0);
+        CertCloseStore(host_root, 0);
     }
     if (chain)
     {
