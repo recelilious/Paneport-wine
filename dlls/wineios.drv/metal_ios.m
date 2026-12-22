@@ -47,6 +47,7 @@
 void iosdrv_lock(void);
 void iosdrv_unlock(void);
 void iosdrv_block_signals( sigset_t *old_set );
+void iosdrv_wait_for_present(void);
 void iosdrv_report_present(void);
 int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
 void iosdrv_compose(void);
@@ -220,6 +221,16 @@ static void set_colorspace( void *handle, void *colorspace )
  * Only the main thread sets the layer's properties (layer_ios.m). A view whose properties the
  * layer does not have waits here until the GPU is done with the layer, as the main thread never
  * waits, asks for them and gets no drawable until the layer has them.
+ *
+ * Under a frame rate cap the thread waits for its turn before it has a drawable, and with its
+ * signals open: a program that ends in that wait, where it spends most of its time, then leaves no
+ * drawable behind for which a detach would wait. Only a view that would get a drawable takes a
+ * turn, so that a hidden swapchain takes none from the one that is shown.
+ *
+ * The layer can make the thread wait as well, with its signals blocked. Thread control's SIGUSR2
+ * is then pending, and would end the thread as soon as the signals open, with the drawable counted.
+ * The thread gives the drawable back in that case, which costs a thread that is only suspended one
+ * frame.
  */
 static void *next_drawable( void *handle )
 {
@@ -227,7 +238,13 @@ static void *next_drawable( void *handle )
     id<CAMetalDrawable> drawable = nil;
     CAMetalLayer *layer;
     unsigned int present_generation;
-    sigset_t old_set;
+    sigset_t old_set, pending_set;
+    int presents;
+
+    iosdrv_lock();
+    presents = iosdrv_layer_get() && view->device && layer_owner() == view && iosdrv_layer_has( view->request );
+    iosdrv_unlock();
+    if (presents) iosdrv_wait_for_present();
 
     /* no thread ends inside QuartzCore, which the host's main thread uses too */
     iosdrv_block_signals( &old_set );
@@ -255,6 +272,7 @@ static void *next_drawable( void *handle )
         /* before the present is counted down: a detach waits for that, on the main thread, and the
          * host may free the layer afterwards, which a thread of a program must not do */
         [layer release];
+        if (!sigpending( &pending_set ) && sigismember( &pending_set, SIGUSR2 ) == 1) drawable = nil;
         if (drawable)
         {
             /* a Wine thread may have no autorelease pool, so nothing here is autoreleased */

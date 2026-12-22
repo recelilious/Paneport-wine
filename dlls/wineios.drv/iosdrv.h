@@ -84,6 +84,7 @@ extern BOOL iosdrv_active_wanted(void);
 extern void iosdrv_compose_later(void);  /* lock held */
 extern void iosdrv_get_mode_size( SIZE *size );  /* lock held */
 extern SIZE iosdrv_monitor_size(void);
+extern void iosdrv_wait_for_present(void);
 extern void iosdrv_report_present(void);
 
 /* event.c */
