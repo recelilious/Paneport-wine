@@ -9011,13 +9011,14 @@ NTSTATUS WINAPI NtFlushInstructionCache( HANDLE handle, const void *addr, SIZE_T
 #ifdef __APPLE__
 
 static kern_return_t (*p_thread_get_register_pointer_values)( thread_t, uintptr_t*, size_t*, uintptr_t* );
-static pthread_once_t tgrpvs_init_once = PTHREAD_ONCE_INIT;
+static struct unix_once tgrpvs_init_once = UNIX_ONCE_INIT;
 
-static void tgrpvs_init(void)
+static int tgrpvs_init(void)
 {
     p_thread_get_register_pointer_values = dlsym( RTLD_DEFAULT, "thread_get_register_pointer_values" );
     if (!p_thread_get_register_pointer_values)
         FIXME( "thread_get_register_pointer_values not supported for NtFlushProcessWriteBuffers\n" );
+    return TRUE;  /* a failure is final too */
 }
 
 /**********************************************************************
@@ -9029,7 +9030,7 @@ NTSTATUS WINAPI NtFlushProcessWriteBuffers(void)
     mach_msg_type_number_t count, i;
     thread_act_array_t threads;
 
-    pthread_once( &tgrpvs_init_once, tgrpvs_init );
+    unix_once( &tgrpvs_init_once, tgrpvs_init );
     if (!p_thread_get_register_pointer_values) return STATUS_SUCCESS;
 
     /* Get references to all threads of this process */
@@ -9054,17 +9055,18 @@ NTSTATUS WINAPI NtFlushProcessWriteBuffers(void)
 #define MEMBARRIER_CMD_PRIVATE_EXPEDITED            0x08
 #define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED   0x10
 
-static pthread_once_t membarrier_init_once = PTHREAD_ONCE_INIT;
+static struct unix_once membarrier_init_once = UNIX_ONCE_INIT;
 
 static int membarrier( int cmd, unsigned int flags, int cpu_id )
 {
     return syscall( __NR_membarrier, cmd, flags, cpu_id );
 }
 
-static void membarrier_init(void)
+static int membarrier_init(void)
 {
     if (membarrier( MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0 ))
         FIXME( "membarrier not supported for NtFlushProcessWriteBuffers\n" );
+    return TRUE;  /* a failure is final too */
 }
 
 /**********************************************************************
@@ -9072,7 +9074,7 @@ static void membarrier_init(void)
  */
 NTSTATUS WINAPI NtFlushProcessWriteBuffers(void)
 {
-    pthread_once( &membarrier_init_once, membarrier_init );
+    unix_once( &membarrier_init_once, membarrier_init );
     membarrier( MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0 );
     return STATUS_SUCCESS;
 }
