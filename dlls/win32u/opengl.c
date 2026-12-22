@@ -1,6 +1,7 @@
 /*
  * Copyright 2012 Alexandre Julliard
  * Copyright 2025 Rémi Bernon for CodeWeavers
+ * Changed for Paneport on 2026-12-22: takes its locks through the counted functions, and loads the driver's functions again when the first thread ended meanwhile.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -207,10 +208,9 @@ static void init_enabled_extensions(void)
 {
     char *enabled, *disabled;
 
-    if ((enabled = query_opengl_option( "EnabledExtensions" )))
-        parse_extensions( enabled, enabled_extensions, TRUE );
-    else
-        memset( enabled_extensions, TRUE, sizeof(enabled_extensions) );
+    enabled = query_opengl_option( "EnabledExtensions" );
+    memset( enabled_extensions, !enabled, sizeof(enabled_extensions) );
+    if (enabled) parse_extensions( enabled, enabled_extensions, TRUE );
 
     if ((disabled = query_opengl_option( "DisabledExtensions" )))
         parse_extensions( disabled, enabled_extensions, FALSE );
@@ -288,10 +288,10 @@ static struct opengl_context *get_root_context( struct opengl_context_attrs attr
 
     if (!*root)
     {
-        pthread_mutex_lock( &root_context_lock );
+        unix_mutex_lock( &root_context_lock );
         *root = internal_context_create( attrs, NULL );
         memcpy( (*root)->extensions, root_core->extensions, sizeof(root_core->extensions) );
-        pthread_mutex_unlock( &root_context_lock );
+        unix_mutex_unlock( &root_context_lock );
     }
 
     return *root;
@@ -3448,7 +3448,9 @@ void win32u_glImportSemaphoreWin32NameEXT( GLuint semaphore, GLenum type, const 
     }
 }
 
-static void display_funcs_init(void)
+/* Fills the table also when a call fails, since opengl32 calls into it without a check. A thread that
+ * is being ended gets neither the options nor the display driver, and the next one runs this again. */
+static int display_funcs_init(void)
 {
 #define USE_GL_FUNC(func) { .name = #func, .ptr = (void *)&display_funcs.p_ ## func },
     static const struct { const char *name; void **ptr; } procs[] = { ALL_GL_FUNCS ALL_GL_EXT_FUNCS };
@@ -3488,7 +3490,7 @@ static void display_funcs_init(void)
     display_funcs.p_context_create = win32u_context_create;
     display_funcs.p_context_destroy = win32u_context_destroy;
 
-    root = get_root_context( core_attrs );
+    root = root_core = internal_context_create( core_attrs, NULL );
     make_internal_context_current( root, NULL );
     driver_funcs->p_init_extensions( &display_funcs, root->extensions );
     make_client_context_current();
@@ -3565,6 +3567,7 @@ static void display_funcs_init(void)
         LIST_FOR_EACH_ENTRY_SAFE( egl, next, &devices_egl, struct egl_platform, entry )
             init_device_info( egl, &display_funcs );
     }
+    return !is_thread_terminating();
 }
 
 /***********************************************************************
@@ -3572,7 +3575,7 @@ static void display_funcs_init(void)
  */
 const struct opengl_funcs *__wine_get_opengl_driver( UINT version )
 {
-    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
+    static struct unix_once init_once = UNIX_ONCE_INIT;
 
     if (version != WINE_OPENGL_DRIVER_VERSION)
     {
@@ -3581,7 +3584,7 @@ const struct opengl_funcs *__wine_get_opengl_driver( UINT version )
         return NULL;
     }
 
-    pthread_once( &init_once, display_funcs_init );
+    unix_once( &init_once, display_funcs_init );
     return &display_funcs;
 }
 
@@ -3636,5 +3639,6 @@ void cleanup_opengl_thread(void)
     if (data->compat_context) win32u_context_destroy( data->compat_context );
     if (data->noerror_context) win32u_context_destroy( data->noerror_context );
     if (data->null_surface) opengl_drawable_release( data->null_surface );
+    info->opengl_data = NULL;  /* else the thread's record frees it */
     free( data );
 }

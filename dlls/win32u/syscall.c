@@ -193,6 +193,7 @@ void free_user_thread_info( struct user_thread_info *info )
     free( info->rawinput );
     free( info->session_data );
     free( info->mouse_tracking_info );
+    free( info->opengl_data );  /* not the contexts in it, which only the thread's own detach destroys */
     free( info );
 }
 
