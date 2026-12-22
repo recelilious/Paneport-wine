@@ -73,6 +73,7 @@ void two_param_32to64( ULONG_PTR *param1, ULONG_PTR *param2, ULONG code )
         *param1 = (ULONG_PTR)UlongToPtr( *param1 );
         break;
     case NtUserCallTwoParam_GetMonitorInfo:
+    case NtUserCallTwoParam_SetIconParam:
     case NtUserCallTwoParam_SetIMECompositionRect:
     case NtUserCallTwoParam_GetPaneportGamepad:
         *param2 = (ULONG_PTR)UlongToPtr( *param2 );
@@ -87,12 +88,16 @@ ULONG_PTR hwnd_param_32to64( ULONG param, ULONG code )
     switch (code)
     {
     case NtUserCallHwndParam_ClientToScreen:
+    case NtUserCallHwndParam_ExposeWindowSurface:
     case NtUserCallHwndParam_GetChildRect:
+    case NtUserCallHwndParam_GetPrivateData:
     case NtUserCallHwndParam_GetWindowInfo:
     case NtUserCallHwndParam_GetWindowThread:
     case NtUserCallHwndParam_ScreenToClient:
     case NtUserCallHwndParam_SetDialogInfo:
     case NtUserCallHwndParam_SetMDIClientInfo:
+    case NtUserCallHwndParam_SetPrivateData:
+    case NtUserCallHwndParam_SetRawWindowPos:
         return (ULONG_PTR)UlongToPtr( param );
     default:
         return param;

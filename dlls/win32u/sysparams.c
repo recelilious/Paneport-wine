@@ -5,6 +5,7 @@
  * Copyright 2019 Zhiyi Zhang for CodeWeavers
  * Copyright 2021 Jacek Caban for CodeWeavers
  * Changed for Paneport on 2026-12-13: has the call that reads a gamepad slot of the host's bridge.
+ * Changed for Paneport on 2026-12-22: takes the parameter of NtUserSetIconParam as the pointer that it is, in full width.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -7746,7 +7747,7 @@ ULONG_PTR WINAPI NtUserCallTwoParam( ULONG_PTR arg1, ULONG_PTR arg2, ULONG code 
         return HandleToUlong( monitor_from_rect( (const RECT *)arg1, arg2, get_thread_dpi() ));
 
     case NtUserCallTwoParam_SetIconParam:
-        return set_icon_param( UlongToHandle(arg1), UlongToHandle(arg2) );
+        return set_icon_param( UlongToHandle(arg1), (const struct free_icon_params *)arg2 );
 
     case NtUserCallTwoParam_SetIMECompositionRect:
         return set_ime_composition_rect( UlongToHandle(arg1), *(const RECT *)arg2 );
