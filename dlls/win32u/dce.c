@@ -3,6 +3,7 @@
  *
  * Copyright 1993, 1994, 1995, 2001, 2004, 2005, 2008 Alexandre Julliard
  * Copyright 1996, 1997, 1999 Alex Korobka
+ * Changed for Paneport on 2026-12-22: keeps the DCEs and the window surfaces of each Windows process apart, and counts the locks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -45,11 +46,11 @@ struct dce
                                   always >= 1 for class DCEs */
 };
 
-static struct list dce_list = LIST_INIT(dce_list);
+#define dce_list (get_win32u_process()->dce.dces)
 
 #define DCE_CACHE_SIZE 64
 
-static struct list window_surfaces = LIST_INIT( window_surfaces );
+#define window_surfaces (get_win32u_process()->dce.surfaces)
 static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /*******************************************************************
@@ -604,13 +605,13 @@ void window_surface_release( struct window_surface *surface )
 void window_surface_lock( struct window_surface *surface )
 {
     if (surface == &dummy_surface) return;
-    pthread_mutex_lock( &surface->mutex );
+    unix_mutex_lock( &surface->mutex );
 }
 
 void window_surface_unlock( struct window_surface *surface )
 {
     if (surface == &dummy_surface) return;
-    pthread_mutex_unlock( &surface->mutex );
+    unix_mutex_unlock( &surface->mutex );
 }
 
 void window_surface_flush( struct window_surface *surface )
@@ -679,6 +680,8 @@ void window_surface_set_layered( struct window_surface *surface, COLORREF color_
 
 void window_surface_set_clip( struct window_surface *surface, HRGN clip_region )
 {
+    if (surface == &dummy_surface) return; /* all processes use it, so it cannot keep a region of one */
+
     window_surface_lock( surface );
 
     if (!clip_region && surface->clip_region)
@@ -712,6 +715,8 @@ void window_surface_set_clip( struct window_surface *surface, HRGN clip_region )
 
 void window_surface_set_shape( struct window_surface *surface, HRGN shape_region )
 {
+    if (surface == &dummy_surface) return; /* as in window_surface_set_clip */
+
     window_surface_lock( surface );
 
     if (!shape_region && surface->shape_region)
@@ -735,40 +740,40 @@ void window_surface_set_shape( struct window_surface *surface, HRGN shape_region
 /*******************************************************************
  *           register_window_surface
  *
- * Register a window surface in the global list, possibly replacing another one.
+ * Register a window surface in the list of the process, possibly replacing another one.
  */
 void register_window_surface( struct window_surface *old, struct window_surface *new )
 {
     if (old == &dummy_surface) old = NULL;
     if (new == &dummy_surface) new = NULL;
     if (old == new) return;
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
     if (old) list_remove( &old->entry );
     if (new) list_add_tail( &window_surfaces, &new->entry );
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 }
 
 /*******************************************************************
  *           flush_window_surfaces
  *
- * Flush pending output from all window surfaces.
+ * Flush pending output from all window surfaces of the process.
  */
 void flush_window_surfaces( BOOL idle )
 {
-    static DWORD last_idle;
+    struct dce_process *process = &get_win32u_process()->dce;
     DWORD now;
     struct window_surface *surface;
 
-    pthread_mutex_lock( &surfaces_lock );
+    unix_mutex_lock( &surfaces_lock );
     now = NtGetTickCount();
-    if (idle) last_idle = now;
+    if (idle) process->idle_time = now;
     /* if not idle, we only flush if there's evidence that the app never goes idle */
-    else if ((int)(now - last_idle) < 50) goto done;
+    else if ((int)(now - process->idle_time) < 50) goto done;
 
-    LIST_FOR_EACH_ENTRY( surface, &window_surfaces, struct window_surface, entry )
+    LIST_FOR_EACH_ENTRY( surface, &process->surfaces, struct window_surface, entry )
         window_surface_flush( surface );
 done:
-    pthread_mutex_unlock( &surfaces_lock );
+    unix_mutex_unlock( &surfaces_lock );
 }
 
 /***********************************************************************
@@ -2013,16 +2018,16 @@ BOOL WINAPI NtUserInvalidateRect( HWND hwnd, const RECT *rect, BOOL erase )
  */
 BOOL WINAPI NtUserLockWindowUpdate( HWND hwnd )
 {
-    static HWND locked_hwnd;
+    HWND *locked_hwnd = &get_win32u_process()->dce.locked;
 
     FIXME( "(%p), partial stub!\n", hwnd );
 
     if (!hwnd)
     {
-        locked_hwnd = NULL;
+        *locked_hwnd = NULL;
         return TRUE;
     }
-    return !InterlockedCompareExchangePointer( (void **)&locked_hwnd, hwnd, 0 );
+    return !InterlockedCompareExchangePointer( (void **)locked_hwnd, hwnd, 0 );
 }
 
 /*************************************************************************

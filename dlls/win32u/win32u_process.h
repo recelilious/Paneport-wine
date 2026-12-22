@@ -136,6 +136,15 @@ struct win32u_process
         DWORD           exiting_tid;
     } sysparams;
 
+    /* dce.c. The surfaces are under its surfaces_lock, which the processes share. */
+    struct dce_process
+    {
+        struct list dces;             /* they own DCs of the process; under the user lock */
+        struct list surfaces;         /* of the top-level windows; their bitmaps are GDI objects */
+        DWORD       idle_time;        /* when a thread of the process last found no message */
+        HWND        locked;           /* the window of LockWindowUpdate */
+    } dce;
+
     /* window.c */
     struct
     {

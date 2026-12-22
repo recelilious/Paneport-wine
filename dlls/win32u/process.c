@@ -101,6 +101,9 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     list_init( &process->dc.attr_buckets );
     init_font_process( &process->fonts );
 
+    list_init( &process->dce.dces );
+    list_init( &process->dce.surfaces );
+
     process->sysparams.layout    = ~0u;
     process->sysparams.decorated = TRUE;
     pthread_mutex_init( &process->sysparams.dc_lock, NULL );
