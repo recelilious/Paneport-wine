@@ -1904,7 +1904,7 @@ static void add_source( const char *name, UINT state_flags, UINT dpi, void *para
 
     TRACE( "name %s, state_flags %#x\n", name, state_flags );
 
-    assert( !list_empty( &gpus ) );
+    if (list_empty( &gpus )) return;
     gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );
 
     /* in virtual desktop mode, report all physical sources as detached */
@@ -2029,7 +2029,7 @@ static void add_monitor( const struct gdi_monitor *gdi_monitor, void *param )
     char buffer[MAX_PATH];
     char monitor_id_string[16];
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (!(monitor = calloc( 1, sizeof(*monitor) ))) return;
@@ -2222,7 +2222,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     TRACE( "current %s, host_modes_count %u, host_modes %p, param %p\n", debugstr_devmodew( current ),
            host_modes_count, host_modes, param );
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (emulate_modeset)
@@ -2272,6 +2272,8 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     free( virtual_modes );
 }
 
+/* Each of these needs what the one before it added, and does nothing when that is missing, because
+ * the registry could not be written. The driver, which calls them, does not learn of it. */
 static const struct gdi_device_manager device_manager =
 {
     add_gpu,
@@ -2670,7 +2672,8 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
         NtClose( hkey );
     }
 
-    if ((ret = !list_empty( &sources ) && !list_empty( &monitors )))
+    /* a thread that has been ended may have read a part only, so the next one reads all again */
+    if ((ret = !list_empty( &sources ) && !list_empty( &monitors ) && !__wine_unix_thread_killed()))
         last_query_display_time = key.LastWriteTime.QuadPart;
 
     set_winstation_monitors( FALSE );
@@ -2713,7 +2716,7 @@ static NTSTATUS default_update_display_devices( struct device_manager_ctx *ctx )
     add_gpu( NULL, &pci_id, NULL, ctx );
     add_source( "Default", source_flags, system_dpi, ctx );
 
-    assert( !list_empty( &sources ) );
+    if (list_empty( &sources )) return STATUS_UNSUCCESSFUL;
     source = LIST_ENTRY( list_tail( &sources ), struct source, entry );
 
     if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &mode ))
@@ -2772,7 +2775,7 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
     UINT modes_count;
     struct gpu *gpu;
 
-    assert( !list_empty( &gpus ) );
+    if (list_empty( &gpus )) return STATUS_UNSUCCESSFUL;
     gpu = LIST_ENTRY( list_tail( &gpus ), struct gpu, entry );
 
     if (list_empty( &sources )) physical = NULL;
@@ -2921,7 +2924,12 @@ static BOOL lock_display_devices( BOOL force )
         return TRUE;
     }
 
-    if (!force && !update_display_cache_from_registry( serial )) force = TRUE;
+    if (!force && !update_display_cache_from_registry( serial ))
+    {
+        /* the registry is fine when the server only does not answer a thread that has been ended */
+        if (__wine_unix_thread_killed()) ret = FALSE;
+        else force = TRUE;
+    }
     if (force)
     {
         if (!get_vulkan_gpus( &ctx.vulkan_gpus )) WARN( "Failed to find any Vulkan GPU\n" );
@@ -2935,7 +2943,7 @@ static BOOL lock_display_devices( BOOL force )
 
     if (!ret)
     {
-        ERR( "Failed to read display config.\n" );
+        if (!__wine_unix_thread_killed()) ERR( "Failed to read display config.\n" );
         unix_mutex_unlock( &display_lock );
     }
     return ret;
