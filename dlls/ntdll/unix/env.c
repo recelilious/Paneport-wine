@@ -4,6 +4,7 @@
  * Copyright 1996, 1998 Alexandre Julliard
  * Copyright 2003       Eric Pouech
  * Changed for Paneport on 2026-11-23, 2026-11-24 and 2026-11-25: in single-process mode, takes the standard handles from the launch, starts in the program's folder, runs the boot step in the process instead of wineboot, runs a program not at its base instead of starting it through start.exe, and ends the app through the host instead of exiting after the help of WINEDLLOVERRIDES.
+ * Changed for Paneport on 2026-12-22: keeps the process's identity, arguments and user locale in the record of the process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -64,22 +65,11 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(environ);
 
-DWORD pid = 0;
-PEB *peb = NULL;
-WOW_PEB *wow_peb = NULL;
 USHORT *uctable = NULL, *lctable = NULL;
-SIZE_T startup_info_size = 0;
-BOOL is_prefix_bootstrap = FALSE;
-ULONG session_id = 0;
 
 static const WCHAR bootstrapW[] = {'W','I','N','E','B','O','O','T','S','T','R','A','P','M','O','D','E'};
 
-int main_argc = 0;
-char **main_argv = NULL;
-WCHAR **main_wargv = NULL;
-
-static LCID user_lcid, system_lcid;
-static LANGID user_ui_language;
+static LCID default_user_lcid, system_lcid;  /* of the machine; a process may set its own user locale */
 static WCHAR *nt_build_dir;
 static WCHAR *nt_data_dir;
 
@@ -809,20 +799,35 @@ static void init_locale(void)
             if (!(p = strrchr( user_locale, '-' ))) break;
             *p = 0;
         }
-        if (locale) user_lcid = locale->idefaultlanguage;
+        if (locale) default_user_lcid = locale->idefaultlanguage;
 
         free( header );
     }
     if (!system_lcid) system_lcid = MAKELANGID( LANG_ENGLISH, SUBLANG_DEFAULT );
-    if (!user_lcid) user_lcid = system_lcid;
-    user_ui_language = user_lcid;
+    if (!default_user_lcid) default_user_lcid = system_lcid;
 
     setlocale( LC_NUMERIC, "C" );  /* FIXME: oleaut32 depends on this */
 }
 
 
 /***********************************************************************
+ *              init_process_environment
+ *
+ * What a process has of its own of the environment that init_environment read: the user's locale,
+ * which the process may change for itself.
+ */
+void init_process_environment(void)
+{
+    struct ntdll_process *process = get_process();
+
+    process->user_lcid = process->user_ui_language = default_user_lcid;
+}
+
+
+/***********************************************************************
  *              init_environment
+ *
+ * Reads the tables and the locale that every process of the Unix process shares.
  */
 void init_environment(void)
 {
@@ -1848,7 +1853,7 @@ static void init_peb( RTL_USER_PROCESS_PARAMETERS *params, BOOL debugged )
     peb->ImageSubSystem             = main_image_info.SubSystemType;
     peb->ImageSubSystemMajorVersion = main_image_info.MajorSubsystemVersion;
     peb->ImageSubSystemMinorVersion = main_image_info.MinorSubsystemVersion;
-    peb->SessionId                  = session_id;
+    peb->SessionId                  = get_process()->session_id;
 
     load_global_options( &params->ImagePathName, debugged );
 
@@ -1986,7 +1991,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
     params->Size            = size;
     params->Flags           = PROCESS_PARAMS_FLAG_NORMALIZED;
     params->wShowWindow     = 1; /* SW_SHOWNORMAL */
-    params->ProcessGroupId  = pid;
+    params->ProcessGroupId  = get_process()->pid;
 
     params->CurrentDirectory.DosPath.Buffer = (WCHAR *)(params + 1);
     wcscpy( params->CurrentDirectory.DosPath.Buffer, get_dos_path( curdir ));
@@ -2027,18 +2032,18 @@ void init_startup_info(void)
     USHORT machine;
     BOOL debugged;
 
-    if (!startup_info_size)
+    if (!get_process()->startup_info_size)
     {
         params = build_initial_params();
         init_peb( params, FALSE );
         return;
     }
 
-    info = malloc( startup_info_size );
+    info = malloc( get_process()->startup_info_size );
 
     SERVER_START_REQ( get_startup_info )
     {
-        wine_server_set_reply( req, info, startup_info_size );
+        wine_server_set_reply( req, info, get_process()->startup_info_size );
         status = wine_server_call( req );
         machine = reply->machine;
         debugged = reply->debugged;
@@ -2284,7 +2289,7 @@ NTSTATUS WINAPI NtInitializeNlsFiles( void **ptr, LCID *lcid, LARGE_INTEGER *siz
  */
 NTSTATUS WINAPI NtQueryDefaultLocale( BOOLEAN user, LCID *lcid )
 {
-    *lcid = user ? user_lcid : system_lcid;
+    *lcid = user ? get_process()->user_lcid : system_lcid;
     return STATUS_SUCCESS;
 }
 
@@ -2294,7 +2299,7 @@ NTSTATUS WINAPI NtQueryDefaultLocale( BOOLEAN user, LCID *lcid )
  */
 NTSTATUS WINAPI NtSetDefaultLocale( BOOLEAN user, LCID lcid )
 {
-    if (user) user_lcid = lcid;
+    if (user) get_process()->user_lcid = lcid;
     else system_lcid = lcid;
     return STATUS_SUCCESS;
 }
@@ -2305,7 +2310,7 @@ NTSTATUS WINAPI NtSetDefaultLocale( BOOLEAN user, LCID lcid )
  */
 NTSTATUS WINAPI NtQueryDefaultUILanguage( LANGID *lang )
 {
-    *lang = user_ui_language;
+    *lang = get_process()->user_ui_language;
     return STATUS_SUCCESS;
 }
 
@@ -2315,7 +2320,7 @@ NTSTATUS WINAPI NtQueryDefaultUILanguage( LANGID *lang )
  */
 NTSTATUS WINAPI NtSetDefaultUILanguage( LANGID lang )
 {
-    user_ui_language = lang;
+    get_process()->user_ui_language = lang;
     return STATUS_SUCCESS;
 }
 
@@ -2487,7 +2492,7 @@ PEB * WINAPI RtlGetCurrentPeb(void)
  */
 HANDLE WINAPI PsGetCurrentProcessId(void)
 {
-    return ULongToHandle( pid );
+    return ULongToHandle( get_process()->pid );
 }
 
 /**********************************************************************

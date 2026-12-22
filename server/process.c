@@ -3,6 +3,7 @@
  *
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, never sends SIGKILL, reports the end of each process to the host, and terminates processes for the host.
+ * Changed for Paneport on 2026-12-22: names a process that the host ends by the number that ntdll gave it, since the process may not have learned its id yet.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -644,6 +645,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->rawinput_mouse  = NULL;
     process->rawinput_kbd    = NULL;
     memset( &process->image_info, 0, sizeof(process->image_info) );
+    process->client          = 0;
     list_init( &process->rawinput_entry );
     list_init( &process->kernel_object );
     list_init( &process->thread_list );
@@ -904,24 +906,18 @@ static void kill_all_processes(void)
     }
 }
 
-/* terminate a process as TerminateProcess from another process does, or every process for id 0 */
-void terminate_process_from_id( process_id_t id, int exit_code )
+/* terminate a process as TerminateProcess from another process does; one that ntdll knows by its
+ * number, since it may not have learned the id yet, and does nothing when it has ended */
+void terminate_client_process( unsigned int client, int exit_code )
 {
     struct process *process;
-    struct list *ptr;
 
-    if (!id)
+    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
     {
-        while ((ptr = list_head( &process_list )))
-        {
-            process = LIST_ENTRY( ptr, struct process, entry );
-            terminate_process( process, NULL, exit_code );
-        }
-        return;
+        if (process->client != client) continue;
+        terminate_process( process, NULL, exit_code );
+        break;
     }
-    if (!(process = get_process_from_id( id ))) return;
-    terminate_process( process, NULL, exit_code );
-    release_object( process );
 }
 
 /* kill all processes being attached to a console renderer */

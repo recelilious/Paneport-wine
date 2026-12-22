@@ -6,6 +6,7 @@
  * Changed for Paneport on 2026-11-23: starts a process on a thread of the host in single-process mode, where a fatal error goes to the host's log.
  * Changed for Paneport on 2026-11-28: adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
  * Changed for Paneport on 2026-11-30: builds for iOS, without CoreServices and the main thread's run loop, and finds the Unix libraries, the server and the NLS files from the folders of a session in the framework layout.
+ * Changed for Paneport on 2026-12-22: keeps the main image and the entry points of PE ntdll in the record of the process, and does the work of the first process's start that serves every process once.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -103,17 +104,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(module);
 #define SO_DLLS_SUPPORTED
 #endif
 
-void *pDbgUiRemoteBreakin = NULL;
-void *pKiRaiseUserExceptionDispatcher = NULL;
-void *pKiUserExceptionDispatcher = NULL;
-void *pKiUserApcDispatcher = NULL;
-void *pKiUserCallbackDispatcher = NULL;
-void *pKiUserEmulationDispatcher = NULL;
-void *pLdrInitializeThunk = NULL;
-void *pRtlUserThreadStart = NULL;
-void *p__wine_ctrl_routine = NULL;
-SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = NULL;
-
 #ifdef __GNUC__
 static void fatal_error( const char *err, ... ) __attribute__((noreturn, format(printf,1,2)));
 #endif
@@ -136,8 +126,6 @@ const char *wineloader = NULL;
 const char **dll_paths = NULL;
 const char **system_dll_paths = NULL;
 const char *user_name = NULL;
-void *main_module = NULL;
-SECTION_IMAGE_INFORMATION main_image_info = { NULL };
 
 /* die on a fatal error; use only during initialization */
 static void fatal_error( const char *err, ... )
@@ -1028,7 +1016,13 @@ static NTSTATUS load_so_dll( void *args )
     return STATUS_INVALID_IMAGE_FORMAT;
 }
 
-struct _TEB * volatile *current_teb_ptr;
+static NTSTATUS unwind_builtin_dll( void *args )
+{
+    return STATUS_UNSUCCESSFUL;
+}
+
+#endif /* SO_DLLS_SUPPORTED */
+
 
 NTSTATUS unixcall_register_teb_ptr( void *args )
 {
@@ -1044,13 +1038,6 @@ NTSTATUS unixcall_get_current_teb( void *args )
     *params->teb = data ? data->teb : NULL;
     return STATUS_SUCCESS;
 }
-
-static NTSTATUS unwind_builtin_dll( void *args )
-{
-    return STATUS_UNSUCCESSFUL;
-}
-
-#endif /* SO_DLLS_SUPPORTED */
 
 
 static const unixlib_entry_t unix_call_funcs[] =
@@ -1623,6 +1610,7 @@ static const void *get_module_data_dir( HMODULE module, ULONG dir, ULONG *size )
  */
 static void load_ntdll_functions( HMODULE module )
 {
+    struct ntdll_process *process = get_process();
     void **p__wine_syscall_dispatcher;
     void **p__wine_unix_call_dispatcher;
     void **p__wine_unix_call_dispatcher_arm64ec = NULL;
@@ -1632,26 +1620,26 @@ static void load_ntdll_functions( HMODULE module )
     exports = get_module_data_dir( module, IMAGE_DIRECTORY_ENTRY_EXPORT, NULL );
     assert( exports );
 
-#define GET_FUNC(name) \
-    if (!(p##name = (void *)find_named_export( module, exports, #name ))) \
+#define GET_FUNC(ptr,name) \
+    if (!(ptr##name = (void *)find_named_export( module, exports, #name ))) \
         ERR( "%s not found\n", #name )
 
-    GET_FUNC( DbgUiRemoteBreakin );
-    GET_FUNC( KiRaiseUserExceptionDispatcher );
-    GET_FUNC( KiUserExceptionDispatcher );
-    GET_FUNC( KiUserApcDispatcher );
-    GET_FUNC( KiUserCallbackDispatcher );
-    GET_FUNC( LdrInitializeThunk );
-    GET_FUNC( LdrSystemDllInitBlock );
-    GET_FUNC( RtlUserThreadStart );
-    GET_FUNC( __wine_ctrl_routine );
-    GET_FUNC( __wine_syscall_dispatcher );
-    GET_FUNC( __wine_unix_call_dispatcher );
-    GET_FUNC( __wine_unixlib_handle );
+    GET_FUNC( process->p, DbgUiRemoteBreakin );
+    GET_FUNC( process->p, KiRaiseUserExceptionDispatcher );
+    GET_FUNC( process->p, KiUserExceptionDispatcher );
+    GET_FUNC( process->p, KiUserApcDispatcher );
+    GET_FUNC( process->p, KiUserCallbackDispatcher );
+    GET_FUNC( process->p, LdrInitializeThunk );
+    GET_FUNC( process->p, LdrSystemDllInitBlock );
+    GET_FUNC( process->p, RtlUserThreadStart );
+    GET_FUNC( process->p, __wine_ctrl_routine );
+    GET_FUNC( p, __wine_syscall_dispatcher );
+    GET_FUNC( p, __wine_unix_call_dispatcher );
+    GET_FUNC( p, __wine_unixlib_handle );
     if (is_arm64ec())
     {
-        GET_FUNC( __wine_unix_call_dispatcher_arm64ec );
-        GET_FUNC( KiUserEmulationDispatcher );
+        GET_FUNC( p, __wine_unix_call_dispatcher_arm64ec );
+        GET_FUNC( process->p, KiUserEmulationDispatcher );
     }
     *p__wine_syscall_dispatcher = __wine_syscall_dispatcher;
     *p__wine_unixlib_handle = (UINT_PTR)unix_call_funcs;
@@ -1671,6 +1659,7 @@ static void load_ntdll_functions( HMODULE module )
  */
 static void load_ntdll_wow64_functions( HMODULE module )
 {
+    SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = get_process()->pLdrSystemDllInitBlock;
     const IMAGE_EXPORT_DIRECTORY *exports;
 
     exports = get_module_data_dir( module, IMAGE_FILE_EXPORT_DIRECTORY, NULL );
@@ -1689,7 +1678,7 @@ static void load_ntdll_wow64_functions( HMODULE module )
     GET_FUNC( RtlpQueryProcessDebugInformationRemote );
 #undef GET_FUNC
 
-    p__wine_ctrl_routine = (void *)find_named_export( module, exports, "__wine_ctrl_routine" );
+    get_process()->p__wine_ctrl_routine = (void *)find_named_export( module, exports, "__wine_ctrl_routine" );
 
 #ifdef _WIN64
     {
@@ -1733,13 +1722,14 @@ ULONG_PTR redirect_arm64ec_rva( void *base, ULONG_PTR rva, const IMAGE_ARM64EC_M
  */
 static void redirect_ntdll_functions( HMODULE module )
 {
+    struct ntdll_process *process = get_process();
     const IMAGE_LOAD_CONFIG_DIRECTORY *loadcfg;
     const IMAGE_ARM64EC_METADATA *metadata;
 
     if (!(loadcfg = get_module_data_dir( module, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, NULL ))) return;
     if (!(metadata = (void *)loadcfg->CHPEMetadataPointer)) return;
 #define REDIRECT(name) \
-    p##name = get_rva( module, redirect_arm64ec_rva( module, (char *)p##name - (char *)module, metadata ))
+    process->p##name = get_rva( module, redirect_arm64ec_rva( module, (char *)process->p##name - (char *)module, metadata ))
     REDIRECT( DbgUiRemoteBreakin );
     REDIRECT( KiRaiseUserExceptionDispatcher );
     REDIRECT( KiUserExceptionDispatcher );
@@ -1920,22 +1910,39 @@ static ULONG_PTR get_image_address(void)
 }
 
 /***********************************************************************
+ *           init_system_info
+ *
+ * What a process reads of the machine and of the user's settings for every process of the Unix
+ * process, once it is connected to the server.
+ */
+static int init_system_info(void)
+{
+    init_cpu_info();
+    init_files();
+    return TRUE;
+}
+
+/***********************************************************************
  *           start_main_thread
  */
 static void start_main_thread(void)
 {
+    static struct unix_once system_once = UNIX_ONCE_INIT;
+    struct thread_data *start_data = paneport_mode ? get_thread_data() : NULL;
     struct thread_data *data = virtual_alloc_first_thread_data();
 
+    if (start_data) paneport_bind_first_thread( data, start_data );
+    init_process_environment();
     server_init_process( data );
     virtual_map_user_shared_data();
-    init_cpu_info();
-    init_files();
+    unix_once( &system_once, init_system_info );
+    init_process_cookie();
     init_startup_info();
     dbg_init();
     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
     set_load_order_app_name( main_wargv[0] );
     init_thread_stack( data->teb, 0, 0, 0 );
-    NtCreateKeyedEvent( &keyed_event, GENERIC_READ | GENERIC_WRITE, NULL, 0 );
+    NtCreateKeyedEvent( &data->process->keyed_event, GENERIC_READ | GENERIC_WRITE, NULL, 0 );
     load_ntdll();
     load_wow64_ntdll( main_image_info.Machine );
     load_apiset_dll();
@@ -2249,22 +2256,35 @@ BOOL paneport_init_paths( const struct wine_paneport_session *session )
 
 
 /***********************************************************************
+ *           init_paneport_session
+ *
+ * The part of a process's start that serves every process of the session, on the first thread of
+ * the first one. The others wait for it.
+ */
+static int init_paneport_session(void)
+{
+#ifdef RLIMIT_NOFILE
+    set_max_limit( RLIMIT_NOFILE );
+#endif
+    dbg_init_options();
+    virtual_init();
+    init_environment();
+    return TRUE;
+}
+
+
+/***********************************************************************
  *           paneport_start_process
  *
  * Paneport's single-process mode: what __wine_main does for a process, on a thread of the
  * host that stands for the process's main thread. Nothing checks the command line or execs,
  * and the host's main thread is left alone.
  */
-void paneport_start_process( int argc, char *argv[] )
+void paneport_start_process(void)
 {
-    main_argc = argc;
-    main_argv = argv;
+    static struct unix_once session_once = UNIX_ONCE_INIT;
 
-#ifdef RLIMIT_NOFILE
-    set_max_limit( RLIMIT_NOFILE );
-#endif
-    virtual_init();
-    init_environment();
+    unix_once( &session_once, init_paneport_session );
     start_main_thread();
 }
 

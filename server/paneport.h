@@ -50,6 +50,6 @@ extern void quit_main_loop(void);
 
 /* process.c */
 
-extern void terminate_process_from_id( unsigned int id, int exit_code );
+extern void terminate_client_process( unsigned int client, int exit_code );
 
 #endif  /* __WINE_SERVER_PANEPORT_H */

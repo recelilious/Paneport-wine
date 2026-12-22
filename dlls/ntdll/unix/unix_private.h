@@ -11,7 +11,7 @@
  * Changed for Paneport on 2026-12-09: declares paneport_pool_log and the pool's failure text, and counts the pages that the JIT code pool changed in place, the calls on its memory that the system refused, its image regions and the images that they had no room for.
  * Changed for Paneport on 2026-12-18: counts the flushes of the instruction cache that NtFlushInstructionCache made and the bytes that they covered.
  * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
- * Changed for Paneport on 2026-12-22: declares the record of a Windows process, and points each thread's data and TEB at its process's.
+ * Changed for Paneport on 2026-12-22: declares the record of a Windows process, which holds what upstream keeps in globals for the one process, points each thread's data and TEB at it, counts the locks that a thread holds, and declares the start and the end of the processes of single-process mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -84,32 +84,17 @@ typedef PEB64 WOW_PEB;
 static inline TEB64 *get_teb64( TEB *teb ) { return teb ? (TEB64 *)(ULONG_PTR)teb->GdiBatchCount : NULL; }
 #endif
 
-extern WOW_PEB *wow_peb;
 extern ULONG_PTR user_space_wow_limit;
-extern void *main_module;
-extern SECTION_IMAGE_INFORMATION main_image_info;
 
 static inline WOW_TEB *get_wow_teb( TEB *teb )
 {
     return teb->WowTebOffset ? (WOW_TEB *)((char *)teb + teb->WowTebOffset) : NULL;
 }
 
-static inline BOOL is_wow64(void)
-{
-    if (is_win64) return !is_machine_64bit( main_image_info.Machine ); /* 64-bit ntdll, 32-bit image */
-    else return is_machine_64bit( native_machine );  /* 32-bit ntdll, 64-bit wineserver */
-}
-
 /* check for old-style Wow64 (using a 32-bit ntdll.so) */
 static inline BOOL is_old_wow64(void)
 {
     return !is_win64 && is_machine_64bit( native_machine );
-}
-
-static inline BOOL is_arm64ec(void)
-{
-    return (current_machine == IMAGE_FILE_MACHINE_ARM64 &&
-            main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
 }
 
 static inline ULONG_PTR get_system_affinity_mask(void)
@@ -121,12 +106,106 @@ static inline ULONG_PTR get_system_affinity_mask(void)
 
 /* What ntdll's Unix side keeps for one Windows process. The other Unix libraries see the first
  * part and their own slot in it (wine/unix_process.h). A thread belongs to one process for its
- * life. */
+ * life. A member that upstream has as a global, and that a macro below gives upstream's name, has
+ * another name here, so that it can also be read from the record of a process that is not the
+ * calling thread's. */
+
+#define FD_CACHE_ENTRIES          128
+#define INPROC_SYNC_CACHE_ENTRIES 128
 
 struct ntdll_process
 {
     struct unix_process unix_process;   /* the part that every Unix library sees */
+
+    /* env.c: the process's identity, and how it was started */
+    DWORD        pid;
+    PEB         *peb_ptr;
+    WOW_PEB     *wow_peb_ptr;
+    ULONG        session_id;
+    SIZE_T       startup_info_size;
+    BOOL         prefix_bootstrap;
+    int          argc;
+    char       **argv;
+    WCHAR      **wargv;
+    LCID         user_lcid;
+    LANGID       user_ui_language;
+
+    /* loader.c: its image, and the entry points of its own copy of PE ntdll */
+    void        *module;
+    SECTION_IMAGE_INFORMATION image_info;
+    void        *pDbgUiRemoteBreakin;
+    void        *pKiRaiseUserExceptionDispatcher;
+    void        *pKiUserExceptionDispatcher;
+    void        *pKiUserApcDispatcher;
+    void        *pKiUserCallbackDispatcher;
+    void        *pKiUserEmulationDispatcher;
+    void        *pLdrInitializeThunk;
+    void        *pRtlUserThreadStart;
+    void        *p__wine_ctrl_routine;
+    SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock;
+    struct _TEB * volatile *teb_ptr;
+
+    /* loadorder.c */
+    HANDLE       dll_overrides_key;     /* the DllOverrides key of every program */
+    HANDLE       app_dll_overrides_key; /* and this program's */
+    BOOL         load_order_init_done;
+    BOOL         main_exe_loaded;
+
+    /* process.c */
+    ULONG        execute_flags;
+    UINT         process_error_mode;
+    ULONG        cookie;
+
+    /* server.c: the process's connection to the server */
+    BOOL         exiting;               /* it ends itself */
+    int          fd_socket;             /* socket to exchange file descriptors with the server */
+    pthread_mutex_t fd_mutex;           /* of the cache; NtClose holds it across a server call */
+    union fd_cache_entry *fd_cache[FD_CACHE_ENTRIES];
+
+    /* thread.c */
+    LONG         nb_threads;
+    void        *prev_thread_data;      /* of the last thread that ended, which the next one frees */
+
+    /* file.c: the directory listings, by handle */
+    pthread_mutex_t dir_mutex;
+    struct dir_data **dir_data_cache;
+    unsigned int dir_data_cache_size;
+
+    /* sync.c */
+    HANDLE       keyed_event;
+    int          inproc_fd;
+    struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
+    BOOL         timer_resolution_requested;
+
+    /* system.c */
+    EXECUTION_STATE execution_state;
+
+    /* unix_process.c, in single-process mode: its start and its end */
+    int          std_fds[3];            /* the launch's standard handles until they are wrapped */
+    char        *program_path;          /* the launch's program, as a Windows path */
+    struct thread_data *start_data;     /* of its first thread, until that has its thread data */
+    LONG         live_threads;          /* its threads that have not entered pthread_exit_wrapper */
+    pthread_mutex_t threads_mutex;
+    struct list  threads;               /* its threads that nobody has joined yet */
+    ULONG64      reaped[UNIX_PROCESS_REAP_FREE + 1]; /* the libraries that have done each step */
+    BOOL         end_seen;              /* the reaper has seen the server's report of its end */
+    ULONG64      end_time;              /* and when, in milliseconds */
+    BOOL         end_logged;            /* the reaper has said which of its threads remain */
+    BOOL         counters_logged;       /* the reaper has logged the counters of the session */
 };
+
+/* what a record holds before its process starts, beside zeroes */
+#define NTDLL_PROCESS_INIT \
+    .execute_flags = MEM_EXECUTE_OPTION_DISABLE, \
+    .cookie = 0xdeadbeef, \
+    .fd_socket = -1, \
+    .fd_mutex = PTHREAD_MUTEX_INITIALIZER, \
+    .nb_threads = 1, \
+    .dir_mutex = PTHREAD_MUTEX_INITIALIZER, \
+    .inproc_fd = -1, \
+    .execution_state = ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_USER_PRESENT, \
+    .std_fds = { -1, -1, -1 }, \
+    .threads_mutex = PTHREAD_MUTEX_INITIALIZER
 
 extern struct ntdll_process first_process;
 extern NTSTATUS init_unix_library( void *handle, NTSTATUS (*entry)(void) );
@@ -152,6 +231,9 @@ struct thread_data
     struct paneport_thread *paneport; /* Paneport: the thread's record for thread control */
     struct ntdll_process *process;  /* Paneport: the record of the thread's process */
     int          lock_depth;        /* Paneport: how many locks of the Unix libraries the thread holds */
+    struct list  thread_entry;      /* Paneport: entry in the record's list of threads to join */
+    BOOL         left;              /* Paneport: the thread entered pthread_exit_wrapper */
+    BOOL         aborted;           /* Paneport: through abort_thread, so no thread of its own joins it */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -183,6 +265,35 @@ static inline void leave_unix_lock(void)
 static inline struct ntdll_process *get_process(void)
 {
     return (struct ntdll_process *)get_unix_process();
+}
+
+/* Members of the current process's record that upstream has as globals, under upstream's names. A
+ * function that needs one on a hot path, or several of them, takes the record once instead. The
+ * other members are written out where they are used, because upstream's names are taken there. */
+#define peb                             (get_process()->peb_ptr)
+#define wow_peb                         (get_process()->wow_peb_ptr)
+#define is_prefix_bootstrap             (get_process()->prefix_bootstrap)
+#define main_argc                       (get_process()->argc)
+#define main_argv                       (get_process()->argv)
+#define main_wargv                      (get_process()->wargv)
+#define main_module                     (get_process()->module)
+#define main_image_info                 (get_process()->image_info)
+#define current_teb_ptr                 (get_process()->teb_ptr)
+#define process_cookie                  (get_process()->cookie)
+#define process_exiting                 (get_process()->exiting)
+#define fd_cache_mutex                  (get_process()->fd_mutex)
+#define inproc_device_fd                (get_process()->inproc_fd)
+
+static inline BOOL is_wow64(void)
+{
+    if (is_win64) return !is_machine_64bit( main_image_info.Machine ); /* 64-bit ntdll, 32-bit image */
+    else return is_machine_64bit( native_machine );  /* 32-bit ntdll, 64-bit wineserver */
+}
+
+static inline BOOL is_arm64ec(void)
+{
+    return (current_machine == IMAGE_FILE_MACHINE_ARM64 &&
+            main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
 }
 
 /* thread private data, stored in NtCurrentTeb()->GdiTebBatch */
@@ -239,18 +350,6 @@ static const LONG teb_offset = 0x2000;
 #define FILE_WRITE_TO_END_OF_FILE      ((LONGLONG)-1)
 #define FILE_USE_FILE_POINTER_POSITION ((LONGLONG)-2)
 
-/* callbacks to PE ntdll from the Unix side */
-extern void *pDbgUiRemoteBreakin;
-extern void *pKiRaiseUserExceptionDispatcher;
-extern void *pKiUserExceptionDispatcher;
-extern void *pKiUserApcDispatcher;
-extern void *pKiUserCallbackDispatcher;
-extern void *pKiUserEmulationDispatcher;
-extern void *pLdrInitializeThunk;
-extern void *pRtlUserThreadStart;
-extern void *p__wine_ctrl_routine;
-extern SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock;
-
 struct _FILE_FS_DEVICE_INFORMATION;
 
 extern const char wine_build[];
@@ -263,29 +362,17 @@ extern const char *wineloader;
 extern const char *user_name;
 extern const char **dll_paths;
 extern const char **system_dll_paths;
-extern PEB *peb;
-extern DWORD pid;
 extern USHORT *uctable;
 extern USHORT *lctable;
-extern SIZE_T startup_info_size;
-extern BOOL is_prefix_bootstrap;
-extern ULONG session_id;
-extern int main_argc;
-extern char **main_argv;
-extern WCHAR **main_wargv;
 extern const WCHAR system_dir[];
 extern unsigned int supported_machines_count;
 extern USHORT supported_machines[8];
-extern BOOL process_exiting;
-extern HANDLE keyed_event;
-extern int inproc_device_fd;
 extern timeout_t server_start_time;
 extern sigset_t server_block_set;
-extern pthread_mutex_t fd_cache_mutex;
 extern struct _KUSER_SHARED_DATA *user_shared_data;
-extern ULONG process_cookie;
 
 extern void init_environment(void);
+extern void init_process_environment(void);
 extern void init_startup_info(void);
 extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_flags,
                                   const RTL_USER_PROCESS_PARAMETERS *params,
@@ -370,10 +457,14 @@ extern ULONG64 paneport_physical_memory;
 extern ULONG64 paneport_available_memory(void);
 extern BOOL paneport_tier_map( void *base, size_t size, int unix_prot );
 extern void paneport_tier_unmap( void *base, size_t size );
-extern int paneport_server_socket;
 extern unsigned int paneport_umask;
 extern void DECLSPEC_NORETURN paneport_fatal( const char *text );
+extern void paneport_log( int level, const char *format, ... ) __attribute__((format(printf,2,3)));
 extern void paneport_pool_log( BOOL error, const char *format, ... ) __attribute__((format(printf,2,3)));
+extern void paneport_log_counters(void);
+extern BOOL paneport_has_server(void);
+extern BOOL paneport_connect_server( int fd, unsigned int client );
+extern BOOL paneport_terminate_process( unsigned int client, unsigned int exit_code );
 extern void paneport_init_thread( struct thread_data *data, int unix_tid );
 extern void paneport_exit_thread( struct thread_data *data );
 extern struct paneport_save_area *paneport_take_area( struct thread_data *data, ULONG64 *pc, ULONG64 *sp,
@@ -384,17 +475,37 @@ extern BOOL paneport_enter_slowpath( struct thread_data *data );
 extern BOOL paneport_take_slowpath( struct thread_data *data );
 extern BOOL paneport_fault_at_entry( struct thread_data *data, ULONG64 pc );
 extern void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULONG64 sp, ULONG64 pc );
+extern void paneport_boot(void);
+struct wine_paneport_session;
+extern BOOL paneport_init_paths( const struct wine_paneport_session *session );
+extern void paneport_start_process(void);
+extern char *paneport_server_library_path(void);
+extern char *paneport_nls_dir(void);
+
+/* unix_process.c: the processes of single-process mode, their start and their end */
+
+/* the drive letter that a launch maps to its program's folder */
+#define PANEPORT_PROGRAM_DRIVE 'd'
+
+extern void init_thread_data_key(void);
+extern void paneport_bind_first_thread( struct thread_data *data, struct thread_data *start );
 extern void paneport_get_std_fds( int fds[3] );
 extern void paneport_close_std_fds(void);
 extern WCHAR *paneport_initial_directory(void);
 extern void paneport_process_started(void);
-extern void paneport_boot(void);
-struct wine_paneport_session;
-extern BOOL paneport_init_paths( const struct wine_paneport_session *session );
-extern void paneport_start_process( int argc, char *argv[] );
-extern char *paneport_server_library_path(void);
-extern char *paneport_nls_dir(void);
-extern void paneport_close_process_fds(void);
+extern void paneport_add_thread( struct thread_data *data );
+extern void paneport_remove_thread( struct thread_data *data );
+extern BOOL paneport_claim_thread( struct thread_data *data );
+extern void paneport_thread_left( struct thread_data *data );
+extern void paneport_process_ended( unsigned int client, unsigned int id, unsigned int exit_code );
+extern void paneport_server_ended(void);
+extern void paneport_wake_reaper(void);
+extern int paneport_start_reaper(void);
+
+/* the parts of a process's record that go with it, once its last thread has left */
+extern void file_reap_process( struct ntdll_process *process );
+extern void sync_reap_process( struct ntdll_process *process );
+extern void server_reap_process( struct ntdll_process *process );
 
 /* virtual.c: the JIT code pool of Paneport's host */
 
@@ -571,6 +682,7 @@ extern NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MA
 extern NTSTATUS get_device_info( int fd, struct _FILE_FS_DEVICE_INFORMATION *info );
 extern void init_files(void);
 extern void init_cpu_info(void);
+extern void init_process_cookie(void);
 extern void init_shared_data_cpuinfo( struct _KUSER_SHARED_DATA *data );
 extern void file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
                                  IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information );
@@ -609,7 +721,6 @@ extern NTSTATUS unixcall_get_current_teb( void *args );
 extern NTSTATUS unixcall_jit_write_protect( void *args );
 extern NTSTATUS unixcall_jit_get_write_address( void *args );
 extern NTSTATUS unixcall_jit_get_code_limit( void *args );
-extern struct _TEB * volatile *current_teb_ptr;
 #ifdef _WIN64
 extern NTSTATUS wow64_wine_dbg_write( void *args );
 extern NTSTATUS wow64_wine_server_call( void *args );
@@ -619,6 +730,7 @@ extern NTSTATUS wow64_wine_spawnvp( void *args );
 #endif
 
 extern void dbg_init(void);
+extern void dbg_init_options(void);
 
 extern void close_inproc_sync( HANDLE handle );
 
@@ -696,12 +808,18 @@ static inline CLIENT_ID make_client_id( ULONG pid, ULONG tid )
 
 static inline void mutex_lock( pthread_mutex_t *mutex )
 {
-    if (!process_exiting) pthread_mutex_lock( mutex );
+    /* Upstream's exiting process takes no lock any more, because a thread that it ended may have held
+     * it. In single-process mode the lock is another process's too, and no thread ends with one. */
+    if (!paneport_mode && process_exiting) return;
+    enter_unix_lock();
+    pthread_mutex_lock( mutex );
 }
 
 static inline void mutex_unlock( pthread_mutex_t *mutex )
 {
-    if (!process_exiting) pthread_mutex_unlock( mutex );
+    if (!paneport_mode && process_exiting) return;
+    pthread_mutex_unlock( mutex );
+    leave_unix_lock();
 }
 
 static inline struct async_data server_async( HANDLE handle, struct async_fileio *user, HANDLE event,

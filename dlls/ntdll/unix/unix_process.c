@@ -27,9 +27,18 @@
 #include "config.h"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -37,10 +46,18 @@
 #include "winternl.h"
 #include "unix_private.h"
 #include "wine/list.h"
+#include "wine/paneport.h"
+#include "wine/unix_paneport.h"
 
 /* The record of the one Windows process outside of single-process mode, and of the code that runs
- * before the first thread has its data, such as the parsing of the command line. */
-struct ntdll_process first_process = { { 1 } };
+ * before the first thread has its data, such as the parsing of the command line. In single-process
+ * mode it is the session's own: a thread that belongs to no process works for all of them. */
+struct ntdll_process first_process =
+{
+    .unix_process.slot = 0,
+    .threads = LIST_INIT( first_process.threads ),
+    NTDLL_PROCESS_INIT
+};
 
 /* set once thread_data_key exists: a key that nobody made may name another library's data */
 BOOL thread_data_key_valid;
@@ -149,4 +166,885 @@ NTSTATUS init_unix_library( void *handle, NTSTATUS (*entry)(void) )
     }
     unix_mutex_unlock( &unix_library_mutex );
     return status;
+}
+
+
+/* The processes of single-process mode, where every Windows process is a group of threads of the
+ * host's process. The table has a slot for each. A slot keeps what the host may ask of a process
+ * after its end, until another process needs the slot. The first slot is the session's own record,
+ * which a thread that belongs to no process gets.
+ *
+ * A process has two ends. The first is the server's, which Windows programs see: its last thread is
+ * gone for the server, and the server reports the end with the exit code. The second is ours: its
+ * last thread has left its stack, which is memory of the process. What upstream leaves to the
+ * kernel at the end of a Unix process, the reaper does then: a thread of the session that belongs
+ * to no process, takes no part in anything else, and ends no thread. */
+struct process_slot
+{
+    struct ntdll_process *process;   /* the record, or NULL once nothing is left of the process */
+    LONG64                handle;    /* the host's handle of the process, or 0 when it launched none */
+    LONG                  client;    /* the number under which the server reports its end */
+    LONG                  state;     /* its WINE_PANEPORT_PROCESS_ state, or 0 before the server has it */
+    LONG                  exit_code; /* once the state is _EXITED */
+    unsigned int          reaped;    /* counts the processes that were reaped, to tell the oldest */
+};
+
+static struct process_slot process_slots[64] = { { &first_process } };
+
+C_ASSERT( ARRAY_SIZE(process_slots) == 8 * sizeof(((struct unix_library *)0)->processes) );
+
+/* Held to change what slot belongs to which process. Those who only read a slot take no lock: the
+ * host may ask for a process while it holds a lock of its own, and the server's thread waits for no
+ * lock that a thread of a program may hold. */
+static pthread_mutex_t process_slots_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int reaper_pipe[2] = { -1, -1 };  /* a byte in it wakes the reaper */
+static LONG server_gone;                 /* the server's thread has left its main loop */
+
+/* How often the reaper looks at a process that is ending, when it says which threads of one remain,
+ * and how long it waits for what remains once the server is gone, in milliseconds. */
+#define REAPER_TICK      250
+#define REAPER_PATIENCE  5000
+#define REAPER_LAST_WAIT 2000
+
+/* The stack size of a process's first thread. The stack carries only the process's start-up
+ * code: signal_start_thread then switches to the kernel stack in the thread's data. 8 MiB, the
+ * size of a main thread's stack, gives that code the room that it has upstream on Linux. */
+#define PANEPORT_FIRST_STACK_SIZE (8 * 1024 * 1024)
+
+
+/***********************************************************************
+ *           get_milliseconds
+ */
+static ULONG64 get_milliseconds(void)
+{
+    struct timespec now;
+
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    return (ULONG64)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+
+/***********************************************************************
+ *           get_process_slot
+ */
+static struct process_slot *get_process_slot( const struct ntdll_process *process )
+{
+    return &process_slots[process->unix_process.slot];
+}
+
+
+/***********************************************************************
+ *           alloc_process
+ *
+ * Makes the record of a new process, in a slot that no process has, or else in the slot of the
+ * process that was reaped first.
+ */
+static struct ntdll_process *alloc_process( ULONG64 handle )
+{
+    static LONG last_client;
+    struct process_slot *slot, *found = NULL;
+    struct ntdll_process *process;
+
+    if (!(process = malloc( sizeof(*process) ))) return NULL;
+    *process = (struct ntdll_process){ NTDLL_PROCESS_INIT };
+    pthread_mutex_init( &process->fd_mutex, NULL );
+    pthread_mutex_init( &process->dir_mutex, NULL );
+    pthread_mutex_init( &process->threads_mutex, NULL );
+    list_init( &process->threads );
+
+    mutex_lock( &process_slots_mutex );
+    for (slot = process_slots + 1; slot < process_slots + ARRAY_SIZE(process_slots); slot++)
+    {
+        if (slot->process) continue;
+        if (!found || !slot->reaped || slot->reaped < found->reaped) found = slot;
+        if (!slot->reaped) break;
+    }
+    if (found)
+    {
+        /* a query that is reading the slot sees that its handle has gone, and gives nothing back */
+        __atomic_store_n( &found->handle, 0, __ATOMIC_SEQ_CST );
+        InterlockedExchange( &found->state, 0 );
+        InterlockedExchange( &found->exit_code, 0 );
+        if (!++last_client) ++last_client;
+        InterlockedExchange( &found->client, last_client );
+        process->unix_process.slot = found - process_slots;
+        InterlockedExchangePointer( (void **)&found->process, process );
+        __atomic_store_n( &found->handle, handle, __ATOMIC_SEQ_CST );
+    }
+    mutex_unlock( &process_slots_mutex );
+
+    if (!found)
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "%u processes run already, and there is no room for another",
+                      (unsigned int)ARRAY_SIZE(process_slots) - 1 );
+        free( process );
+        errno = EBUSY;
+        return NULL;
+    }
+    return process;
+}
+
+
+/***********************************************************************
+ *           free_process
+ *
+ * Frees the record of a process of which nothing else is left. Its slot goes on telling its exit
+ * code, unless the server never knew the process.
+ */
+static void free_process( struct ntdll_process *process )
+{
+    static unsigned int reaped;
+    struct process_slot *slot = get_process_slot( process );
+
+    free( process->start_data );
+    free( process->program_path );
+    free( process->argv );
+    free( process->wargv );
+    mutex_lock( &process_slots_mutex );
+    if (!slot->state) __atomic_store_n( &slot->handle, 0, __ATOMIC_SEQ_CST );
+    slot->reaped = ++reaped;
+    InterlockedExchangePointer( (void **)&slot->process, NULL );
+    mutex_unlock( &process_slots_mutex );
+    pthread_mutex_destroy( &process->fd_mutex );
+    pthread_mutex_destroy( &process->dir_mutex );
+    pthread_mutex_destroy( &process->threads_mutex );
+    free( process );
+}
+
+
+/***********************************************************************
+ *           init_thread_data_key
+ *
+ * Makes the key under which each thread finds its data. The first caller is the start of the
+ * session in single-process mode, before any thread but its own needs the key, and else the start
+ * of the memory manager.
+ */
+void init_thread_data_key(void)
+{
+    if (thread_data_key_valid) return;
+    if (pthread_key_create( &thread_data_key, NULL ))
+    {
+        fprintf( stderr, "wine: failed to create the key of the thread data\n" );
+        if (paneport_mode) paneport_fatal( "the key of the thread data could not be created" );
+        exit( 1 );
+    }
+    thread_data_key_valid = TRUE;
+}
+
+
+/***********************************************************************
+ *           alloc_start_data
+ *
+ * The data of a process's first thread until it has its thread data, which lies in the process's
+ * memory: it finds its process there from its first step on. It is the first entry in the
+ * process's list of threads.
+ */
+static struct thread_data *alloc_start_data( struct ntdll_process *process )
+{
+    struct thread_data *data;
+
+    if (!(data = calloc( 1, sizeof(*data) ))) return NULL;
+    data->request_fd = data->reply_fd = data->wait_fd[0] = data->wait_fd[1] = data->alert_fd = -1;
+    data->process = process;
+    process->start_data = data;
+    process->live_threads = 1;
+    list_add_tail( &process->threads, &data->thread_entry );
+    return data;
+}
+
+
+/***********************************************************************
+ *           paneport_bind_first_thread
+ *
+ * Puts the thread data of a process's first thread, the calling one, in the place of the data
+ * with which it started.
+ */
+void paneport_bind_first_thread( struct thread_data *data, struct thread_data *start )
+{
+    struct ntdll_process *process = data->process;
+
+    data->pthread_id = start->pthread_id;
+    mutex_lock( &process->threads_mutex );
+    list_remove( &start->thread_entry );
+    list_add_tail( &process->threads, &data->thread_entry );
+    process->start_data = NULL;
+    mutex_unlock( &process->threads_mutex );
+    free( start );
+}
+
+
+/***********************************************************************
+ *           paneport_add_thread
+ *
+ * Counts a thread for its process before it is created, so that the process's memory stays until
+ * the thread has left it, however soon it does.
+ */
+void paneport_add_thread( struct thread_data *data )
+{
+    struct ntdll_process *process = data->process;
+
+    InterlockedIncrement( &process->live_threads );
+    mutex_lock( &process->threads_mutex );
+    list_add_tail( &process->threads, &data->thread_entry );
+    mutex_unlock( &process->threads_mutex );
+}
+
+
+/***********************************************************************
+ *           paneport_remove_thread
+ *
+ * Undoes paneport_add_thread for a thread that could not be created.
+ */
+void paneport_remove_thread( struct thread_data *data )
+{
+    struct ntdll_process *process = data->process;
+
+    mutex_lock( &process->threads_mutex );
+    list_remove( &data->thread_entry );
+    mutex_unlock( &process->threads_mutex );
+    InterlockedDecrement( &process->live_threads );
+}
+
+
+/***********************************************************************
+ *           paneport_claim_thread
+ *
+ * Takes a thread off its process's list for the caller, which then joins it. Returns FALSE when
+ * another has taken it.
+ */
+BOOL paneport_claim_thread( struct thread_data *data )
+{
+    struct ntdll_process *process = data->process;
+    struct thread_data *other;
+    BOOL ret = FALSE;
+
+    mutex_lock( &process->threads_mutex );
+    LIST_FOR_EACH_ENTRY( other, &process->threads, struct thread_data, thread_entry )
+    {
+        if (other != data) continue;
+        list_remove( &data->thread_entry );
+        ret = TRUE;
+        break;
+    }
+    mutex_unlock( &process->threads_mutex );
+    return ret;
+}
+
+
+/***********************************************************************
+ *           paneport_thread_left
+ *
+ * The first step of the end of the calling thread. From here on whoever joins the thread waits only
+ * for its last steps.
+ */
+void paneport_thread_left( struct thread_data *data )
+{
+    struct ntdll_process *process = data->process;
+    BOOL aborted = data->aborted;
+
+    mutex_lock( &process->threads_mutex );
+    data->left = TRUE;
+    mutex_unlock( &process->threads_mutex );
+    /* the reaper frees the record once the count is 0 and it has joined this thread */
+    if (!InterlockedDecrement( &process->live_threads ) || aborted) paneport_wake_reaper();
+}
+
+
+/***********************************************************************
+ *           join_threads
+ *
+ * Joins the threads of a process that nobody has joined yet: all of them once the last one has
+ * left, and else those that were killed, which no thread of the process joins.
+ */
+static void join_threads( struct ntdll_process *process, BOOL all )
+{
+    struct list joinable = LIST_INIT( joinable );
+    struct thread_data *data, *next;
+
+    mutex_lock( &process->threads_mutex );
+    LIST_FOR_EACH_ENTRY_SAFE( data, next, &process->threads, struct thread_data, thread_entry )
+    {
+        if (!all && !(data->left && data->aborted)) continue;
+        list_remove( &data->thread_entry );
+        list_add_tail( &joinable, &data->thread_entry );
+    }
+    mutex_unlock( &process->threads_mutex );
+
+    LIST_FOR_EACH_ENTRY_SAFE( data, next, &joinable, struct thread_data, thread_entry )
+    {
+        pthread_join( data->pthread_id, NULL );
+        /* the data of the last ones goes with the rest of the process's memory */
+        if (!all) virtual_free_thread_data( data );
+    }
+}
+
+
+/***********************************************************************
+ *           paneport_wake_reaper
+ *
+ * Any thread, a signal handler too.
+ */
+void paneport_wake_reaper(void)
+{
+    int saved_errno = errno;
+    char byte = 0;
+
+    /* a pipe that is full wakes it as well */
+    while (write( reaper_pipe[1], &byte, 1 ) == -1 && errno == EINTR) /* again */;
+    errno = saved_errno;
+}
+
+
+/***********************************************************************
+ *           run_reap_step
+ *
+ * Runs a step of a process's end in every Unix library that has not done it yet. Returns FALSE when
+ * the reaper has to come back: it waits for no lock that a thread of another process may hold.
+ */
+static BOOL run_reap_step( struct ntdll_process *process, enum unix_process_reap step )
+{
+    struct unix_library *library;
+    ULONG64 bit = 1;
+    BOOL ret = TRUE;
+
+    if (!unix_mutex_trylock( &unix_library_mutex )) return FALSE;
+    LIST_FOR_EACH_ENTRY( library, &unix_libraries, struct unix_library, entry )
+    {
+        if (!(process->reaped[step] & bit))
+        {
+            if (library->reap && !library->reap( &process->unix_process, step )) ret = FALSE;
+            else
+            {
+                process->reaped[step] |= bit;
+                if (step == UNIX_PROCESS_REAP_FREE)
+                    library->processes &= ~((ULONG64)1 << process->unix_process.slot);
+            }
+        }
+        bit <<= 1;
+    }
+    unix_mutex_unlock( &unix_library_mutex );
+    return ret;
+}
+
+
+/***********************************************************************
+ *           log_remaining_threads
+ */
+static void log_remaining_threads( struct ntdll_process *process, ULONG64 waited )
+{
+    struct thread_data *data;
+    char text[256];
+    size_t len = 0;
+
+    text[0] = 0;
+    mutex_lock( &process->threads_mutex );
+    LIST_FOR_EACH_ENTRY( data, &process->threads, struct thread_data, thread_entry )
+        if (!data->left && len < sizeof(text) - 12)
+            len += snprintf( text + len, sizeof(text) - len, " %04x", (unsigned int)data->tid );
+    mutex_unlock( &process->threads_mutex );
+    paneport_log( PP_WINE_LOG_WARNING, "process %04x: %d threads have not left %llu ms after its end:%s",
+                  (unsigned int)process->pid, (int)ReadAcquire( &process->live_threads ),
+                  (unsigned long long)waited, text );
+}
+
+
+/***********************************************************************
+ *           reap_process
+ *
+ * Takes the end of a process as far as it goes now. Returns TRUE when there is more to do later,
+ * and FALSE for a process that runs on or of which nothing is left.
+ */
+static BOOL reap_process( struct process_slot *slot, BOOL last )
+{
+    struct ntdll_process *process = slot->process;
+    BOOL ended = last || ReadAcquire( &slot->state ) == WINE_PANEPORT_PROCESS_EXITED;
+    BOOL left = !ReadAcquire( &process->live_threads );
+
+    join_threads( process, left );
+    if (!ended && !process->exiting) return FALSE;
+
+    if (ended && !process->end_seen)
+    {
+        process->end_seen = TRUE;
+        process->end_time = get_milliseconds();
+        process->reaped[UNIX_PROCESS_REAP_STOP] = 0;  /* it may have started something since its exit */
+    }
+    run_reap_step( process, UNIX_PROCESS_REAP_STOP );
+    if (!ended) return TRUE;
+    run_reap_step( process, UNIX_PROCESS_REAP_ENDED );
+
+    if (!left)
+    {
+        ULONG64 waited = get_milliseconds() - process->end_time;
+
+        if (waited >= REAPER_PATIENCE && !process->end_logged)
+        {
+            log_remaining_threads( process, waited );
+            process->end_logged = TRUE;
+        }
+        return TRUE;
+    }
+
+    if (!process->counters_logged)
+    {
+        paneport_log_counters();
+        process->counters_logged = TRUE;
+    }
+    if (!run_reap_step( process, UNIX_PROCESS_REAP_STOP ) ||
+        !run_reap_step( process, UNIX_PROCESS_REAP_ENDED ) ||
+        !run_reap_step( process, UNIX_PROCESS_REAP_FREE )) return TRUE;
+    /* the memory goes a part at a time, so that the threads of the others wait for one part at most */
+    while (virtual_reap_process( process, 64 )) /* again */;
+    file_reap_process( process );
+    sync_reap_process( process );
+    server_reap_process( process );
+    free_process( process );
+    return FALSE;
+}
+
+
+/***********************************************************************
+ *           reaper_main
+ */
+static void reaper_main( void *unused )
+{
+    ULONG64 last_wait = 0;
+    BOOL last, waiting;
+    unsigned int i;
+
+    for (;;)
+    {
+        struct pollfd pollfd = { .fd = reaper_pipe[0], .events = POLLIN };
+        char buffer[64];
+
+        while (read( reaper_pipe[0], buffer, sizeof(buffer) ) > 0) /* more */;
+        last = ReadAcquire( &server_gone );
+        waiting = FALSE;
+        for (i = 1; i < ARRAY_SIZE(process_slots); i++)
+        {
+            /* before the server has the process, its record is the launch's */
+            if (!ReadAcquire( &process_slots[i].state )) continue;
+            if (ReadPointerAcquire( (void *const volatile *)&process_slots[i].process ))
+                waiting |= reap_process( &process_slots[i], last );
+        }
+        if (last)
+        {
+            if (!last_wait) last_wait = get_milliseconds();
+            if (!waiting || get_milliseconds() - last_wait >= REAPER_LAST_WAIT) break;
+        }
+        poll( &pollfd, 1, waiting ? REAPER_TICK : -1 );
+    }
+
+    if (!waiting) return;
+    for (i = 1; i < ARRAY_SIZE(process_slots); i++)
+    {
+        struct ntdll_process *process = process_slots[i].process;
+
+        if (!ReadAcquire( &process_slots[i].state ) || !process || process->end_logged) continue;
+        log_remaining_threads( process, get_milliseconds() - process->end_time );
+    }
+    paneport_log_counters();
+}
+
+
+/***********************************************************************
+ *           paneport_start_reaper
+ *
+ * On the host's thread that starts the session. The host creates the thread and joins it at the
+ * session's end, after the server's.
+ */
+int paneport_start_reaper(void)
+{
+    unsigned int i;
+
+    if (pipe( reaper_pipe ) == -1) return PP_WINE_E_SYSTEM;
+    for (i = 0; i < 2; i++)
+    {
+        fcntl( reaper_pipe[i], F_SETFD, FD_CLOEXEC );
+        fcntl( reaper_pipe[i], F_SETFL, O_NONBLOCK );
+    }
+    return __wine_paneport_get_bridge()->start_thread( "wine.reaper", reaper_main, NULL );
+}
+
+
+/***********************************************************************
+ *           paneport_server_ended
+ *
+ * On the server's thread, once it has left its main loop.
+ */
+void paneport_server_ended(void)
+{
+    InterlockedExchange( &server_gone, 1 );
+    paneport_wake_reaper();
+}
+
+
+/***********************************************************************
+ *           paneport_process_ended
+ *
+ * The server's report that a process ended, on the server's thread, once for each process that it
+ * took. It takes no lock: a slot whose end is not reported yet keeps its process.
+ */
+void paneport_process_ended( unsigned int client, unsigned int id, unsigned int exit_code )
+{
+    struct process_slot *slot;
+
+    for (slot = process_slots + 1; slot < process_slots + ARRAY_SIZE(process_slots); slot++)
+    {
+        ULONG64 handle = ReadAcquire64( &slot->handle );
+
+        if (ReadAcquire( &slot->client ) != client) continue;
+        if (ReadAcquire( &slot->state ) == WINE_PANEPORT_PROCESS_EXITED) continue;
+        InterlockedExchange( &slot->exit_code, exit_code );
+        InterlockedExchange( &slot->state, WINE_PANEPORT_PROCESS_EXITED );
+        if (handle) __wine_paneport_get_bridge()->process_exited( handle, exit_code );
+        paneport_wake_reaper();
+        return;
+    }
+    paneport_log( PP_WINE_LOG_WARNING, "the server reported the end of process %04x, which nobody started", id );
+}
+
+
+/***********************************************************************
+ *           paneport_process_started
+ *
+ * On the process's first thread, once the server knows the process and before its PE side
+ * runs.
+ */
+void paneport_process_started(void)
+{
+    struct process_slot *slot = get_process_slot( get_process() );
+
+    InterlockedCompareExchange( &slot->state, WINE_PANEPORT_PROCESS_RUNNING, WINE_PANEPORT_PROCESS_STARTING );
+    if (slot->handle) __wine_paneport_get_bridge()->process_started( slot->handle );
+}
+
+
+/***********************************************************************
+ *           paneport_get_std_fds
+ *
+ * The descriptors of the process's standard handles, which get_initial_console wraps.
+ */
+void paneport_get_std_fds( int fds[3] )
+{
+    memcpy( fds, get_process()->std_fds, 3 * sizeof(*fds) );
+}
+
+
+/***********************************************************************
+ *           close_std_fds
+ */
+static void close_std_fds( struct ntdll_process *process )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(process->std_fds); i++)
+    {
+        if (process->std_fds[i] != -1) close( process->std_fds[i] );
+        process->std_fds[i] = -1;
+    }
+}
+
+
+/***********************************************************************
+ *           paneport_close_std_fds
+ *
+ * Closes the launch's copies once the server holds its own.
+ */
+void paneport_close_std_fds(void)
+{
+    close_std_fds( get_process() );
+}
+
+
+/***********************************************************************
+ *           paneport_initial_directory
+ *
+ * The process's first current folder, as an NT path with a final backslash: its program's
+ * folder, as a launcher would choose it.
+ */
+WCHAR *paneport_initial_directory(void)
+{
+    const char *end, *program_path = get_process()->program_path;
+    WCHAR *ret;
+    size_t len;
+    DWORD count;
+
+    if (!program_path || !(end = strrchr( program_path, '\\' ))) return NULL;
+    len = end - program_path + 1;
+    if (!(ret = malloc( (len + 5) * sizeof(WCHAR) ))) return NULL;
+    ascii_to_unicode( ret, "\\??\\", 4 );
+    /* a character of more than one byte gives one WCHAR, or two, but never more than its bytes */
+    count = ntdll_umbstowcs( program_path, len, ret + 4, len );
+    ret[count + 4] = 0;
+    return ret;
+}
+
+
+/***********************************************************************
+ *           process_main
+ *
+ * The body of a process's first thread.
+ */
+static void *process_main( void *arg )
+{
+    struct thread_data *data = arg;
+
+    data->pthread_id = pthread_self();
+    if (pthread_setspecific( thread_data_key, data ))
+        paneport_fatal( "the first thread of a process could not keep its data" );
+    paneport_start_process();
+    return NULL;
+}
+
+
+/***********************************************************************
+ *           duplicate_std_fd
+ */
+static int duplicate_std_fd( int fd, int flags )
+{
+    if (fd < 0) return open( "/dev/null", flags | O_CLOEXEC );
+    return fcntl( fd, F_DUPFD_CLOEXEC, 3 );
+}
+
+
+/***********************************************************************
+ *           set_program_drive
+ *
+ * Maps the drive of the launches to a program's folder. The prefix has one such drive, so the
+ * programs that run at the same time have to come from one folder.
+ */
+static BOOL set_program_drive( const char *folder )
+{
+    char link[] = "dosdevices/?:", target[2048];
+    struct process_slot *slot;
+    unsigned int others = 0;
+    BOOL ret = FALSE;
+    int config_fd;
+    ssize_t len;
+
+    link[11] = PANEPORT_PROGRAM_DRIVE;
+    if ((config_fd = open( config_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return FALSE;
+    mutex_lock( &process_slots_mutex );
+    len = readlinkat( config_fd, link, target, sizeof(target) );
+    if (len == strlen( folder ) && !memcmp( target, folder, len )) ret = TRUE;
+    else
+    {
+        for (slot = process_slots + 1; slot < process_slots + ARRAY_SIZE(process_slots); slot++)
+            if (slot->handle && ReadAcquire( &slot->state ) &&
+                ReadAcquire( &slot->state ) != WINE_PANEPORT_PROCESS_EXITED) others++;
+        if (others) errno = EBUSY;
+        else
+        {
+            unlinkat( config_fd, link, 0 );
+            ret = !symlinkat( folder, config_fd, link );
+        }
+    }
+    mutex_unlock( &process_slots_mutex );
+    close( config_fd );
+    return ret;
+}
+
+
+/***********************************************************************
+ *           make_program_path
+ *
+ * The program as a Windows path: on the launches' drive when the launch names a folder.
+ */
+static char *make_program_path( const struct wine_paneport_launch *launch )
+{
+    char *ret, *p;
+
+    if (!launch->program_folder) return strdup( launch->program );
+    if (!set_program_drive( launch->program_folder )) return NULL;
+    if (!(ret = malloc( strlen( launch->program ) + 4 ))) return NULL;
+    sprintf( ret, "%c:\\%s", PANEPORT_PROGRAM_DRIVE - 'a' + 'A', launch->program );
+    for (p = ret; *p; p++) if (*p == '/') *p = '\\';
+    return ret;
+}
+
+
+/***********************************************************************
+ *           make_argv
+ *
+ * The arguments of the Wine loader for a program, in one block of memory.
+ */
+static char **make_argv( const char *program, const char *arguments, int *argc )
+{
+    size_t size = strlen( wineloader ) + 1 + strlen( program ) + 1;
+    int count = 2, i = 0;
+    const char *arg;
+    char **argv, *p;
+
+    if (arguments)
+        for (arg = arguments; *arg; arg += strlen( arg ) + 1, count++) size += strlen( arg ) + 1;
+    if (!(argv = malloc( (count + 1) * sizeof(*argv) + size ))) return NULL;
+    p = (char *)(argv + count + 1);
+    argv[i++] = p;
+    p = stpcpy( p, wineloader ) + 1;
+    argv[i++] = p;
+    p = stpcpy( p, program ) + 1;
+    if (arguments)
+    {
+        for (arg = arguments; *arg; arg += strlen( arg ) + 1)
+        {
+            argv[i++] = p;
+            p = stpcpy( p, arg ) + 1;
+        }
+    }
+    argv[i] = NULL;
+    *argc = count;
+    return argv;
+}
+
+
+/***********************************************************************
+ *           connect_process
+ *
+ * Connects a new process to the server, which reports its end from now on, whether it starts or
+ * not.
+ */
+static BOOL connect_process( struct ntdll_process *process )
+{
+    struct process_slot *slot = get_process_slot( process );
+    int sockets[2];
+
+    if (socketpair( AF_UNIX, SOCK_STREAM, 0, sockets ) == -1) return FALSE;
+    fcntl( sockets[0], F_SETFD, FD_CLOEXEC );
+    fcntl( sockets[1], F_SETFD, FD_CLOEXEC );
+    process->fd_socket = sockets[0];
+    if (!paneport_connect_server( sockets[1], slot->client ))
+    {
+        close( sockets[1] );
+        errno = ECONNREFUSED;
+        return FALSE;
+    }
+    /* a stop may already have ended the process */
+    InterlockedCompareExchange( &slot->state, WINE_PANEPORT_PROCESS_STARTING, 0 );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           get_launch_error
+ *
+ * The bridge's code for the error that kept a launch from its start.
+ */
+static int32_t get_launch_error(void)
+{
+    if (errno == EBUSY) return PP_WINE_E_BUSY;
+    if (errno == ENOMEM) return PP_WINE_E_OUT_OF_MEMORY;
+    return PP_WINE_E_SYSTEM;
+}
+
+
+/***********************************************************************
+ *           __wine_paneport_process_launch
+ */
+DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_paneport_launch *launch )
+{
+    struct ntdll_process *process;
+    struct thread_data *data;
+    pthread_attr_t attr;
+    pthread_t thread;
+    BOOL created;
+    int fd;
+
+    if (!launch || launch->struct_size < sizeof(*launch) || !launch->process ||
+        !launch->program || !launch->program[0] ||
+        (launch->program_folder && launch->program_folder[0] != '/'))
+        return PP_WINE_E_INVALID_ARGUMENT;
+    if (!paneport_has_server()) return PP_WINE_E_SYSTEM;
+
+    if (!(process = alloc_process( launch->process ))) return get_launch_error();
+    if ((process->std_fds[0] = duplicate_std_fd( launch->stdin_fd, O_RDONLY )) == -1 ||
+        (process->std_fds[1] = duplicate_std_fd( launch->stdout_fd, O_WRONLY )) == -1 ||
+        (process->std_fds[2] = duplicate_std_fd( launch->stderr_fd, O_WRONLY )) == -1 ||
+        !(process->program_path = make_program_path( launch )) ||
+        !(process->argv = make_argv( process->program_path, launch->arguments, &process->argc )) ||
+        !(data = alloc_start_data( process )) ||
+        !connect_process( process ))
+    {
+        int32_t ret = get_launch_error();
+
+        paneport_log( PP_WINE_LOG_ERROR, "the launch could not be prepared (%s)", strerror( errno ));
+        close_std_fds( process );
+        if (process->fd_socket != -1) close( process->fd_socket );
+        free_process( process );
+        return ret;
+    }
+
+    /* the reaper joins the thread, and frees the record once the process has ended */
+    fd = process->fd_socket;
+    pthread_attr_init( &attr );
+    pthread_attr_setstacksize( &attr, PANEPORT_FIRST_STACK_SIZE );
+    created = !pthread_create( &thread, &attr, process_main, data );
+    pthread_attr_destroy( &attr );
+    if (created) return PP_WINE_OK;
+
+    /* the host waits for its pipes to close, and the server for the client to hang up, which is the
+     * last thing here: it reports the process's end then, and the reaper frees the record */
+    paneport_log( PP_WINE_LOG_ERROR, "the process's thread could not be created" );
+    close_std_fds( process );
+    process->fd_socket = -1;
+    paneport_remove_thread( data );
+    close( fd );
+    return PP_WINE_E_SYSTEM;
+}
+
+
+/***********************************************************************
+ *           find_launched_process
+ *
+ * The slot of a process that the host launched. The caller reads the slot and then checks the
+ * handle again.
+ */
+static struct process_slot *find_launched_process( ULONG64 handle )
+{
+    struct process_slot *slot;
+
+    if (handle)
+        for (slot = process_slots + 1; slot < process_slots + ARRAY_SIZE(process_slots); slot++)
+            if (ReadAcquire64( &slot->handle ) == handle) return slot;
+    return NULL;
+}
+
+
+/***********************************************************************
+ *           __wine_paneport_process_terminate
+ */
+DECLSPEC_EXPORT int32_t __wine_paneport_process_terminate( uint64_t process, uint32_t exit_code )
+{
+    struct process_slot *slot = find_launched_process( process );
+    unsigned int client;
+
+    if (!slot) return PP_WINE_E_INVALID_ARGUMENT;
+    client = ReadAcquire( &slot->client );
+    if (!ReadAcquire( &slot->state ) || ReadAcquire64( &slot->handle ) != process) return PP_WINE_E_INVALID_ARGUMENT;
+    return paneport_terminate_process( client, exit_code ) ? PP_WINE_OK : PP_WINE_E_SYSTEM;
+}
+
+
+/***********************************************************************
+ *           __wine_paneport_process_query
+ *
+ * Reads the state that the reports of the bridge set, without a lock, since the host may hold
+ * one of its own: a slot that is given to another process loses its handle first, and the exit code
+ * is set before _EXITED.
+ */
+DECLSPEC_EXPORT int32_t __wine_paneport_process_query( uint64_t process,
+                                                       struct wine_paneport_process_state *state )
+{
+    struct process_slot *slot;
+    LONG current, exit_code;
+
+    if (!state || state->struct_size < sizeof(*state)) return PP_WINE_E_INVALID_ARGUMENT;
+    if (!(slot = find_launched_process( process ))) return PP_WINE_E_INVALID_ARGUMENT;
+    current = ReadAcquire( &slot->state );
+    exit_code = ReadAcquire( &slot->exit_code );
+    if (!current || ReadAcquire64( &slot->handle ) != process) return PP_WINE_E_INVALID_ARGUMENT;
+    state->state = current;
+    state->exit_code = current == WINE_PANEPORT_PROCESS_EXITED ? exit_code : 0;
+    return PP_WINE_OK;
 }

@@ -2,6 +2,7 @@
  * Wine server processes
  *
  * Copyright (C) 1999 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the number that ntdll gave a process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -90,6 +91,7 @@ struct process
     struct list          rawinput_entry;  /* entry in the rawinput process list */
     struct list          kernel_object;   /* list of kernel object pointers */
     struct pe_image_info image_info;      /* main exe image info */
+    unsigned int         client;          /* Paneport: the number that ntdll gave the process, or 0 */
 };
 
 /* process functions */

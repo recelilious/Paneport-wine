@@ -543,7 +543,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
 
     /* now modify the sigcontext to return to the raise function */
     SP_sig(sigcontext) = (DWORD)stack;
-    PC_sig(sigcontext) = (DWORD)pKiUserExceptionDispatcher;
+    PC_sig(sigcontext) = (DWORD)get_process()->pKiUserExceptionDispatcher;
     if (PC_sig(sigcontext) & 1) CPSR_sig(sigcontext) |= 0x20;
     else CPSR_sig(sigcontext) &= ~0x20;
 }
@@ -582,7 +582,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     stack->alertable = TRUE;
 
     frame->sp = (DWORD)stack;
-    frame->pc = (DWORD)pKiUserApcDispatcher;
+    frame->pc = (DWORD)get_process()->pKiUserApcDispatcher;
     frame->restore_flags |= CONTEXT_CONTROL;
     return status;
 }
@@ -596,7 +596,7 @@ void call_raise_user_exception_dispatcher( struct thread_data *data )
     struct syscall_frame *frame = get_syscall_frame( data );
 
     frame->sp += 16;
-    frame->pc = (DWORD)pKiRaiseUserExceptionDispatcher;
+    frame->pc = (DWORD)get_process()->pKiRaiseUserExceptionDispatcher;
 }
 
 
@@ -613,7 +613,7 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
     stack = (struct exc_stack_layout *)(context->Sp & ~7) - 1;
     memmove( &stack->context, context, sizeof(*context) );
     memmove( &stack->rec, rec, sizeof(*rec) );
-    frame->pc = (DWORD)pKiUserExceptionDispatcher;
+    frame->pc = (DWORD)get_process()->pKiUserExceptionDispatcher;
     frame->sp = (DWORD)stack;
     frame->restore_flags |= CONTEXT_CONTROL;
     return status;
@@ -740,7 +740,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     stack->sp   = frame->sp;
     stack->pc   = frame->pc;
     memcpy( stack->args_data, args, len );
-    return call_user_mode_callback( sp, ret_ptr, ret_len, pKiUserCallbackDispatcher, data->teb );
+    return call_user_mode_callback( sp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
 }
 
 
@@ -971,9 +971,9 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
     HANDLE handle;
 
-    if (!p__wine_ctrl_routine) return;
+    if (!get_process()->p__wine_ctrl_routine) return;
     if (!NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
-                           p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
+                           get_process()->p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
         NtClose( handle );
 }
 
@@ -1120,7 +1120,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     context.R0 = (DWORD)entry;
     context.R1 = (DWORD)arg;
     context.Sp = (DWORD)teb->Tib.StackBase;
-    context.Pc = (DWORD)pRtlUserThreadStart;
+    context.Pc = (DWORD)get_process()->pRtlUserThreadStart;
     if (context.Pc & 1) context.Cpsr |= 0x20; /* thumb mode */
     if ((ctx = get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT ))) *ctx = context;
 
@@ -1136,7 +1136,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     signal_set_full_context( ctx );
 
     frame->sp = (DWORD)ctx;
-    frame->pc = (DWORD)pLdrInitializeThunk;
+    frame->pc = (DWORD)get_process()->pLdrInitializeThunk;
     frame->r0 = (DWORD)ctx;
 
     pthread_sigmask( SIG_UNBLOCK, &server_block_set, NULL );

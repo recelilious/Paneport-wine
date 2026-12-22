@@ -7,6 +7,7 @@
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the umask that the session read before the server thread started.
  * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no vnode types and no device types of the file system.
  * Changed for Paneport on 2026-12-21: asks the lookup cache of lookup_cache.c before it reads a folder to find a name by another case.
+ * Changed for Paneport on 2026-12-22: keeps the listings of open folders in the record of the process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -245,9 +246,6 @@ static const unsigned int dir_data_buffer_initial_size = 4096;
 static const unsigned int dir_data_cache_initial_size  = 256;
 static const unsigned int dir_data_names_initial_size  = 64;
 
-static struct dir_data **dir_data_cache;
-static unsigned int dir_data_cache_size;
-
 static BOOL show_dot_files;
 static mode_t start_umask;
 
@@ -258,8 +256,6 @@ static const WCHAR unix_prefixW[] = {'\\','?','?','\\','u','n','i','x'};
 
 /* at some point we may want to allow Winelib apps to set this */
 static const BOOL is_case_sensitive = FALSE;
-
-static pthread_mutex_t dir_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* check if a given Unicode char is OK in a DOS short name */
 static inline BOOL is_invalid_dos_char( WCHAR ch )
@@ -576,6 +572,22 @@ static void free_dir_data( struct dir_data *data )
     free( data->names );
     free( data->mask.Buffer );
     free( data );
+}
+
+
+/***********************************************************************
+ *           file_reap_process
+ *
+ * Frees the directory listings of a process that has ended, in single-process mode.
+ */
+void file_reap_process( struct ntdll_process *process )
+{
+    unsigned int i;
+
+    for (i = 0; i < process->dir_data_cache_size; i++) free_dir_data( process->dir_data_cache[i] );
+    free( process->dir_data_cache );
+    process->dir_data_cache = NULL;
+    process->dir_data_cache_size = 0;
 }
 
 
@@ -2524,6 +2536,9 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
     int entry = -1, free_entries[16];
     unsigned int status;
     BOOLEAN fresh_handle;
+    struct ntdll_process *process = get_process();
+    struct dir_data **dir_data_cache = process->dir_data_cache;
+    unsigned int dir_data_cache_size = process->dir_data_cache_size;
 
     SERVER_START_REQ( get_directory_cache_entry )
     {
@@ -2556,8 +2571,8 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
 
         if (!new_cache) return STATUS_NO_MEMORY;
         memset( new_cache + dir_data_cache_size, 0, (size - dir_data_cache_size) * sizeof(*new_cache) );
-        dir_data_cache = new_cache;
-        dir_data_cache_size = size;
+        process->dir_data_cache = dir_data_cache = new_cache;
+        process->dir_data_cache_size = size;
     }
 
     fresh_handle = !dir_data_cache[entry];
@@ -2644,7 +2659,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     io->Information = 0;
     if (mask && mask->Length == 0) mask = NULL;
 
-    mutex_lock( &dir_mutex );
+    mutex_lock( &get_process()->dir_mutex );
 
     cwd = open( ".", O_RDONLY );
     if (fchdir( fd ) != -1)
@@ -2669,7 +2684,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 
     if (status != STATUS_NO_SUCH_FILE) io->Status = status;
 
-    mutex_unlock( &dir_mutex );
+    mutex_unlock( &get_process()->dir_mutex );
 
     if (needs_close) close( fd );
     if (cwd != -1) close( cwd );

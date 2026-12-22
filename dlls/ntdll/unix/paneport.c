@@ -32,9 +32,9 @@
  * Windows process as a group of threads. Nothing forks or execs, and no thread sends another a
  * signal. The host loads this library, finds the entry points of include/wine/paneport.h with
  * dlsym, and passes the table of its paneport/wine_bridge.h, through which Wine reaches the
- * host. This file holds those entry points, the start of a process on a thread of its own, the
- * boot step that takes the place of wineboot's process, and the thread control that takes the
- * place of the wineserver's SIGUSR1 and SIGQUIT.
+ * host. This file holds the entry points of a session, the boot step that takes the place of
+ * wineboot's process, and the thread control that takes the place of the wineserver's SIGUSR1 and
+ * SIGQUIT. unix_process.c has those of a process: its record, its start and its end.
  */
 
 #if 0
@@ -78,32 +78,16 @@
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
 BOOL paneport_mode = FALSE;
-int paneport_server_socket = -1;
 unsigned int paneport_umask = 022;  /* read once, before the server thread starts */
 
 static const pp_wine_bridge_t *bridge;
 static pthread_mutex_t paneport_mutex = PTHREAD_MUTEX_INITIALIZER;
 static BOOL session_started;
-static BOOL process_launched;
 static void *server_library;
+static wine_paneport_server_run_t server_lib_run;
 static wine_paneport_server_connect_t server_lib_connect;
 static wine_paneport_server_stop_t server_lib_stop;
 static wine_paneport_server_terminate_t server_lib_terminate;
-
-static uint64_t process_handle;          /* the host's handle of the session's process */
-static unsigned int process_id;          /* its Windows id, once it started */
-static LONG process_state;               /* its WINE_PANEPORT_PROCESS_ state, or 0 */
-static DWORD process_exit_code;          /* its exit code, once it ended */
-static int std_fds[3] = { -1, -1, -1 };  /* its standard handles until they are wrapped */
-static char *program_path;               /* its program, as a Windows path */
-
-/* The drive letter that the launch maps to the program's folder. */
-#define PANEPORT_PROGRAM_DRIVE 'd'
-
-/* The stack size of a process's first thread. The stack carries only the process's start-up
- * code: signal_start_thread then switches to the kernel stack in the thread's data. 8 MiB, the
- * size of a main thread's stack, gives that code the room that it has upstream on Linux. */
-#define PANEPORT_FIRST_STACK_SIZE (8 * 1024 * 1024)
 
 
 /***********************************************************************
@@ -111,8 +95,7 @@ static char *program_path;               /* its program, as a Windows path */
  *
  * Hands a line to the host's log. Never in a signal handler.
  */
-static void paneport_log( int level, const char *format, ... ) __attribute__((format(printf,2,3)));
-static void paneport_log( int level, const char *format, ... )
+void paneport_log( int level, const char *format, ... )
 {
     char buffer[1024];  /* longer than the 512 bytes at which the host cuts a line, which the pool's counter line can pass */
     va_list args;
@@ -545,21 +528,21 @@ static void log_jit_pool(void)
 
 
 /***********************************************************************
- *           server_process_ended
+ *           paneport_log_counters
  *
- * The server's report that a process ended, on the server's thread.
+ * Hands the session's counters to the host's log, once no thread of a process that ended is left
+ * and before its memory goes. The counters are the session's, so the last lines count for every
+ * process.
  */
-static void server_process_ended( unsigned int id, unsigned int exit_code )
+void paneport_log_counters(void)
 {
-    if (!process_launched || (process_id && id != process_id)) return;
+    LONG timeouts = ReadAcquire( &paneport_boundary_timeouts );
+
     log_jit_pool();
     log_memory_tier();
-    if (ReadAcquire( &paneport_boundary_timeouts ))
-        paneport_log( PP_WINE_LOG_WARNING, "thread control: %d interruptions stayed pending, since the thread never reached its user boundary",
-                      (int)ReadAcquire( &paneport_boundary_timeouts ) );
-    process_exit_code = exit_code;
-    InterlockedExchange( &process_state, WINE_PANEPORT_PROCESS_EXITED );
-    bridge->process_exited( process_handle, exit_code );
+    if (timeouts)
+        paneport_log( PP_WINE_LOG_WARNING, "thread control: %d interruptions stayed pending, since the "
+                      "thread never reached its user boundary", (int)timeouts );
 }
 
 
@@ -1127,72 +1110,6 @@ BOOL paneport_take_slowpath( struct thread_data *data )
 int paneport_set_guest_fault_handler( pp_guest_fault_handler_t handler )
 {
     return bridge->set_guest_fault_handler( handler, NULL );
-}
-
-
-/***********************************************************************
- *           paneport_get_std_fds
- *
- * The descriptors of the process's standard handles, which get_initial_console wraps.
- */
-void paneport_get_std_fds( int fds[3] )
-{
-    memcpy( fds, std_fds, sizeof(std_fds) );
-}
-
-
-/***********************************************************************
- *           paneport_close_std_fds
- *
- * Closes the launch's copies once the server holds its own.
- */
-void paneport_close_std_fds(void)
-{
-    unsigned int i;
-
-    for (i = 0; i < 3; i++)
-    {
-        if (std_fds[i] != -1) close( std_fds[i] );
-        std_fds[i] = -1;
-    }
-}
-
-
-/***********************************************************************
- *           paneport_initial_directory
- *
- * The process's first current folder, as an NT path with a final backslash: its program's
- * folder, as a launcher would choose it.
- */
-WCHAR *paneport_initial_directory(void)
-{
-    const char *end;
-    WCHAR *ret;
-    size_t len;
-    DWORD count;
-
-    if (!program_path || !(end = strrchr( program_path, '\\' ))) return NULL;
-    len = end - program_path + 1;
-    if (!(ret = malloc( (len + 5) * sizeof(WCHAR) ))) return NULL;
-    ascii_to_unicode( ret, "\\??\\", 4 );
-    /* a character of more than one byte gives one WCHAR, or two, but never more than its bytes */
-    count = ntdll_umbstowcs( program_path, len, ret + 4, len );
-    ret[count + 4] = 0;
-    return ret;
-}
-
-
-/***********************************************************************
- *           paneport_process_started
- *
- * On the process's first thread, once the server knows the process and before its PE side
- * runs.
- */
-void paneport_process_started(void)
-{
-    process_id = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
-    InterlockedCompareExchange( &process_state, WINE_PANEPORT_PROCESS_RUNNING, WINE_PANEPORT_PROCESS_STARTING );
-    bridge->process_started( process_handle );
 }
 
 
@@ -1886,13 +1803,13 @@ static void create_hardware_keys(void)
 
 
 /***********************************************************************
- *           paneport_boot
+ *           boot
  *
  * Takes the place of run_wineboot for the first process of a session: the prefix comes from a
  * template that wineboot made, and the steps of a boot that are not saved in it run here, in
  * the process, without wineboot's process or the services it starts.
  */
-void paneport_boot(void)
+static int boot(void)
 {
     static const char eventA[] = "\\KernelObjects\\__wineboot_event";
     WCHAR eventW[ARRAY_SIZE(eventA)];
@@ -1911,81 +1828,21 @@ void paneport_boot(void)
     init_unicode_string( &name, eventW );
     InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, 0, NULL );
     if (!NtCreateEvent( &event, EVENT_ALL_ACCESS, &attr, NotificationEvent, TRUE ))
-        NtSetEvent( event, NULL );  /* the handle stays open for the session */
+        NtSetEvent( event, NULL );  /* the handle stays open for the process */
+    return TRUE;
 }
 
 
 /***********************************************************************
- *           process_main
+ *           paneport_boot
  *
- * The body of a process's first thread.
+ * Runs the boot step on the first process that needs it, while the others wait for it.
  */
-static void *process_main( void *arg )
+void paneport_boot(void)
 {
-    char **argv = arg;
-    int argc = 0;
+    static struct unix_once boot_once = UNIX_ONCE_INIT;
 
-    while (argv[argc]) argc++;
-    paneport_start_process( argc, argv );
-    return NULL;
-}
-
-
-/***********************************************************************
- *           duplicate_std_fd
- */
-static int duplicate_std_fd( int fd, int flags )
-{
-    if (fd < 0) return open( "/dev/null", flags | O_CLOEXEC );
-    return fcntl( fd, F_DUPFD_CLOEXEC, 3 );
-}
-
-
-/***********************************************************************
- *           make_program_path
- *
- * The program as a Windows path: on the launch's own drive when it names a folder.
- */
-static char *make_program_path( const struct wine_paneport_launch *launch )
-{
-    char *ret, *p, link[] = "dosdevices/?:";
-    int config_fd;
-
-    if (!launch->program_folder) return strdup( launch->program );
-
-    link[11] = PANEPORT_PROGRAM_DRIVE;
-    if ((config_fd = open( config_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return NULL;
-    unlinkat( config_fd, link, 0 );
-    if (symlinkat( launch->program_folder, config_fd, link ) == -1)
-    {
-        close( config_fd );
-        return NULL;
-    }
-    close( config_fd );
-    if (!(ret = malloc( strlen( launch->program ) + 4 ))) return NULL;
-    sprintf( ret, "%c:\\%s", PANEPORT_PROGRAM_DRIVE - 'a' + 'A', launch->program );
-    for (p = ret; *p; p++) if (*p == '/') *p = '\\';
-    return ret;
-}
-
-
-/***********************************************************************
- *           make_argv
- */
-static char **make_argv( const char *program, const char *arguments )
-{
-    const char *arg;
-    char **argv;
-    int count = 2, i = 0;
-
-    if (arguments) for (arg = arguments; *arg; arg += strlen( arg ) + 1) count++;
-    if (!(argv = calloc( count + 1, sizeof(*argv) ))) return NULL;
-    argv[i++] = strdup( wineloader );
-    argv[i++] = strdup( program );
-    if (arguments) for (arg = arguments; *arg; arg += strlen( arg ) + 1) argv[i++] = strdup( arg );
-    argv[i] = NULL;
-    for (i = 0; i < count; i++) if (!argv[i]) return NULL;
-    return argv;
+    unix_once( &boot_once, boot );
 }
 
 
@@ -2034,6 +1891,48 @@ DECLSPEC_EXPORT const pp_wine_bridge_t *__wine_paneport_get_bridge(void)
 
 
 /***********************************************************************
+ *           paneport_connect_server
+ *
+ * Hands the server its end of a new process's socket pair, with the number under which it reports
+ * the process's end. Every process that it takes, it reports once.
+ */
+BOOL paneport_connect_server( int fd, unsigned int client )
+{
+    return !server_lib_connect( fd, client );
+}
+
+
+/***********************************************************************
+ *           paneport_terminate_process
+ */
+BOOL paneport_terminate_process( unsigned int client, unsigned int exit_code )
+{
+    return !server_lib_terminate( client, exit_code );
+}
+
+
+/***********************************************************************
+ *           paneport_has_server
+ */
+BOOL paneport_has_server(void)
+{
+    return !!server_lib_terminate;
+}
+
+
+/***********************************************************************
+ *           server_main
+ *
+ * The body of the server's thread.
+ */
+static void server_main( void *unused )
+{
+    server_lib_run( NULL );
+    paneport_server_ended();
+}
+
+
+/***********************************************************************
  *           __wine_paneport_session_start
  */
 DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *host_bridge,
@@ -2041,7 +1940,6 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
 {
     struct wine_paneport_server_args args;
     wine_paneport_server_init_t server_init;
-    wine_paneport_server_run_t server_run;
     char *library, *nls_dir;
     int config_fd, server_fd;
     int32_t ret;
@@ -2064,6 +1962,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
     bridge = host_bridge;
     paneport_mode = TRUE;
     pthread_mutex_unlock( &paneport_mutex );
+    init_thread_data_key();
 
 #ifdef __aarch64__
     if (!check_tsd())
@@ -2116,16 +2015,15 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         return PP_WINE_E_IO;
     }
     server_init = dlsym( server_library, WINE_PANEPORT_SERVER_INIT );
-    server_run = dlsym( server_library, WINE_PANEPORT_SERVER_RUN );
-    if (!server_init || !server_run ||
+    if (!server_init ||
+        !(server_lib_run = dlsym( server_library, WINE_PANEPORT_SERVER_RUN )) ||
+        !(server_lib_stop = dlsym( server_library, WINE_PANEPORT_SERVER_STOP )) ||
         !(server_lib_connect = dlsym( server_library, WINE_PANEPORT_SERVER_CONNECT )) ||
         !(server_lib_terminate = dlsym( server_library, WINE_PANEPORT_SERVER_TERMINATE )))
     {
         paneport_log( PP_WINE_LOG_ERROR, "the wineserver library lacks an entry point" );
         return PP_WINE_E_IO;
     }
-    server_lib_stop = dlsym( server_library, WINE_PANEPORT_SERVER_STOP );
-    if (!server_lib_stop) return PP_WINE_E_IO;
 
     nls_dir = paneport_nls_dir();
     memset( &args, 0, sizeof(args) );
@@ -2136,7 +2034,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
     args.debug_level      = 0;
     args.interrupt_thread = paneport_interrupt_thread;
     args.log              = server_log;
-    args.process_ended    = server_process_ended;
+    args.process_ended    = paneport_process_ended;
     ret = server_init( &args ) ? PP_WINE_E_SYSTEM : PP_WINE_OK;
     free( nls_dir );
     if (ret)
@@ -2144,7 +2042,13 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         paneport_log( PP_WINE_LOG_ERROR, "the wineserver could not be set up" );
         return ret;
     }
-    return bridge->start_thread( "wine.server", server_run, NULL );
+    if ((ret = bridge->start_thread( "wine.server", server_main, NULL ))) return ret;
+    if ((ret = paneport_start_reaper()))
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "the thread that ends processes could not be made" );
+        server_lib_stop();
+    }
+    return ret;
 }
 
 
@@ -2159,104 +2063,3 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_stop(void)
 }
 
 
-/***********************************************************************
- *           __wine_paneport_process_launch
- */
-DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_paneport_launch *launch )
-{
-    pthread_attr_t attr;
-    pthread_t thread;
-    char **argv;
-    int sockets[2];
-
-    if (!launch || launch->struct_size < sizeof(*launch) || !launch->program || !launch->program[0] ||
-        (launch->program_folder && launch->program_folder[0] != '/'))
-        return PP_WINE_E_INVALID_ARGUMENT;
-
-    pthread_mutex_lock( &paneport_mutex );
-    if (!server_lib_connect || process_launched)
-    {
-        pthread_mutex_unlock( &paneport_mutex );
-        return server_lib_connect ? PP_WINE_E_UNSUPPORTED : PP_WINE_E_SYSTEM;
-    }
-    process_launched = TRUE;
-    process_handle = launch->process;
-    pthread_mutex_unlock( &paneport_mutex );
-
-    if ((std_fds[0] = duplicate_std_fd( launch->stdin_fd, O_RDONLY )) == -1 ||
-        (std_fds[1] = duplicate_std_fd( launch->stdout_fd, O_WRONLY )) == -1 ||
-        (std_fds[2] = duplicate_std_fd( launch->stderr_fd, O_WRONLY )) == -1 ||
-        !(program_path = make_program_path( launch )) ||
-        !(argv = make_argv( program_path, launch->arguments )))
-    {
-        paneport_log( PP_WINE_LOG_ERROR, "the launch could not be prepared (%s)", strerror( errno ));
-        paneport_close_std_fds();
-        return PP_WINE_E_OUT_OF_MEMORY;
-    }
-
-    if (socketpair( AF_UNIX, SOCK_STREAM, 0, sockets ) == -1)
-    {
-        paneport_close_std_fds();
-        return PP_WINE_E_SYSTEM;
-    }
-    fcntl( sockets[0], F_SETFD, FD_CLOEXEC );
-    fcntl( sockets[1], F_SETFD, FD_CLOEXEC );
-    if (server_lib_connect( sockets[1] ))
-    {
-        close( sockets[0] );
-        close( sockets[1] );
-        paneport_close_std_fds();
-        paneport_log( PP_WINE_LOG_ERROR, "the wineserver has ended" );
-        return PP_WINE_E_SYSTEM;
-    }
-    paneport_server_socket = sockets[0];
-    /* the server reports the process's end from now on; a stop may already have reported it */
-    InterlockedCompareExchange( &process_state, WINE_PANEPORT_PROCESS_STARTING, 0 );
-
-    /* nothing joins the thread: it ends through pthread_exit when the process ends */
-    pthread_attr_init( &attr );
-    pthread_attr_setstacksize( &attr, PANEPORT_FIRST_STACK_SIZE );
-    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
-    if (pthread_create( &thread, &attr, process_main, argv ))
-    {
-        pthread_attr_destroy( &attr );
-        /* the host waits for its pipes to close, and the server for the client to hang up */
-        paneport_server_socket = -1;
-        close( sockets[0] );
-        paneport_close_std_fds();
-        paneport_log( PP_WINE_LOG_ERROR, "the process's thread could not be created" );
-        return PP_WINE_E_SYSTEM;
-    }
-    pthread_attr_destroy( &attr );
-    return PP_WINE_OK;
-}
-
-
-/***********************************************************************
- *           __wine_paneport_process_terminate
- */
-DECLSPEC_EXPORT int32_t __wine_paneport_process_terminate( uint64_t process, uint32_t exit_code )
-{
-    if (!server_lib_terminate || !process_launched || process != process_handle)
-        return PP_WINE_E_INVALID_ARGUMENT;
-    return server_lib_terminate( process_id, exit_code ) ? PP_WINE_E_SYSTEM : PP_WINE_OK;
-}
-
-
-/***********************************************************************
- *           __wine_paneport_process_query
- *
- * Reads the state that the reports of the bridge set, without a lock, since the host may hold
- * one of its own: process_handle is set before the state, and the exit code before _EXITED.
- */
-DECLSPEC_EXPORT int32_t __wine_paneport_process_query( uint64_t process,
-                                                       struct wine_paneport_process_state *state )
-{
-    LONG current = InterlockedCompareExchange( &process_state, 0, 0 );
-
-    if (!state || state->struct_size < sizeof(*state)) return PP_WINE_E_INVALID_ARGUMENT;
-    if (!current || process != process_handle) return PP_WINE_E_INVALID_ARGUMENT;
-    state->state = current;
-    state->exit_code = current == WINE_PANEPORT_PROCESS_EXITED ? process_exit_code : 0;
-    return PP_WINE_OK;
-}

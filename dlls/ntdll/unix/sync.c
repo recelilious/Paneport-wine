@@ -5,6 +5,7 @@
  * Copyright 1997, 1999 Alexandre Julliard
  * Copyright 1999, 2000 Juergen Schmied
  * Copyright 2003 Eric Pouech
+ * Changed for Paneport on 2026-12-22: keeps the keyed event, the cache of in-process synchronization objects and the request for a timer resolution in the record of the process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -74,8 +75,6 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 
-HANDLE keyed_event = 0;
-int inproc_device_fd = -1;
 
 static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
 {
@@ -543,10 +542,6 @@ struct inproc_sync
 };
 
 #define INPROC_SYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct inproc_sync))
-#define INPROC_SYNC_CACHE_ENTRIES     128
-
-static struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
-static struct inproc_sync inproc_sync_cache_initial_block[INPROC_SYNC_CACHE_BLOCK_SIZE];
 
 static inline unsigned int inproc_sync_handle_to_index( HANDLE handle, unsigned int *entry )
 {
@@ -563,7 +558,7 @@ static BOOL is_pseudo_handle( HANDLE handle )
 static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync *sync )
 {
     unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
-    struct inproc_sync *cache;
+    struct inproc_sync *cache, **inproc_sync_cache = get_process()->inproc_sync_cache;
     int refcount;
 
     /* don't cache pseudo-handles; waiting on them is pointless anyway */
@@ -577,14 +572,10 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync 
 
     if (!inproc_sync_cache[entry])  /* do we need to allocate a new block of entries? */
     {
-        if (!entry) inproc_sync_cache[0] = inproc_sync_cache_initial_block;
-        else
-        {
-            static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync);
-            void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
-            if (ptr == MAP_FAILED) return sync;
-            inproc_sync_cache[entry] = ptr;
-        }
+        static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync);
+        void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+        if (ptr == MAP_FAILED) return sync;
+        inproc_sync_cache[entry] = ptr;
     }
 
     cache = &inproc_sync_cache[entry][idx];
@@ -637,10 +628,33 @@ static void release_inproc_sync( struct inproc_sync *sync )
     if (!ref) close( fd );
 }
 
+/***********************************************************************
+ *           sync_reap_process
+ *
+ * Closes the synchronization objects that a process kept open when it ended, in single-process mode.
+ */
+void sync_reap_process( struct ntdll_process *process )
+{
+    unsigned int entry, idx;
+
+    for (entry = 0; entry < INPROC_SYNC_CACHE_ENTRIES; entry++)
+    {
+        struct inproc_sync *cache = process->inproc_sync_cache[entry];
+
+        if (!cache) continue;
+        for (idx = 0; idx < INPROC_SYNC_CACHE_BLOCK_SIZE; idx++)
+            if (cache[idx].refcount) close( cache[idx].fd );
+        munmap( cache, INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(*cache) );
+        process->inproc_sync_cache[entry] = NULL;
+    }
+    if (process->inproc_fd != -1) close( process->inproc_fd );
+    process->inproc_fd = -1;
+}
+
 static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
 {
     unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
-    struct inproc_sync *cache;
+    struct inproc_sync *cache, **inproc_sync_cache = get_process()->inproc_sync_cache;
 
     if (entry >= INPROC_SYNC_CACHE_ENTRIES || !inproc_sync_cache[entry]) return NULL;
 
@@ -2551,7 +2565,7 @@ NTSTATUS WINAPI NtQueryTimerResolution( ULONG *min_res, ULONG *max_res, ULONG *c
  */
 NTSTATUS WINAPI NtSetTimerResolution( ULONG res, BOOLEAN set, ULONG *current_res )
 {
-    static BOOL has_request = FALSE;
+    struct ntdll_process *process = get_process();
 
     TRACE( "(%u,%u,%p), semi-stub!\n", res, set, current_res );
 
@@ -2566,9 +2580,9 @@ NTSTATUS WINAPI NtSetTimerResolution( ULONG res, BOOLEAN set, ULONG *current_res
     /* Just keep track of whether this process requested a specific timer
      * resolution.
      */
-    if (!has_request && !set)
+    if (!process->timer_resolution_requested && !set)
         return STATUS_TIMER_RESOLUTION_NOT_SET;
-    has_request = set;
+    process->timer_resolution_requested = set;
 
     return STATUS_SUCCESS;
 }
@@ -2683,7 +2697,7 @@ NTSTATUS WINAPI NtWaitForKeyedEvent( HANDLE handle, const void *key,
 
     TRACE( "handle %p, key %p, alertable %u, timeout %s\n", handle, key, alertable, debugstr_timeout(timeout) );
 
-    if (!handle) handle = keyed_event;
+    if (!handle) handle = get_process()->keyed_event;
     if ((ULONG_PTR)key & 1) return STATUS_INVALID_PARAMETER_1;
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.keyed_event.op     = SELECT_KEYED_EVENT_WAIT;
@@ -2704,7 +2718,7 @@ NTSTATUS WINAPI NtReleaseKeyedEvent( HANDLE handle, const void *key,
 
     TRACE( "handle %p, key %p, alertable %u, timeout %s\n", handle, key, alertable, debugstr_timeout(timeout) );
 
-    if (!handle) handle = keyed_event;
+    if (!handle) handle = get_process()->keyed_event;
     if ((ULONG_PTR)key & 1) return STATUS_INVALID_PARAMETER_1;
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.keyed_event.op     = SELECT_KEYED_EVENT_RELEASE;

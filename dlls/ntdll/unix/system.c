@@ -5,6 +5,7 @@
  *
  * Changed for Paneport on 2026-11-30: builds for iOS, where IOKit's registry and power sources are not available, with the generic firmware table and no battery.
  * Changed for Paneport on 2026-12-04: in single-process mode, the performance information reports the physical memory that the host derives from the app's memory limit, and no swap.
+ * Changed for Paneport on 2026-12-22: keeps the execution state in the record of the process, reads the processor once for all processes, and draws a cookie for each.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1762,6 +1763,14 @@ void init_cpu_info(void)
     FIXME("Detecting the number of processors is not supported.\n");
 #endif
     init_cpu_model();
+}
+
+
+/******************************************************************
+ *		init_process_cookie
+ */
+void init_process_cookie(void)
+{
     get_random( &process_cookie, sizeof(process_cookie) );
 }
 
@@ -4874,10 +4883,10 @@ NTSTATUS WINAPI NtInitiatePowerAction( POWER_ACTION action, SYSTEM_POWER_STATE s
  */
 NTSTATUS WINAPI NtSetThreadExecutionState( EXECUTION_STATE new_state, EXECUTION_STATE *old_state )
 {
-    static EXECUTION_STATE current = ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_USER_PRESENT;
+    struct ntdll_process *process = get_process();
 
     WARN( "(0x%x, %p): stub, harmless.\n", new_state, old_state );
-    *old_state = current;
-    if (!(current & ES_CONTINUOUS) || (new_state & ES_CONTINUOUS)) current = new_state;
+    *old_state = process->execution_state;
+    if (!(*old_state & ES_CONTINUOUS) || (new_state & ES_CONTINUOUS)) process->execution_state = new_state;
     return STATUS_SUCCESS;
 }

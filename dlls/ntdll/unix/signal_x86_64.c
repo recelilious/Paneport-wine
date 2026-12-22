@@ -1515,7 +1515,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     }
 
     CS_sig(sigcontext)  = cs64_sel;
-    RIP_sig(sigcontext) = (ULONG_PTR)pKiUserExceptionDispatcher;
+    RIP_sig(sigcontext) = (ULONG_PTR)get_process()->pKiUserExceptionDispatcher;
     RSP_sig(sigcontext) = (ULONG_PTR)stack;
     /* clear single-step, direction, and align check flag */
     EFL_sig(sigcontext) &= ~(0x100|0x400|0x40000);
@@ -1573,7 +1573,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     stack->machine_frame.rsp = stack->context.Rsp;
     frame->rbp = stack->context.Rbp;
     frame->rsp = (ULONG64)stack;
-    frame->rip = (ULONG64)pKiUserApcDispatcher;
+    frame->rip = (ULONG64)get_process()->pKiUserApcDispatcher;
     frame->restore_flags |= CONTEXT_CONTROL;
     return status;
 }
@@ -1584,7 +1584,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
  */
 void call_raise_user_exception_dispatcher( struct thread_data *data )
 {
-    get_syscall_frame(data)->rip = (UINT64)pKiRaiseUserExceptionDispatcher;
+    get_syscall_frame(data)->rip = (UINT64)get_process()->pKiRaiseUserExceptionDispatcher;
 }
 
 
@@ -1617,7 +1617,7 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
     stack->machine_frame.rsp = stack->context.Rsp;
     frame->rbp = stack->context.Rbp;
     frame->rsp = (ULONG64)stack;
-    frame->rip = (ULONG64)pKiUserExceptionDispatcher;
+    frame->rip = (ULONG64)get_process()->pKiUserExceptionDispatcher;
     frame->restore_flags |= CONTEXT_CONTROL;
     return status;
 }
@@ -1792,7 +1792,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     stack->machine_frame.rip = frame->rip;
     stack->machine_frame.rsp = frame->rsp;
     memcpy( stack->args_data, args, len );
-    return call_user_mode_callback( rsp, ret_ptr, ret_len, pKiUserCallbackDispatcher, data->teb );
+    return call_user_mode_callback( rsp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
 }
 
 
@@ -2494,10 +2494,10 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct thread_data *data = init_handler( sigcontext );
     HANDLE handle;
 
-    if (p__wine_ctrl_routine)
+    if (get_process()->p__wine_ctrl_routine)
     {
         if (!NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
-                               p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
+                               get_process()->p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
             NtClose( handle );
     }
     leave_handler( data, sigcontext );
@@ -2922,7 +2922,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     context.Rcx    = (ULONG_PTR)entry;
     context.Rdx    = (ULONG_PTR)arg;
     context.Rsp    = (ULONG_PTR)teb->Tib.StackBase - 0x28;
-    context.Rip    = (ULONG_PTR)pRtlUserThreadStart;
+    context.Rip    = (ULONG_PTR)get_process()->pRtlUserThreadStart;
     context.SegCs  = cs64_sel;
     context.SegDs  = ds64_sel;
     context.SegEs  = ds64_sel;
@@ -2939,7 +2939,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
         wow_context->Eax = (ULONG_PTR)entry;
         wow_context->Ebx = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
         wow_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;
-        wow_context->Eip = pLdrSystemDllInitBlock->pRtlUserThreadStart;
+        wow_context->Eip = get_process()->pLdrSystemDllInitBlock->pRtlUserThreadStart;
         wow_context->SegCs = cs32_sel;
         wow_context->SegDs = ds64_sel;
         wow_context->SegEs = ds64_sel;
@@ -2964,7 +2964,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     frame->cs  = cs64_sel;
     frame->ss  = ds64_sel;
     frame->rsp = (ULONG64)ctx - 8;
-    frame->rip = (ULONG64)pLdrInitializeThunk;
+    frame->rip = (ULONG64)get_process()->pLdrInitializeThunk;
     frame->rcx = (ULONG64)ctx;
     if ((callback = instrumentation_callback))
     {

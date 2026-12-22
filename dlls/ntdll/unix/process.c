@@ -3,6 +3,7 @@
  *
  * Copyright 1996-1998 Marcus Meissner
  * Copyright 2018, 2020 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the execute flags, the error mode and the process cookie in the record of the process, and wakes the reaper when a process ends itself.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -66,6 +67,8 @@
 #include "winioctl.h"
 #include "ddk/ntddk.h"
 #include "unix_private.h"
+
+#undef peb  /* a member of the server's replies has this name; the record has the process's PEB */
 #include "wine/condrv.h"
 #include "wine/server.h"
 #include "wine/debug.h"
@@ -73,10 +76,8 @@
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
 
-static ULONG execute_flags = MEM_EXECUTE_OPTION_DISABLE;
-
-static UINT process_error_mode;
-ULONG process_cookie = 0xdeadbeef;
+#define execute_flags      (get_process()->execute_flags)
+#define process_error_mode (get_process()->process_error_mode)
 
 static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
 {
@@ -419,6 +420,8 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
     {
         if (!(pid = fork()))  /* grandchild */
         {
+            PEB *peb = get_process()->peb_ptr;
+
             if ((peb && peb->ProcessParameters &&
                  params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
                 params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
@@ -590,6 +593,8 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
         if (!(pid = fork()))  /* grandchild */
         {
             close( fd[0] );
+
+            PEB *peb = get_process()->peb_ptr;
 
             if ((peb && peb->ProcessParameters &&
                  params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
@@ -978,7 +983,11 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
     SERVER_END_REQ;
     if (self)
     {
-        if (!handle) process_exiting = TRUE;
+        if (!handle)
+        {
+            process_exiting = TRUE;
+            if (paneport_mode) paneport_wake_reaper();
+        }
         else if (process_exiting) exit_process( exit_code );
         else abort_process( exit_code );
     }
@@ -1426,7 +1435,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         len = sizeof(ULONG_PTR);
         if (size != len) return STATUS_INFO_LENGTH_MISMATCH;
         if (handle == GetCurrentProcess())
-            *(ULONG_PTR *)info = is_old_wow64() ? (ULONG_PTR)peb : (ULONG_PTR)wow_peb;
+            *(ULONG_PTR *)info = is_old_wow64() ? (ULONG_PTR)get_process()->peb_ptr : (ULONG_PTR)wow_peb;
         else
         {
             ULONG_PTR val = 0;

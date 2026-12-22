@@ -5,6 +5,7 @@
  * Changed for Paneport on 2026-11-15, 2026-11-16 and 2026-11-22: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, takes the TEB from x18 again instead of TPIDR_EL0, and keeps Wine 11.20's prologues of the syscall and Unix call dispatchers, without the request's global variables.
  * Changed for Paneport on 2026-11-23: in single-process mode, takes faults from the host's signal dispatcher and delivers thread control through SIGUSR2.
  * Changed for Paneport on 2026-11-27 and 2026-12-04: keeps the TEB in the thread's TSD and takes it from there instead of x18, checks the TSD's layout, and in single-process mode sets the syscall frame only for the SIGUSR2 of the system call return's slowpath, which raises it until it does, ends the app for a fault signal that came off the signal stack, and lets a fault signal that came at thread control's trampoline go to the faulting instruction again.
+ * Changed for Paneport on 2026-12-22: in single-process mode, installs its handlers once for all processes.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -364,7 +365,7 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
         *user_context = *context;
         user_context->ContextFlags = CONTEXT_FULL;
         SP_sig(sigcontext) = (ULONG_PTR)user_context;
-        PC_sig(sigcontext) = (ULONG_PTR)pKiUserEmulationDispatcher;
+        PC_sig(sigcontext) = (ULONG_PTR)get_process()->pKiUserEmulationDispatcher;
     }
     else
     {
@@ -815,7 +816,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     context_init_empty_xstate( &stack->context, stack->redzone );
 
     SP_sig(sigcontext) = (ULONG_PTR)stack;
-    PC_sig(sigcontext) = (ULONG_PTR)pKiUserExceptionDispatcher;
+    PC_sig(sigcontext) = (ULONG_PTR)get_process()->pKiUserExceptionDispatcher;
     REGn_sig(18, sigcontext) = (ULONG_PTR)data->teb;
 }
 
@@ -853,7 +854,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     stack->alertable = TRUE;
 
     frame->sp = (ULONG64)stack;
-    frame->pc = (ULONG64)pKiUserApcDispatcher;
+    frame->pc = (ULONG64)get_process()->pKiUserApcDispatcher;
     frame->restore_flags |= CONTEXT_CONTROL;
     syscall_frame_fixup_for_fastpath( frame );
     return status;
@@ -865,7 +866,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
  */
 void call_raise_user_exception_dispatcher( struct thread_data *data )
 {
-    get_syscall_frame(data)->pc = (UINT64)pKiRaiseUserExceptionDispatcher;
+    get_syscall_frame(data)->pc = (UINT64)get_process()->pKiRaiseUserExceptionDispatcher;
 }
 
 
@@ -884,7 +885,7 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
     memmove( &stack->rec, rec, sizeof(*rec) );
     context_init_empty_xstate( &stack->context, stack->redzone );
 
-    frame->pc = (ULONG64)pKiUserExceptionDispatcher;
+    frame->pc = (ULONG64)get_process()->pKiUserExceptionDispatcher;
     frame->sp = (ULONG64)stack;
     frame->restore_flags |= CONTEXT_CONTROL;
     syscall_frame_fixup_for_fastpath( frame );
@@ -1059,7 +1060,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     stack->sp   = frame->sp;
     stack->pc   = frame->pc;
     memcpy( stack->args_data, args, len );
-    return call_user_mode_callback( sp, ret_ptr, ret_len, pKiUserCallbackDispatcher, data->teb );
+    return call_user_mode_callback( sp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
 }
 
 
@@ -1364,9 +1365,9 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 
     HANDLE handle;
 
-    if (!p__wine_ctrl_routine) return;
+    if (!get_process()->p__wine_ctrl_routine) return;
     if (!NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
-                           p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
+                           get_process()->p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
         NtClose( handle );
 }
 
@@ -1631,7 +1632,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         user_context->ContextFlags = CONTEXT_FULL;
         NtGetContextThread( GetCurrentThread(), user_context );
         SP_sig(sigcontext) = (ULONG_PTR)user_context;
-        PC_sig(sigcontext) = (ULONG_PTR)pKiUserEmulationDispatcher;
+        PC_sig(sigcontext) = (ULONG_PTR)get_process()->pKiUserEmulationDispatcher;
     }
     else
     {
@@ -1740,6 +1741,26 @@ static uint32_t paneport_guest_fault( pp_guest_fault_t *fault, void *user_data )
 #endif
 
 
+#ifdef __APPLE__
+/**********************************************************************
+ *		init_paneport_signals
+ *
+ * The handlers of single-process mode, which serve every process: the host's dispatcher keeps the
+ * fault signals, the server sends no SIGUSR1 or SIGQUIT, and no terminal sends SIGINT.
+ */
+static int init_paneport_signals(void)
+{
+    struct sigaction sig_act;
+
+    sig_act.sa_mask = server_block_set;
+    sig_act.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    sig_act.sa_sigaction = usr2_handler;
+    return sigaction( SIGUSR2, &sig_act, &paneport_usr2_previous ) != -1 &&
+           !paneport_set_guest_fault_handler( paneport_guest_fault );
+}
+#endif
+
+
 /**********************************************************************
  *		signal_init_process
  */
@@ -1756,11 +1777,9 @@ void signal_init_process( TEB *teb )
 #ifdef __APPLE__
     if (paneport_mode)
     {
-        /* the host's dispatcher keeps the fault signals, the server sends no SIGUSR1 or
-         * SIGQUIT, and no terminal sends SIGINT */
-        sig_act.sa_sigaction = usr2_handler;
-        if (sigaction( SIGUSR2, &sig_act, &paneport_usr2_previous ) == -1 ||
-            paneport_set_guest_fault_handler( paneport_guest_fault ))
+        static struct unix_once signals_once = UNIX_ONCE_INIT;
+
+        if (!unix_once( &signals_once, init_paneport_signals ))
             paneport_fatal( "the signal handling of single-process mode could not be set up" );
         return;
     }
@@ -1888,7 +1907,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     context.X1  = (DWORD64)arg;
     context.X18 = (DWORD64)teb;
     context.Sp  = (DWORD64)teb->Tib.StackBase;
-    context.Pc  = (DWORD64)pRtlUserThreadStart;
+    context.Pc  = (DWORD64)get_process()->pRtlUserThreadStart;
 
     if ((i386_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
     {
@@ -1897,7 +1916,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
         i386_context->Eax = (ULONG_PTR)entry;
         i386_context->Ebx = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
         i386_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;
-        i386_context->Eip = pLdrSystemDllInitBlock->pRtlUserThreadStart;
+        i386_context->Eip = get_process()->pLdrSystemDllInitBlock->pRtlUserThreadStart;
         i386_context->SegCs = 0x23;
         i386_context->SegDs = 0x2b;
         i386_context->SegEs = 0x2b;
@@ -1915,7 +1934,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
         arm_context->R0 = (ULONG_PTR)entry;
         arm_context->R1 = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
         arm_context->Sp = get_wow_teb( teb )->Tib.StackBase;
-        arm_context->Pc = pLdrSystemDllInitBlock->pRtlUserThreadStart;
+        arm_context->Pc = get_process()->pLdrSystemDllInitBlock->pRtlUserThreadStart;
         if (arm_context->Pc & 1) arm_context->Cpsr |= 0x20; /* thumb mode */
     }
 
@@ -1931,7 +1950,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     signal_set_full_context( ctx );
 
     frame->sp    = (ULONG64)ctx;
-    frame->pc    = (ULONG64)pLdrInitializeThunk;
+    frame->pc    = (ULONG64)get_process()->pLdrInitializeThunk;
     frame->x[0]  = (ULONG64)ctx;
     frame->x[18] = (ULONG64)teb;
     syscall_frame_fixup_for_fastpath( frame );

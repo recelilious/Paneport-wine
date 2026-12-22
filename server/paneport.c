@@ -60,7 +60,7 @@ int paneport_mode = 0;
 enum control_op
 {
     CONTROL_CONNECT,    /* a new client process on a connected socket */
-    CONTROL_TERMINATE,  /* terminate a client process, or all of them */
+    CONTROL_TERMINATE,  /* terminate a client process */
     CONTROL_STOP        /* terminate every process and end the server */
 };
 
@@ -68,9 +68,9 @@ enum control_op
 struct control_msg
 {
     enum control_op  op;
-    int              fd;    /* CONTROL_CONNECT: the server's end of the socket pair */
-    unsigned int     id;    /* CONTROL_TERMINATE: the process id, or 0 for every process */
-    unsigned int     code;  /* CONTROL_TERMINATE: the exit code */
+    int              fd;     /* CONTROL_CONNECT: the server's end of the socket pair */
+    unsigned int     client; /* CONTROL_CONNECT and CONTROL_TERMINATE: the process's number */
+    unsigned int     code;   /* CONTROL_TERMINATE: the exit code */
 };
 
 /* what other threads may still post; it only goes up */
@@ -133,23 +133,32 @@ static void control_destroy( struct object *obj )
     if (control->fd) release_object( control->fd );
 }
 
+/* report the end of a process that never came to be: its client waits for one report as well */
+static void refuse_client( unsigned int client )
+{
+    if (server_args.process_ended) server_args.process_ended( client, 0, 1 );
+}
+
 /* accept a new client on a connected socket, as master_socket_poll_event does */
-static void accept_client( int client )
+static void accept_client( int fd, unsigned int client )
 {
     struct process *process;
+    struct thread *thread = NULL;
 
     if (!listening)  /* the counterpart of the master socket is closed */
     {
-        close( client );
+        close( fd );
+        refuse_client( client );
         return;
     }
-    fcntl( client, F_SETFL, O_NONBLOCK );
-    if ((process = create_process( client, NULL, 0, NULL, NULL, NULL, 0, NULL )))
+    fcntl( fd, F_SETFL, O_NONBLOCK );
+    if ((process = create_process( fd, NULL, 0, NULL, NULL, NULL, 0, NULL )))
     {
-        struct thread *thread = create_thread( -1, process, NULL );
-        if (thread) add_process_thread( process, thread );
+        process->client = client;
+        if ((thread = create_thread( -1, process, NULL ))) add_process_thread( process, thread );
         release_object( process );
     }
+    if (!thread) refuse_client( client );
 }
 
 /* handle the messages that other threads posted */
@@ -171,10 +180,10 @@ static void control_poll_event( struct fd *fd, int event )
         switch (msg.op)
         {
         case CONTROL_CONNECT:
-            accept_client( msg.fd );
+            accept_client( msg.fd, msg.client );
             break;
         case CONTROL_TERMINATE:
-            terminate_process_from_id( msg.id, msg.code );
+            terminate_client_process( msg.client, msg.code );
             break;
         case CONTROL_STOP:
             shutdown_master_socket();  /* what SIGINT does to the wineserver program */
@@ -208,7 +217,8 @@ int paneport_interrupt_thread( unsigned int tid, int sig )
 /* report that a process ended, once its last thread is gone */
 void paneport_process_ended( struct process *process )
 {
-    if (server_args.process_ended) server_args.process_ended( process->id, process->exit_code );
+    if (server_args.process_ended)
+        server_args.process_ended( process->client, process->id, process->exit_code );
 }
 
 /* the counterpart of closing the master socket: refuse new clients from now on */
@@ -333,7 +343,11 @@ DECLSPEC_EXPORT void __wine_paneport_server_run( void *unused )
 
     /* nobody else writes now: refuse the clients that are still on their way */
     while (read( get_unix_fd( server_control->fd ), &msg, sizeof(msg) ) == sizeof(msg))
-        if (msg.op == CONTROL_CONNECT) close( msg.fd );
+    {
+        if (msg.op != CONTROL_CONNECT) continue;
+        close( msg.fd );
+        refuse_client( msg.client );
+    }
     release_object( server_control );
     server_control = NULL;
 
@@ -342,9 +356,9 @@ DECLSPEC_EXPORT void __wine_paneport_server_run( void *unused )
 }
 
 /* hand the server its end of a new client's socket pair; any thread */
-DECLSPEC_EXPORT int __wine_paneport_server_connect( int fd )
+DECLSPEC_EXPORT int __wine_paneport_server_connect( int fd, unsigned int client )
 {
-    struct control_msg msg = { .op = CONTROL_CONNECT, .fd = fd };
+    struct control_msg msg = { .op = CONTROL_CONNECT, .fd = fd, .client = client };
     int ret;
 
     pthread_mutex_lock( &control_mutex );
@@ -353,10 +367,10 @@ DECLSPEC_EXPORT int __wine_paneport_server_connect( int fd )
     return ret;
 }
 
-/* terminate a client process, or every one for a process_id of 0; any thread */
-DECLSPEC_EXPORT int __wine_paneport_server_terminate( unsigned int process_id, unsigned int exit_code )
+/* terminate the client process that connect gave the number client; any thread */
+DECLSPEC_EXPORT int __wine_paneport_server_terminate( unsigned int client, unsigned int exit_code )
 {
-    struct control_msg msg = { .op = CONTROL_TERMINATE, .id = process_id, .code = exit_code };
+    struct control_msg msg = { .op = CONTROL_TERMINATE, .client = client, .code = exit_code };
     int ret;
 
     pthread_mutex_lock( &control_mutex );

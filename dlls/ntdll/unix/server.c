@@ -4,6 +4,7 @@
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the server socket from the launch, makes each thread one that thread control can interrupt, skips the task port and the host's main thread, reports the start, and closes a process's descriptors at its end.
  * Changed for Paneport on 2026-11-30: builds for iOS, which has no bootstrap server to send the task port to.
+ * Changed for Paneport on 2026-12-22: keeps the connection to the server and the cache of descriptors in the record of the process, which the reaper closes at the process's end in single-process mode, and sets the signals of the server's calls once.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -81,6 +82,8 @@
 #include "wine/server.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+
+#undef peb  /* a member of the server's requests has this name; the record has the process's PEB */
 #include "ddk/wdm.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(server);
@@ -98,15 +101,12 @@ static const char *server_dir;
 unsigned int supported_machines_count = 0;
 USHORT supported_machines[8] = { 0 };
 USHORT native_machine = 0;
-BOOL process_exiting = FALSE;
 
 timeout_t server_start_time = 0;  /* time of server startup */
 
 sigset_t server_block_set;  /* signals to block during server calls */
-static int fd_socket = -1;  /* socket to exchange file descriptors with the server */
 static int initial_cwd = -1;
 static pid_t server_pid;
-pthread_mutex_t fd_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* atomically exchange a 64-bit value */
 static inline LONG64 interlocked_xchg64( LONG64 *dest, LONG64 val )
@@ -691,7 +691,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             (ULONG_PTR)func == call->create_thread.func && (ULONG_PTR)arg == call->create_thread.arg)
         {
             /* FIXME: hack for debugging 32-bit process without a 64-bit ntdll */
-            if (is_old_wow64() && func == (void *)0x7ffe1000) func = pDbgUiRemoteBreakin;
+            if (is_old_wow64() && func == (void *)0x7ffe1000) func = get_process()->pDbgUiRemoteBreakin;
             attr->TotalLength = sizeof(buffer);
             attr->Attributes[0].Attribute    = PS_ATTRIBUTE_CLIENT_ID;
             attr->Attributes[0].Size         = sizeof(id);
@@ -994,7 +994,7 @@ void CDECL wine_server_send_fd( int fd )
 
     for (;;)
     {
-        if ((ret = sendmsg( fd_socket, &msghdr, 0 )) == sizeof(data)) return;
+        if ((ret = sendmsg( get_process()->fd_socket, &msghdr, 0 )) == sizeof(data)) return;
         if (ret >= 0) server_protocol_error( "partial write %d\n", ret );
         if (errno == EINTR) continue;
         if (errno == EPIPE) abort_thread(0);
@@ -1028,7 +1028,7 @@ int wine_server_receive_fd( obj_handle_t *handle )
 
     for (;;)
     {
-        if ((ret = recvmsg( fd_socket, &msghdr, MSG_CMSG_CLOEXEC )) > 0)
+        if ((ret = recvmsg( get_process()->fd_socket, &msghdr, MSG_CMSG_CLOEXEC )) > 0)
         {
             struct cmsghdr *cmsg;
             for (cmsg = CMSG_FIRSTHDR( &msghdr ); cmsg; cmsg = CMSG_NXTHDR( &msghdr, cmsg ))
@@ -1074,10 +1074,6 @@ union fd_cache_entry
 C_ASSERT( sizeof(union fd_cache_entry) == sizeof(LONG64) );
 
 #define FD_CACHE_BLOCK_SIZE  (65536 / sizeof(union fd_cache_entry))
-#define FD_CACHE_ENTRIES     128
-
-static union fd_cache_entry *fd_cache[FD_CACHE_ENTRIES];
-static union fd_cache_entry fd_cache_initial_block[FD_CACHE_BLOCK_SIZE];
 
 static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
 {
@@ -1096,7 +1092,7 @@ static BOOL add_fd_to_cache( HANDLE handle, int fd, enum server_fd_type type,
                             unsigned int access, unsigned int options )
 {
     unsigned int entry, idx = handle_to_index( handle, &entry );
-    union fd_cache_entry cache;
+    union fd_cache_entry cache, **fd_cache = get_process()->fd_cache;
 
     if (entry >= FD_CACHE_ENTRIES)
     {
@@ -1106,14 +1102,10 @@ static BOOL add_fd_to_cache( HANDLE handle, int fd, enum server_fd_type type,
 
     if (!fd_cache[entry])  /* do we need to allocate a new block of entries? */
     {
-        if (!entry) fd_cache[0] = fd_cache_initial_block;
-        else
-        {
-            void *ptr = anon_mmap_alloc( FD_CACHE_BLOCK_SIZE * sizeof(union fd_cache_entry),
-                                         PROT_READ | PROT_WRITE );
-            if (ptr == MAP_FAILED) return FALSE;
-            fd_cache[entry] = ptr;
-        }
+        void *ptr = anon_mmap_alloc( FD_CACHE_BLOCK_SIZE * sizeof(union fd_cache_entry),
+                                     PROT_READ | PROT_WRITE );
+        if (ptr == MAP_FAILED) return FALSE;
+        fd_cache[entry] = ptr;
     }
 
     /* store fd+1 so that 0 can be used as the unset value */
@@ -1134,7 +1126,7 @@ static inline NTSTATUS get_cached_fd( HANDLE handle, int *fd, enum server_fd_typ
                                       unsigned int *access, unsigned int *options )
 {
     unsigned int entry, idx = handle_to_index( handle, &entry );
-    union fd_cache_entry cache;
+    union fd_cache_entry cache, **fd_cache = get_process()->fd_cache;
 
     if (entry >= FD_CACHE_ENTRIES || !fd_cache[entry]) return STATUS_INVALID_HANDLE;
 
@@ -1158,6 +1150,7 @@ static inline NTSTATUS get_cached_fd( HANDLE handle, int *fd, enum server_fd_typ
 static int remove_fd_from_cache( HANDLE handle )
 {
     unsigned int entry, idx = handle_to_index( handle, &entry );
+    union fd_cache_entry **fd_cache = get_process()->fd_cache;
     int fd = -1;
 
     if (entry < FD_CACHE_ENTRIES && fd_cache[entry])
@@ -1621,22 +1614,23 @@ static void init_teb_data( struct thread_data *data )
  */
 void process_exit_wrapper( int status )
 {
-    close( fd_socket );
+    close( get_process()->fd_socket );
     exit( status );
 }
 
 
 /***********************************************************************
- *           paneport_close_process_fds
+ *           server_reap_process
  *
  * Paneport's single-process mode, where the host's process goes on after a Windows process:
- * closes what the process kept of the server's descriptors, its cached handles' descriptors
- * and its server socket, so that their other ends see the end, as when a process exits.
+ * closes what a process that has ended kept of the server's descriptors, its cached handles'
+ * descriptors and at last its server socket, so that their other ends see the end, as when a
+ * process exits. On the reaper, once no thread of the process is left that could use a number.
  */
-void paneport_close_process_fds(void)
+void server_reap_process( struct ntdll_process *process )
 {
+    union fd_cache_entry cache, **fd_cache = process->fd_cache;
     unsigned int entry, idx;
-    union fd_cache_entry cache;
 
     for (entry = 0; entry < FD_CACHE_ENTRIES; entry++)
     {
@@ -1646,9 +1640,39 @@ void paneport_close_process_fds(void)
             cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
             if (cache.s.type != FD_TYPE_INVALID) close( cache.s.fd - 1 );
         }
+        munmap( fd_cache[entry], FD_CACHE_BLOCK_SIZE * sizeof(union fd_cache_entry) );
+        fd_cache[entry] = NULL;
     }
-    close( fd_socket );
-    fd_socket = -1;
+    if (process->fd_socket != -1) close( process->fd_socket );
+    process->fd_socket = -1;
+}
+
+
+/***********************************************************************
+ *           init_server_signals
+ *
+ * The signals that a system call blocks, and those that the Unix process ignores.
+ */
+static int init_server_signals(void)
+{
+    struct sigaction sig_act;
+
+    sigemptyset( &server_block_set );
+    sigaddset( &server_block_set, SIGALRM );
+    sigaddset( &server_block_set, SIGIO );
+    sigaddset( &server_block_set, SIGINT );
+    sigaddset( &server_block_set, SIGHUP );
+    sigaddset( &server_block_set, SIGQUIT );
+    sigaddset( &server_block_set, SIGUSR1 );
+    sigaddset( &server_block_set, SIGUSR2 );
+    sigaddset( &server_block_set, SIGCHLD );
+
+    /* ignore SIGPIPE so that we get an EPIPE error instead  */
+    sig_act.sa_handler = SIG_IGN;
+    sig_act.sa_flags   = 0;
+    sigemptyset( &sig_act.sa_mask );
+    sigaction( SIGPIPE, &sig_act, NULL );
+    return TRUE;
 }
 
 
@@ -1664,20 +1688,20 @@ void server_init_process( struct thread_data *data )
     obj_handle_t version;
     unsigned int i;
     int ret, reply_pipe;
-    struct sigaction sig_act;
+    USHORT machines[ARRAY_SIZE(supported_machines)];
+    struct ntdll_process *process = data->process;
+    static struct unix_once signals_once = UNIX_ONCE_INIT;
 
     server_pid = -1;
     if (paneport_mode)
     {
-        /* the launch connected to the server's thread already */
-        fd_socket = paneport_server_socket;
-        paneport_server_socket = -1;
+        /* the process's creator connected it to the server's thread already */
     }
     else if (env_socket)
     {
-        fd_socket = atoi( env_socket );
-        if (fcntl( fd_socket, F_SETFD, FD_CLOEXEC ) == -1)
-            fatal_perror( "Bad server socket %d", fd_socket );
+        process->fd_socket = atoi( env_socket );
+        if (fcntl( process->fd_socket, F_SETFD, FD_CLOEXEC ) == -1)
+            fatal_perror( "Bad server socket %d", process->fd_socket );
         unsetenv( "WINESERVERSOCKET" );
     }
     else
@@ -1689,19 +1713,11 @@ void server_init_process( struct thread_data *data )
         if (arch && strcmp( arch, "win32" ) && strcmp( arch, "win64" ) && strcmp( arch, "wow64" ))
             fatal_error( "WINEARCH set to invalid value '%s', it must be win32, win64, or wow64.\n", arch );
 
-        fd_socket = server_connect();
+        process->fd_socket = server_connect();
     }
 
     /* setup the signal mask */
-    sigemptyset( &server_block_set );
-    sigaddset( &server_block_set, SIGALRM );
-    sigaddset( &server_block_set, SIGIO );
-    sigaddset( &server_block_set, SIGINT );
-    sigaddset( &server_block_set, SIGHUP );
-    sigaddset( &server_block_set, SIGQUIT );
-    sigaddset( &server_block_set, SIGUSR1 );
-    sigaddset( &server_block_set, SIGUSR2 );
-    sigaddset( &server_block_set, SIGCHLD );
+    unix_once( &signals_once, init_server_signals );
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
 
     /* receive the first thread request fd on the main socket */
@@ -1711,7 +1727,7 @@ void server_init_process( struct thread_data *data )
     /* now that we hopefully received the server_pid, disable SO_PASSCRED */
     {
         int enable = 0;
-        setsockopt( fd_socket, SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable) );
+        setsockopt( process->fd_socket, SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable) );
     }
 #endif
 
@@ -1727,12 +1743,6 @@ void server_init_process( struct thread_data *data )
     if (server_pid != -1) prctl( 0x59616d61 /* PR_SET_PTRACER */, server_pid );
 #endif
 
-    /* ignore SIGPIPE so that we get an EPIPE error instead  */
-    sig_act.sa_handler = SIG_IGN;
-    sig_act.sa_flags   = 0;
-    sigemptyset( &sig_act.sa_mask );
-    sigaction( SIGPIPE, &sig_act, NULL );
-
     reply_pipe = init_thread_pipe( data );
 
     SERVER_START_REQ( init_first_thread )
@@ -1743,16 +1753,22 @@ void server_init_process( struct thread_data *data )
         req->wait_fd     = data->wait_fd[1];
         req->debug_level = (TRACE_ON(server) != 0);
         req->page_size   = get_host_page_size();
-        wine_server_set_reply( req, supported_machines, sizeof(supported_machines) );
+        wine_server_set_reply( req, machines, sizeof(machines) );
         if (!(ret = wine_server_call( req )))
         {
             obj_handle_t handle;
-            pid               = reply->pid;
-            data->tid         = reply->tid;
-            session_id        = reply->session_id;
-            startup_info_size = reply->info_size;
-            server_start_time = reply->server_start;
-            supported_machines_count = wine_server_reply_size( reply ) / sizeof(*supported_machines);
+            process->pid               = reply->pid;
+            process->session_id        = reply->session_id;
+            process->startup_info_size = reply->info_size;
+            data->tid                  = reply->tid;
+            /* what the server tells of itself, which is the same for every process */
+            if (!__atomic_load_n( &supported_machines_count, __ATOMIC_ACQUIRE ))
+            {
+                server_start_time = reply->server_start;
+                memcpy( supported_machines, machines, wine_server_reply_size( reply ) );
+                __atomic_store_n( &supported_machines_count,
+                                  wine_server_reply_size( reply ) / sizeof(*supported_machines), __ATOMIC_RELEASE );
+            }
             if (reply->inproc_device)
             {
                 inproc_device_fd = wine_server_receive_fd( &handle );
@@ -1825,7 +1841,7 @@ void server_init_process_done(void)
     SERVER_START_REQ( init_process_done )
     {
         req->teb = wine_server_client_ptr( teb64 ? (void *)teb64 : (void *)data->teb );
-        req->peb = teb64 ? teb64->Peb : wine_server_client_ptr( peb );
+        req->peb = teb64 ? teb64->Peb : wine_server_client_ptr( data->process->peb_ptr );
         status = wine_server_call( req );
         data->suspend = reply->suspend;
     }
@@ -1833,7 +1849,7 @@ void server_init_process_done(void)
 
     assert( !status );
     if (paneport_mode) paneport_process_started();
-    signal_start_thread( main_image_info.TransferAddress, peb, data->teb );
+    signal_start_thread( main_image_info.TransferAddress, data->process->peb_ptr, data->teb );
 }
 
 
@@ -2033,7 +2049,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
     if (fd != -1) close( fd );
 
     if (ret != STATUS_INVALID_HANDLE || !handle) return ret;
-    if (!peb || !peb->BeingDebugged) return ret;
+    if (!get_process()->peb_ptr || !get_process()->peb_ptr->BeingDebugged) return ret;
     if (!NtQueryInformationProcess( NtCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL) && port)
     {
         struct thread_data *data = get_thread_data();
