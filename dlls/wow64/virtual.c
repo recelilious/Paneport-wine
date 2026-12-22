@@ -2,7 +2,7 @@
  * WoW64 virtual memory functions
  *
  * Copyright 2021 Alexandre Julliard
- * Changed for Paneport on 2026-12-22: hands on the highest address of the process as a limit, and compares addresses of the process with its window.
+ * Changed for Paneport on 2026-12-22: hands on the highest address of the process as a limit, compares addresses of the process with its window, refuses a request for memory for ARM64EC code, and reads and writes the memory of the process for 64-bit addresses below 4 GiB.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -103,6 +103,9 @@ static NTSTATUS mem_extended_parameters_32to64( MEM_EXTENDED_PARAMETER **ret_par
             params[i].Pointer = req;
             break;
         case MemExtendedParameterAttributeFlags:
+            /* only the emulator allocates native code, and Wine places it outside the window */
+            if (params32[i].ULong64 & MEM_EXTENDED_PARAMETER_EC_CODE) return STATUS_INVALID_PARAMETER;
+            /* fall through */
         case MemExtendedParameterNumaNode:
         case MemExtendedParameterImageMachine:
             params[i].ULong = params32[i].ULong;
@@ -896,13 +899,22 @@ NTSTATUS WINAPI wow64_NtWow64AllocateVirtualMemory64( UINT *args )
 }
 
 
+/* a 32-bit program may widen an address of its own for the calls that take one of 64 bits */
+static void *get_ptr64( UINT **args )
+{
+    ULONG64 addr = get_ulong64( args );
+
+    return addr >> 32 ? (void *)(ULONG_PTR)addr : ULongToPtr( addr );
+}
+
+
 /**********************************************************************
  *           wow64_NtWow64ReadVirtualMemory64
  */
 NTSTATUS WINAPI wow64_NtWow64ReadVirtualMemory64( UINT *args )
 {
     HANDLE process = get_handle( &args );
-    void *addr = (void *)(ULONG_PTR)get_ulong64( &args );
+    void *addr = get_ptr64( &args );
     void *buffer = get_ptr( &args );
     SIZE_T size = get_ulong64( &args );
     SIZE_T *ret_size = get_ptr( &args );
@@ -917,7 +929,7 @@ NTSTATUS WINAPI wow64_NtWow64ReadVirtualMemory64( UINT *args )
 NTSTATUS WINAPI wow64_NtWow64WriteVirtualMemory64( UINT *args )
 {
     HANDLE process = get_handle( &args );
-    void *addr = (void *)(ULONG_PTR)get_ulong64( &args );
+    void *addr = get_ptr64( &args );
     const void *buffer = get_ptr( &args );
     SIZE_T size = get_ulong64( &args );
     SIZE_T *ret_size = get_ptr( &args );

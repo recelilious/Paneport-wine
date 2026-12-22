@@ -2,6 +2,7 @@
  * Windows sockets
  *
  * Copyright 2021 Zebediah Figura for CodeWeavers
+ * Changed for Paneport on 2026-12-22: moves the pointers of a 32-bit program that travel in 64-bit fields into its window.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -93,7 +94,12 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(winsock);
 
-#define u64_to_user_ptr(u) ((void *)(uintptr_t)(u))
+/* ws2_32 passes its pointers in fields of 64 bits, and those of a 32-bit program are addresses
+ * of its window (wine/wow64window.h) */
+static inline void *u64_to_user_ptr( ULONGLONG ptr )
+{
+    return ptr >> 32 ? (void *)(uintptr_t)ptr : ULongToPtr( ptr );
+}
 
 union unix_sockaddr
 {

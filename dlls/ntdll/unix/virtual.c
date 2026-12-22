@@ -2566,7 +2566,7 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
         }
         return mprotect( base, size, unix_prot );
     }
-    if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
+    if (force_exec_prot && !is_wow64_window_ptr( base ) && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
     {
         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
         if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;

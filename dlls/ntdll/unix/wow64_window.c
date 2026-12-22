@@ -148,9 +148,11 @@ BOOL wow64_window_translate( void **base, ULONG_PTR *limit_low, ULONG_PTR *limit
     if (*base)
     {
         if ((ULONG_PTR)*base < limit_4g) *base = (char *)*base + window;
+        /* the limits of a 64-bit module whose base is elsewhere are those of the host */
+        if (!is_wow64_window_ptr( *base )) return FALSE;
         if (*limit_low && *limit_low < limit_4g) *limit_low += window;
         if (*limit_high && *limit_high <= limit_4g) *limit_high += window;
-        return is_wow64_window_ptr( *base );
+        return TRUE;
     }
     if (!*limit_high) return FALSE;
     if (*limit_high <= limit_4g)
