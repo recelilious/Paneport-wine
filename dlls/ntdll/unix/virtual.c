@@ -9,7 +9,7 @@
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
- * Changed for Paneport on 2026-12-22: keeps the state of a process in its record, points each thread's data and TEB at it, gives each view of memory the process that owns it, so that a program reaches its own memory and what all processes share, frees the memory of a process of single-process mode that has ended, keeps the range that the host reserved around 0x140000000 for the main images that prefer it, and counts the waits for the lock of the memory.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: keeps the state of a process in its record, points each thread's data and TEB at it, gives each view of memory the process that owns it, so that a program reaches its own memory and what all processes share, frees the memory of a process of single-process mode that has ended, keeps the range that the host reserved around 0x140000000 for the main images that prefer it, counts the waits for the lock of the memory, and keeps room in the JIT code pool for the generated code of each process.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
  *
  * This library is free software; you can redistribute it and/or
@@ -279,6 +279,26 @@ enum area_state
     AREA_BLOCKED,   /* reserved, but blocked for allocations */
     AREA_ALLOCATED, /* reserved and allocated to a view */
 };
+
+
+/***********************************************************************
+ *           init_virtual_mutex
+ *
+ * Makes virtual_mutex, once: with the rest of the memory manager, or before that when the host has
+ * a JIT code pool, whose memory is shared out before the first process starts.
+ */
+static void init_virtual_mutex(void)
+{
+    static BOOL done;
+    pthread_mutexattr_t attr;
+
+    if (done) return;
+    pthread_mutexattr_init( &attr );
+    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+    pthread_mutex_init( &virtual_mutex, &attr );
+    pthread_mutexattr_destroy( &attr );
+    done = TRUE;
+}
 
 
 /***********************************************************************
@@ -1592,6 +1612,23 @@ static void virtual_release_address_space(void)
  * The pool is cut into granules of the allocation granularity, each with a state byte. A freed
  * range keeps its contents until it is handed out again, and is cleared through the alias
  * then, so memory that was never used stays untouched. virtual_mutex guards the state bytes.
+ *
+ * Each process of single-process mode has a translator of its own. It sizes its buffers once, at
+ * its start, by what unixcall_jit_get_code_limit reports, and it ends its process when the pool
+ * refuses a buffer. So the pool keeps room for the generated code of each process, from before its
+ * first thread runs until the server has reported its end: the process's budget, which is also
+ * what is reported to it. A budget is no limit. A process gets more as long as there is memory that
+ * is kept for nobody, and a process that is alone can use the whole part for generated code. The
+ * pool refuses a request only when nothing is left but the room of the others.
+ *
+ * That room is four ranges and not a number of bytes, because a buffer lies in one piece. If the
+ * processes took their buffers in turn from what is free, there would be holes between them that
+ * are too small for the next one, whatever they add up to. FEX, the translator, has a largest
+ * buffer: the largest power of two up to 32 MiB of which three fit in the limit beside 4 MiB, but
+ * at least 1 MiB. It counts on three of them at once: the newest, the full one before it, and an
+ * older one that a thread keeps until it compiles something again. Its first buffer has 16 MiB, or
+ * the size of the largest if that is less. So three ranges hold a largest buffer each, and the
+ * small one takes the dispatcher and whatever else is not a buffer.
  */
 
 #define JIT_POOL_MAX_REGIONS   16
@@ -1601,6 +1638,7 @@ static void virtual_release_address_space(void)
 #define JIT_GRANULE_USED   0x01  /* part of a view, or of an image's slot */
 #define JIT_GRANULE_DIRTY  0x02  /* was part of a view before: cleared when handed out again */
 #define JIT_GRANULE_IMAGE  0x04  /* part of an image's slot, which keeps it */
+#define JIT_GRANULE_KEPT   0x08  /* part of a range that is kept for one process's generated code */
 
 /* what an image made of a page of the pool, for good */
 #define POOL_PAGE_NONE  0  /* nothing yet: read and execute, with the debugger's maximum */
@@ -1635,6 +1673,17 @@ struct jit_image_slot
     size_t  code_size;  /* size of the host pages that hold its native code */
     BOOL    used;       /* whether a view has it now */
     unsigned int owner; /* and the process of the view then */
+};
+
+/* The sizes of the ranges that are kept for a process, by its enum code_class: the small one, and
+ * each of the three for buffers. Their sum is the budget. FEX's largest buffer for that limit is the
+ * second size. */
+static const struct { size_t small, buffer; } code_class_sizes[] =
+{
+    { 4 << 20, 32 << 20 },
+    { 4 << 20, 16 << 20 },
+    { 4 << 20,  4 << 20 },
+    { 1 << 20,  1 << 20 },
 };
 
 static struct jit_pool_region jit_pool[JIT_POOL_MAX_REGIONS];
@@ -1740,6 +1789,7 @@ BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned 
         jit_pool_stats.code_limit += jit_pool[i].granules << JIT_POOL_GRANULE_SHIFT;
     jit_pool_stats.regions = count;
     jit_pool_stats.image_regions = images;
+    init_virtual_mutex();
     jit_pool_count = count;
     return TRUE;
 }
@@ -2094,58 +2144,189 @@ static size_t virtual_flush_icache( const void *addr, size_t size )
 
 
 /***********************************************************************
+ *           find_free_granules
+ *
+ * Find count granules in a row between first and end of a region, none of them with a flag of
+ * busy. Returns the first one, or end when there are none. virtual_mutex must be held by caller.
+ */
+static size_t find_free_granules( const struct jit_pool_region *region, size_t first, size_t end,
+                                  size_t count, size_t align_mask, BYTE busy )
+{
+    size_t i, j;
+
+    for (i = first; i + count <= end; i++)
+    {
+        if ((UINT_PTR)(region->exec + (i << JIT_POOL_GRANULE_SHIFT)) & align_mask) continue;
+        for (j = 0; j < count; j++) if (region->state[i + j] & busy) break;
+        if (j == count) return i;
+        i += j;
+    }
+    return end;
+}
+
+
+/***********************************************************************
+ *           mark_code_ranges
+ *
+ * Set or clear the mark of the ranges that are kept for a process.
+ * virtual_mutex must be held by caller.
+ */
+static void mark_code_ranges( const struct ntdll_process *process, BOOL kept )
+{
+    const struct code_range *range;
+    struct jit_pool_region *region;
+    size_t i, first;
+
+    for (range = process->code_ranges; range < process->code_ranges + CODE_RANGES; range++)
+    {
+        if (!range->base) continue;
+        region = find_jit_pool_region( range->base, range->size );
+        first = (range->base - region->exec) >> JIT_POOL_GRANULE_SHIFT;
+        for (i = first; i < first + (range->size >> JIT_POOL_GRANULE_SHIFT); i++)
+        {
+            if (kept) region->state[i] |= JIT_GRANULE_KEPT;
+            else region->state[i] &= ~JIT_GRANULE_KEPT;
+        }
+    }
+}
+
+
+/***********************************************************************
+ *           drop_code_ranges
+ *
+ * Give back the room that is kept for a process. What it uses of it stays in use.
+ * virtual_mutex must be held by caller.
+ */
+static void drop_code_ranges( struct ntdll_process *process )
+{
+    mark_code_ranges( process, FALSE );
+    memset( process->code_ranges, 0, sizeof(process->code_ranges) );
+}
+
+
+/***********************************************************************
+ *           keep_code_ranges
+ *
+ * Find the ranges for a process that has none, in memory that is neither used nor kept, and keep
+ * them. Returns FALSE when one of them has no place. virtual_mutex must be held by caller.
+ */
+static BOOL keep_code_ranges( struct ntdll_process *process, size_t small, size_t buffer )
+{
+    struct jit_pool_region *region, *end = jit_pool + jit_pool_code_regions;
+    unsigned int i, last;
+    size_t size, pos;
+
+    /* The small range goes first, so that the last buffer's is followed by memory that is kept for
+     * nobody. If that leaves the buffers no place, it goes last: its size divides theirs, so this
+     * order finds a place for all four whenever there is one. */
+    for (last = 0; last < 2; last++)
+    {
+        for (i = 0; i < CODE_RANGES; i++)
+        {
+            struct code_range *range = &process->code_ranges[(i + last) % CODE_RANGES];
+
+            size = range == process->code_ranges ? small : buffer;
+            for (region = jit_pool; region < end; region++)
+            {
+                pos = find_free_granules( region, 0, region->granules, size >> JIT_POOL_GRANULE_SHIFT, 0,
+                                          JIT_GRANULE_USED | JIT_GRANULE_KEPT );
+                if (pos != region->granules) break;
+            }
+            if (region == end) break;
+            range->base = region->exec + (pos << JIT_POOL_GRANULE_SHIFT);
+            range->size = size;
+            mark_code_ranges( process, TRUE );
+        }
+        if (i == CODE_RANGES) return TRUE;
+        drop_code_ranges( process );
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
+ *           take_code_granules
+ *
+ * Hand out free granules for the generated code of a process, and return their execute address.
+ * They read as zeroes. virtual_mutex must be held by caller.
+ */
+static void *take_code_granules( const struct ntdll_process *process, struct jit_pool_region *region,
+                                 size_t first, size_t count )
+{
+    char *ptr = region->exec + (first << JIT_POOL_GRANULE_SHIFT);
+    size_t i;
+
+    if (mem_area_state( find_mem_area( ptr )) != AREA_FREE)
+    {
+        ERR( "the JIT code pool at %p lies in an area that Wine reserved\n", ptr );
+        return NULL;
+    }
+    for (i = first; i < first + count; i++)
+    {
+        if (region->state[i] & JIT_GRANULE_DIRTY)
+            memset( region->write + (i << JIT_POOL_GRANULE_SHIFT), 0, JIT_POOL_GRANULE_SIZE );
+        region->state[i] |= JIT_GRANULE_USED | JIT_GRANULE_DIRTY;
+    }
+    jit_pool_stats.allocations++;
+    jit_pool_stats.code_bytes += count << JIT_POOL_GRANULE_SHIFT;
+    if (jit_pool_stats.code_bytes > jit_pool_stats.code_peak_bytes)
+        jit_pool_stats.code_peak_bytes = jit_pool_stats.code_bytes;
+    owner_stats[process->unix_process.slot].code_bytes += count << JIT_POOL_GRANULE_SHIFT;
+    return ptr;
+}
+
+
+/***********************************************************************
  *           jit_pool_alloc
  *
  * Take a range out of the regions that serve generated code, and return its execute address,
- * or NULL when no region has room. The range reads as zeroes.
+ * or NULL when no region has room but what is kept for other processes. The range reads as zeroes.
  * virtual_mutex must be held by caller.
  */
-static void *jit_pool_alloc( size_t size, size_t align_mask )
+static void *jit_pool_alloc( const struct ntdll_process *process, size_t size, size_t align_mask )
 {
-    size_t count = (size + JIT_POOL_GRANULE_SIZE - 1) >> JIT_POOL_GRANULE_SHIFT;
-    unsigned int pass, r;
-    size_t i, j;
+    size_t first, end, pos, count = (size + JIT_POOL_GRANULE_SIZE - 1) >> JIT_POOL_GRANULE_SHIFT;
+    const BOOL largest = size >= process->code_ranges[1].size;
+    struct jit_pool_region *region;
+    unsigned int i, pass, r;
+    void *ptr;
 
     if (!count) return NULL;
-    /* memory that was never handed out first, so that reuse does not touch more pages */
-    for (pass = 0; pass < 2; pass++)
+    if (process->code_ended) goto refused;
+
+    /* The process's own room first, so that the rest stays free for others. A largest buffer takes
+     * the first range that is free. Anything smaller goes to the small range if it fits there, and
+     * else to the last of the others, whose rest may form a larger range with the memory behind it. */
+    for (i = 0; i < CODE_RANGES; i++)
     {
-        BYTE busy = pass ? JIT_GRANULE_USED : JIT_GRANULE_USED | JIT_GRANULE_DIRTY;
+        const struct code_range *range = &process->code_ranges[(largest ? i + 1 : CODE_RANGES - i) % CODE_RANGES];
 
-        for (r = 0; r < jit_pool_code_regions; r++)
-        {
-            struct jit_pool_region *region = &jit_pool[r];
-
-            for (i = 0; i + count <= region->granules; i++)
-            {
-                char *ptr = region->exec + (i << JIT_POOL_GRANULE_SHIFT);
-
-                if ((UINT_PTR)ptr & align_mask) continue;
-                for (j = 0; j < count; j++) if (region->state[i + j] & busy) break;
-                if (j < count)
-                {
-                    i += j;
-                    continue;
-                }
-                if (mem_area_state( find_mem_area( ptr )) != AREA_FREE)
-                {
-                    ERR( "the JIT code pool at %p lies in an area that Wine reserved\n", ptr );
-                    return NULL;
-                }
-                for (j = 0; j < count; j++)
-                {
-                    if (region->state[i + j] & JIT_GRANULE_DIRTY)
-                        memset( region->write + ((i + j) << JIT_POOL_GRANULE_SHIFT), 0, JIT_POOL_GRANULE_SIZE );
-                    region->state[i + j] = JIT_GRANULE_USED | JIT_GRANULE_DIRTY;
-                }
-                jit_pool_stats.allocations++;
-                jit_pool_stats.code_bytes += count << JIT_POOL_GRANULE_SHIFT;
-                if (jit_pool_stats.code_bytes > jit_pool_stats.code_peak_bytes)
-                    jit_pool_stats.code_peak_bytes = jit_pool_stats.code_bytes;
-                return ptr;
-            }
-        }
+        if (!range->base || size > range->size) continue;
+        region = find_jit_pool_region( range->base, range->size );
+        first = (range->base - region->exec) >> JIT_POOL_GRANULE_SHIFT;
+        end = first + (range->size >> JIT_POOL_GRANULE_SHIFT);
+        pos = find_free_granules( region, first, end, count, align_mask, JIT_GRANULE_USED );
+        if (pos != end && (ptr = take_code_granules( process, region, pos, count ))) return ptr;
     }
+
+    /* then what is kept for nobody: memory that was never handed out first, so that reuse does not
+     * touch more pages, and any other after it. At last a range that also has some of its own. */
+    for (pass = 0; pass < 3; pass++)
+    {
+        BYTE busy = JIT_GRANULE_USED | JIT_GRANULE_KEPT | (pass ? 0 : JIT_GRANULE_DIRTY);
+
+        if (pass == 2) mark_code_ranges( process, FALSE );
+        for (r = 0, ptr = NULL; r < jit_pool_code_regions && !ptr; r++)
+        {
+            region = &jit_pool[r];
+            pos = find_free_granules( region, 0, region->granules, count, align_mask, busy );
+            if (pos != region->granules) ptr = take_code_granules( process, region, pos, count );
+        }
+        if (pass == 2) mark_code_ranges( process, TRUE );
+        if (ptr) return ptr;
+    }
+
+refused:
     jit_pool_stats.refusals++;
     return NULL;
 }
@@ -2154,10 +2335,10 @@ static void *jit_pool_alloc( size_t size, size_t align_mask )
 /***********************************************************************
  *           jit_pool_free
  *
- * Give a range that jit_pool_alloc returned back to the pool.
+ * Give a range that jit_pool_alloc returned back to the pool, from the process with the slot owner.
  * virtual_mutex must be held by caller.
  */
-static void jit_pool_free( void *addr, size_t size )
+static void jit_pool_free( void *addr, size_t size, unsigned int owner )
 {
     struct jit_pool_region *region = find_jit_pool_region( addr, size );
     size_t count = (size + JIT_POOL_GRANULE_SIZE - 1) >> JIT_POOL_GRANULE_SHIFT;
@@ -2165,9 +2346,10 @@ static void jit_pool_free( void *addr, size_t size )
 
     if (!region) return;
     first = ((char *)addr - region->exec) >> JIT_POOL_GRANULE_SHIFT;
-    for (i = first; i < first + count && i < region->granules; i++) region->state[i] = JIT_GRANULE_DIRTY;
+    for (i = first; i < first + count && i < region->granules; i++) region->state[i] &= ~JIT_GRANULE_USED;
     jit_pool_stats.frees++;
     jit_pool_stats.code_bytes -= count << JIT_POOL_GRANULE_SHIFT;
+    owner_stats[owner].code_bytes -= count << JIT_POOL_GRANULE_SHIFT;
 }
 
 
@@ -2307,6 +2489,7 @@ found:
     slot->used = TRUE;
     slot->owner = get_process()->unix_process.slot;
     slot->code_size = 0;
+    owner_stats[slot->owner].image_bytes += (size_t)count << JIT_POOL_GRANULE_SHIFT;
     jit_pool_stats.image_bytes += (size_t)count << JIT_POOL_GRANULE_SHIFT;
     if (jit_pool_stats.image_bytes > jit_pool_stats.image_peak_bytes)
         jit_pool_stats.image_peak_bytes = jit_pool_stats.image_bytes;
@@ -2346,6 +2529,7 @@ static void jit_pool_release_image( void *base, size_t size )
         if ((code = jit_pool_protect( JIT_POOL_CALL_RELEASE, start, addr - start, PROT_NONE, FALSE )))
             jit_pool_report( FALSE, JIT_POOL_CALL_RELEASE, start, addr - start, code );
     }
+    owner_stats[slot->owner].image_bytes -= count << JIT_POOL_GRANULE_SHIFT;
     jit_pool_stats.image_bytes -= min( jit_pool_stats.image_bytes, count << JIT_POOL_GRANULE_SHIFT );
     jit_pool_stats.image_code_bytes -= min( jit_pool_stats.image_code_bytes, slot->code_size );
     slot->used = FALSE;
@@ -2372,6 +2556,63 @@ static void jit_pool_check_images( const struct ntdll_process *process )
                            slot->base, (unsigned int)process->pid );
         jit_pool_release_image( slot->base, slot->size );
     }
+}
+
+
+/***********************************************************************
+ *           virtual_admit_process
+ *
+ * Keep room in the host's pool for the generated code of a new process, before its first thread
+ * runs: that of its class, or of the next smaller one that has a place beside what the others use
+ * and what is kept for them. Without a pool there is nothing to share.
+ */
+NTSTATUS virtual_admit_process( struct ntdll_process *process, enum code_class code_class )
+{
+    unsigned int i;
+    sigset_t sigset;
+
+    if (!paneport_mode || !jit_pool_count) return STATUS_SUCCESS;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (i = code_class; i < ARRAY_SIZE(code_class_sizes); i++)
+    {
+        if (!keep_code_ranges( process, code_class_sizes[i].small, code_class_sizes[i].buffer )) continue;
+        process->code_budget = code_class_sizes[i].small + 3 * code_class_sizes[i].buffer;
+        break;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+
+    if (!process->code_budget)
+    {
+        paneport_pool_log( FALSE, "jit pool: there is no room for the generated code of another process" );
+        return STATUS_NO_MEMORY;
+    }
+    if (i > code_class)
+        paneport_pool_log( FALSE, "jit pool: a new process gets room for %u MiB of generated code instead of %u",
+                           (unsigned int)(process->code_budget >> 20),
+                           (unsigned int)((code_class_sizes[code_class].small +
+                                           3 * code_class_sizes[code_class].buffer) >> 20) );
+    return STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
+ *           virtual_retire_process
+ *
+ * Give the room that is kept for the generated code of a process back once the server has reported
+ * its end, and refuse it more from then on. What it uses goes with its views. The caller may belong
+ * to no process.
+ */
+void virtual_retire_process( struct ntdll_process *process )
+{
+    sigset_t sigset;
+
+    if (!paneport_mode || !jit_pool_count) return;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    process->code_ended = TRUE;
+    drop_code_ranges( process );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 }
 
 
@@ -2523,7 +2764,7 @@ static void delete_view( struct file_view *view ) /* [in] View */
 {
     /* pool memory is never unmapped: its range goes back to the pool, or stays with its image */
     if (jit_pool_count && (view->protect & VPROT_POOL_IMAGE)) jit_pool_release_image( view->base, view->size );
-    else if (jit_pool_count && (view->protect & VPROT_JIT)) jit_pool_free( view->base, view->size );
+    else if (jit_pool_count && (view->protect & VPROT_JIT)) jit_pool_free( view->base, view->size, view->owner );
     else if (!(view->protect & VPROT_SYSTEM))
     {
         tier_release( view, view->base, (char *)view->base + view->size );
@@ -3278,15 +3519,17 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
  * The view lies at the execute address of its range, where the memory is
  * readable and executable and stays so; the code is written through the
  * alias that __wine_jit_get_write_address returns. A request that the pool
- * cannot serve fails: no other memory can run code.
+ * cannot serve fails: no other memory can run code. The pool never serves one
+ * from the room that it keeps for another process.
  */
 static NTSTATUS map_jit_pool_view( struct file_view **view_ret, size_t size, unsigned int vprot,
                                    size_t align_mask )
 {
+    struct ntdll_process *process = get_process();
     NTSTATUS status;
     void *ptr;
 
-    if (!(ptr = jit_pool_alloc( size, align_mask )))
+    if (!(ptr = jit_pool_alloc( process, size, align_mask )))
     {
         ERR( "the JIT code pool has no room for %p bytes (%s of %s bytes in use)\n", (void *)size,
              wine_dbgstr_longlong( jit_pool_stats.code_bytes ), wine_dbgstr_longlong( jit_pool_stats.code_limit ));
@@ -3294,7 +3537,7 @@ static NTSTATUS map_jit_pool_view( struct file_view **view_ret, size_t size, uns
     }
     if ((status = create_view( view_ret, ptr, size, vprot )))
     {
-        jit_pool_free( ptr, size );
+        jit_pool_free( ptr, size, process->unix_process.slot );
         return status;
     }
     (*view_ret)->protect |= VPROT_JIT;
@@ -3981,6 +4224,7 @@ void virtual_get_address_space_stats( struct wine_address_space_stats *stats )
 void virtual_get_process_stats( const struct ntdll_process *process, struct wine_process_memory_stats *stats )
 {
     *stats = owner_stats[process->unix_process.slot];
+    stats->code_budget = process->code_budget;
 }
 
 
@@ -5497,13 +5741,9 @@ void virtual_init(void)
     void * const low_64k = (void *)0x10000;
     const struct preload_info **preload_info_ptr = dlsym( RTLD_DEFAULT, "wine_main_preload_info" );
     const struct preload_info *preload_info = preload_info_ptr ? *preload_info_ptr : NULL;
-    pthread_mutexattr_t attr;
 
     init_thread_data_key();
-    pthread_mutexattr_init( &attr );
-    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
-    pthread_mutex_init( &virtual_mutex, &attr );
-    pthread_mutexattr_destroy( &attr );
+    init_virtual_mutex();
 
 #ifdef __aarch64__
     host_page_size = sysconf( _SC_PAGESIZE );
@@ -6560,15 +6800,17 @@ NTSTATUS unixcall_jit_get_write_address( void *args )
 /***********************************************************************
  *           unixcall_jit_get_code_limit
  *
- * Return how many bytes of the JIT code pool generated code can hold at
- * once: the pool without the part that is kept for images.
+ * Return how many bytes of the JIT code pool the generated code of the
+ * process can count on: the room that is kept for it, or the pool without
+ * the part that is kept for images when nothing is.
  */
 NTSTATUS unixcall_jit_get_code_limit( void *args )
 {
     const struct jit_get_code_limit_params *params = args;
+    const size_t budget = get_process()->code_budget;
 
     if (!jit_pool_count) return STATUS_NOT_SUPPORTED;
-    *params->limit = jit_pool_stats.code_limit;
+    *params->limit = budget ? budget : jit_pool_stats.code_limit;
     return STATUS_SUCCESS;
 }
 
