@@ -4,6 +4,7 @@
  * Copyright 1994 Bob Amstadt
  * Copyright 1996, 2001 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: in single-process mode, takes the display driver from the bridge instead of the registry.
+ * Changed for Paneport on 2026-12-22: leaves the loading of the display driver to the next thread when a thread is being ended in it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -41,6 +42,7 @@ WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
 static const struct ratio no_dpi;
 static const struct user_driver_funcs lazy_load_driver;
+static void set_missing_funcs( struct user_driver_funcs *driver );
 static struct user_driver_funcs null_user_driver;
 static WCHAR driver_load_error[80];
 
@@ -1068,13 +1070,17 @@ static BOOL load_desktop_driver( HWND hwnd )
  * Each entry point simply loads the real driver and chains to it.
  */
 
-static void load_display_driver(void)
+static BOOL load_display_driver(void)
 {
     USEROBJECTFLAGS flags;
     HWINSTA winstation;
 
     if (is_service_process() || !load_desktop_driver( get_desktop_window() ) || user_driver == &lazy_load_driver)
     {
+        /* the driver is the session's, and must not become the null driver for the failure of a
+         * thread that is being ended; the next thread loads it */
+        if (is_thread_terminating()) return FALSE;
+
         winstation = NtUserGetProcessWindowStation();
         if (!NtUserGetObjectInformation( winstation, UOI_FLAGS, &flags, sizeof(flags), NULL )
             || (flags.dwFlags & WSF_VISIBLE))
@@ -1082,11 +1088,19 @@ static void load_display_driver(void)
 
         __wine_set_user_driver( &null_user_driver, WINE_GDI_DRIVER_VERSION );
     }
+    return TRUE;
 }
 
 static const struct user_driver_funcs *load_driver(void)
 {
-    load_display_driver();
+    static struct user_driver_funcs ended_driver;
+
+    if (!load_display_driver())
+    {
+        /* what a thread that is being ended calls until it leaves; the same pointers each time */
+        set_missing_funcs( &ended_driver );
+        return &ended_driver;
+    }
     update_display_cache( FALSE );
     return user_driver;
 }
@@ -1384,31 +1398,9 @@ static const struct user_driver_funcs lazy_load_driver =
 
 const struct user_driver_funcs *user_driver = &lazy_load_driver;
 
-/******************************************************************************
- *	     __wine_set_user_driver   (win32u.so)
- */
-void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version )
+/* fill in what the driver leaves out */
+static void set_missing_funcs( struct user_driver_funcs *driver )
 {
-    struct user_driver_funcs *driver, *prev;
-
-    if (version != WINE_GDI_DRIVER_VERSION)
-    {
-        ERR( "version mismatch, driver wants %u but win32u has %u\n",
-             version, WINE_GDI_DRIVER_VERSION );
-        return;
-    }
-
-    if (!funcs)
-    {
-        prev = InterlockedExchangePointer( (void **)&user_driver, (void *)&lazy_load_driver );
-        if (prev != &lazy_load_driver)
-            free( prev );
-        return;
-    }
-
-    driver = malloc( sizeof(*driver) );
-    *driver = *funcs;
-
 #define SET_USER_FUNC(name) \
     do { if (!driver->p##name) driver->p##name = nulldrv_##name; } while(0)
 
@@ -1476,6 +1468,33 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(OpenGLInit);
     SET_USER_FUNC(ThreadDetach);
 #undef SET_USER_FUNC
+}
+
+/******************************************************************************
+ *	     __wine_set_user_driver   (win32u.so)
+ */
+void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version )
+{
+    struct user_driver_funcs *driver, *prev;
+
+    if (version != WINE_GDI_DRIVER_VERSION)
+    {
+        ERR( "version mismatch, driver wants %u but win32u has %u\n",
+             version, WINE_GDI_DRIVER_VERSION );
+        return;
+    }
+
+    if (!funcs)
+    {
+        prev = InterlockedExchangePointer( (void **)&user_driver, (void *)&lazy_load_driver );
+        if (prev != &lazy_load_driver)
+            free( prev );
+        return;
+    }
+
+    driver = malloc( sizeof(*driver) );
+    *driver = *funcs;
+    set_missing_funcs( driver );
 
     prev = InterlockedCompareExchangePointer( (void **)&user_driver, driver, (void *)&lazy_load_driver );
     if (prev != &lazy_load_driver)
