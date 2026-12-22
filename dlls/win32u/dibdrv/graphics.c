@@ -2,6 +2,7 @@
  * DIB driver graphics operations.
  *
  * Copyright 2011 Huw Davies
+ * Changed for Paneport on 2026-12-22: keeps the drawn glyphs of each Windows process apart.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -57,10 +58,6 @@ struct cached_font
     UINT                  aa_flags;
     struct cached_glyph **glyphs[GLYPH_NBTYPES][GLYPH_CACHE_PAGES];
 };
-
-static struct list font_cache = LIST_INIT( font_cache );
-
-static pthread_mutex_t font_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 
 static BOOL brush_rect( dibdrv_physdev *pdev, dib_brush *brush, const RECT *rect, HRGN clip )
@@ -553,6 +550,7 @@ static int font_cache_cmp( const struct cached_font *p1, const struct cached_fon
 
 static struct cached_font *add_cached_font( DC *dc, HFONT hfont, UINT aa_flags )
 {
+    struct win32u_process *process = get_win32u_process();
     struct cached_font font, *ptr, *last_unused = NULL;
     UINT i = 0, j, k;
 
@@ -569,8 +567,8 @@ static struct cached_font *add_cached_font( DC *dc, HFONT hfont, UINT aa_flags )
     font.aa_flags = aa_flags;
     font.hash = font_cache_hash( &font );
 
-    pthread_mutex_lock( &font_cache_lock );
-    LIST_FOR_EACH_ENTRY( ptr, &font_cache, struct cached_font, entry )
+    unix_mutex_lock( &process->glyphs.lock );
+    LIST_FOR_EACH_ENTRY( ptr, &process->glyphs.fonts, struct cached_font, entry )
     {
         if (!font_cache_cmp( &font, ptr ))
         {
@@ -602,7 +600,7 @@ static struct cached_font *add_cached_font( DC *dc, HFONT hfont, UINT aa_flags )
     }
     else if (!(ptr = malloc( sizeof(*ptr) )))
     {
-        pthread_mutex_unlock( &font_cache_lock );
+        unix_mutex_unlock( &process->glyphs.lock );
         return NULL;
     }
 
@@ -610,8 +608,8 @@ static struct cached_font *add_cached_font( DC *dc, HFONT hfont, UINT aa_flags )
     ptr->ref = 1;
     memset( ptr->glyphs, 0, sizeof(ptr->glyphs) );
 done:
-    list_add_head( &font_cache, &ptr->entry );
-    pthread_mutex_unlock( &font_cache_lock );
+    list_add_head( &process->glyphs.fonts, &ptr->entry );
+    unix_mutex_unlock( &process->glyphs.lock );
     TRACE( "%d %s -> %p\n", ptr->lf.lfHeight, debugstr_w(ptr->lf.lfFaceName), ptr );
     return ptr;
 }

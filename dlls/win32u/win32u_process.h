@@ -111,6 +111,14 @@ struct win32u_process
         DWORD                      last_cache_num;
     } fonts;
 
+    /* dibdrv/graphics.c: the glyphs that were drawn, by the name and size of their font. Another
+     * process may have another font of the same name. */
+    struct
+    {
+        pthread_mutex_t lock;
+        struct list     fonts;
+    } glyphs;
+
     /* sysparams.c. The values of the system parameters are the session's, but the registry keys that
      * they are read through and the GDI objects that are made for them are the process's. */
     struct sysparams_process
