@@ -73,6 +73,27 @@ struct win32u_process
         pthread_mutex_t attr_lock;
         struct list     attr_buckets;  /* the pools of DC_ATTR, which are memory of the process */
     } dc;
+
+    /* window.c */
+    struct
+    {
+        volatile unsigned int startup_flags;  /* from STARTUPINFO; the first ShowWindow clears one */
+        unsigned int          startup_show;
+        pthread_mutex_t       clients_lock;      /* guards the client surfaces */
+        struct list           used_clients;      /* non-owning used client surfaces */
+        struct list           unused_clients;    /* owning unused client surfaces */
+        /* What a user handle of the process stands for, and its type. A handle is unique in the
+         * session, but its slot is used again, so each process has a table of its own. */
+        void                 *objects[MAX_USER_HANDLES];
+        BYTE                  object_types[MAX_USER_HANDLES];
+    } windows;
+
+    /* winstation.c: views of the wineserver's shared objects, which are memory of the process */
+    struct
+    {
+        struct list           blocks;            /* under session_lock */
+        const session_shm_t  *header;            /* the first object of the section */
+    } session;
 };
 
 /* the state of the calling thread's process; a thread that is no Windows thread must not ask */
@@ -81,7 +102,8 @@ static inline struct win32u_process *get_win32u_process(void)
     return get_unix_process()->libs[UNIX_PROCESS_WIN32U];
 }
 
-#define zero_bits     (get_win32u_process()->addr_limit)
-#define user32_module (get_win32u_process()->classes.user32)
+#define zero_bits      (get_win32u_process()->addr_limit)
+#define user32_module  (get_win32u_process()->classes.user32)
+#define shared_session (get_win32u_process()->session.header)
 
 #endif /* __WINE_WIN32U_PROCESS_H */

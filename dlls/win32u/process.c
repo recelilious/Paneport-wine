@@ -85,6 +85,10 @@ DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *unix_process 
     init_recursive_mutex( &process->gdi.lock );
     pthread_mutex_init( &process->dc.attr_lock, NULL );
     list_init( &process->dc.attr_buckets );
+    pthread_mutex_init( &process->windows.clients_lock, NULL );
+    list_init( &process->windows.used_clients );
+    list_init( &process->windows.unused_clients );
+    list_init( &process->session.blocks );
 
     unix_process->libs[UNIX_PROCESS_WIN32U] = process;
     return STATUS_SUCCESS;
