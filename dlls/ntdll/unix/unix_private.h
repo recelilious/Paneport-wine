@@ -12,7 +12,7 @@
  * Changed for Paneport on 2026-12-18: counts the flushes of the instruction cache that NtFlushInstructionCache made and the bytes that they covered.
  * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
  * Changed for Paneport on 2026-12-22: declares the record of a Windows process, which holds what upstream keeps in globals for the one process, points each thread's data and TEB at it, counts the locks that a thread holds, and declares the start and the end of the processes of single-process mode.
- * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
+ * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch, and paneport_set_thread_class.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_paneport_take_steam_token.
  *
  * This library is free software; you can redistribute it and/or
@@ -492,6 +492,8 @@ extern BOOL paneport_connect_server( int fd, unsigned int client );
 extern BOOL paneport_terminate_process( unsigned int client, unsigned int exit_code );
 extern void paneport_init_thread( struct thread_data *data, int unix_tid );
 extern void paneport_exit_thread( struct thread_data *data );
+extern void paneport_set_thread_class( int base_priority );
+extern void paneport_log_first_thread(void);
 extern struct paneport_save_area *paneport_take_area( struct thread_data *data, ULONG64 *pc, ULONG64 *sp,
                                                       sigset_t *mask );
 extern void paneport_defer( struct thread_data *data );

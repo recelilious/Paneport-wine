@@ -769,6 +769,7 @@ void paneport_process_started(void)
 {
     struct process_slot *slot = get_process_slot( get_process() );
 
+    paneport_log_first_thread();
     InterlockedCompareExchange( &slot->state, WINE_PANEPORT_PROCESS_RUNNING, WINE_PANEPORT_PROCESS_STARTING );
     if (slot->handle) __wine_paneport_get_bridge()->process_started( slot->handle );
 }
