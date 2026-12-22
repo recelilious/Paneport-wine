@@ -586,6 +586,11 @@ struct paneport_thread
 {
     LONG               used;     /* the slot belongs to a thread */
     LONG               tid;      /* the thread's Unix tid as the server knows it, 0 when free */
+    LONG               serial;   /* counts the slot's owners, so that a name given out again is
+                                  * not taken for the thread that had it before */
+#ifdef __APPLE__
+    mach_port_t        port;     /* our own send right on the thread's port */
+#endif
     LONG               pending;  /* PANEPORT_IRQ_ bits */
     LONG               injected; /* the trampoline is on its way */
     LONG               deferred; /* a SIGUSR2 waits in the kernel for the thread to unblock it */
@@ -611,12 +616,12 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
 {
     struct paneport_thread *thread = NULL;
     unsigned int i;
-
 #ifdef __APPLE__
     /* a send right of our own keeps the port's name from standing for another thread while the
-     * server may still use it */
-    mach_thread_self();
+     * thread holds its slot; paneport_exit_thread gives it back */
+    mach_port_t port = mach_thread_self();
 #endif
+
     for (i = 0; i < PANEPORT_MAX_THREADS; i++)
     {
         if (InterlockedCompareExchange( &paneport_threads[i].used, 1, 0 )) continue;
@@ -627,11 +632,22 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
         thread->slowpath = 0;
         thread->area = NULL;
         thread->entry_fault = 0;
+#ifdef __APPLE__
+        thread->port = port;
+#endif
+        InterlockedIncrement( &thread->serial );
         WriteRelease( &thread->tid, unix_tid );
         break;
     }
     data->paneport = thread;
-    if (!thread) paneport_log( PP_WINE_LOG_ERROR, "too many threads for thread control" );
+    if (!thread)
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "too many threads for thread control" );
+#ifdef __APPLE__
+        /* the server's interruptions find no slot for the thread, so nothing uses its name */
+        mach_port_deallocate( mach_task_self(), port );
+#endif
+    }
     if (bridge && bridge->mark_thread( PP_THREAD_MARK_GUEST ))
         paneport_log( PP_WINE_LOG_ERROR, "the host could not mark a thread as a guest thread" );
 }
@@ -641,6 +657,14 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
  *           paneport_exit_thread
  *
  * Undoes paneport_init_thread when the thread ends, before it closes its server pipes.
+ *
+ * The send right goes back once the slot is clear. An interruption that comes later finds no
+ * slot for the name. One that found the slot before suspends the thread by its name, sees the
+ * slot gone or owned again, and resumes whatever it suspended: libpthread's own right keeps the
+ * name on this thread until the thread has ended, and a name given out again after that comes
+ * with another serial. A server that still sends to the thread after its end, before it has seen
+ * the thread's pipes close, can meet the name on another thread, as it can in upstream Wine,
+ * whose get_unix_tid keeps no right at all.
  */
 void paneport_exit_thread( struct thread_data *data )
 {
@@ -648,9 +672,15 @@ void paneport_exit_thread( struct thread_data *data )
 
     if (thread)
     {
+#ifdef __APPLE__
+        mach_port_t port = thread->port;
+#endif
         WriteRelease( &thread->tid, 0 );
         data->paneport = NULL;
         WriteRelease( &thread->used, 0 );
+#ifdef __APPLE__
+        mach_port_deallocate( mach_task_self(), port );
+#endif
     }
     if (bridge) bridge->unmark_thread();
 }
@@ -673,6 +703,17 @@ static struct paneport_thread *find_thread( unsigned int tid )
     for (i = 0; i < PANEPORT_MAX_THREADS; i++)
         if ((unsigned int)ReadAcquire( &paneport_threads[i].tid ) == tid) return &paneport_threads[i];
     return NULL;
+}
+
+/***********************************************************************
+ *           same_thread
+ *
+ * Whether the slot that find_thread gave for a name still belongs to the thread that had it
+ * then, after a suspension by that name.
+ */
+static BOOL same_thread( struct paneport_thread *thread, unsigned int tid, LONG serial )
+{
+    return find_thread( tid ) == thread && ReadAcquire( &thread->serial ) == serial;
 }
 
 /* The trampoline's entry is paneport_interrupt_restart + 4; a restarted system call comes back
@@ -837,15 +878,16 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
     arm_thread_state64_t state;
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
     unsigned int round;
-    LONG bit;
+    LONG bit, serial;
 
     if (sig == SIGQUIT) bit = PANEPORT_IRQ_QUIT;
     else if (sig == SIGUSR1) bit = PANEPORT_IRQ_USR1;
     else return 1;  /* such as SIGINT for a console's Ctrl+C, which has no console here */
 
     if (!(thread = find_thread( tid ))) return 0;
+    serial = ReadAcquire( &thread->serial );
     if (thread_suspend( tid ) != KERN_SUCCESS) return 0;
-    if (find_thread( tid ) != thread)
+    if (!same_thread( thread, tid, serial ))
     {
         thread_resume( tid );
         return 0;
@@ -873,7 +915,7 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
             }
             sched_yield();
             if (thread_suspend( tid ) != KERN_SUCCESS) return 0;
-            if (find_thread( tid ) != thread)
+            if (!same_thread( thread, tid, serial ))
             {
                 thread_resume( tid );
                 return 0;
