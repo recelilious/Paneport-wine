@@ -53,6 +53,10 @@
  * control stay blocked, and the host writes into a buffer of this function, not into the
  * program's. The signals stay blocked until that buffer is zeroed, so that a thread that is
  * terminated leaves nothing on its stack.
+ *
+ * The program's pointers are checked before the host gives the token out. When another thread of the
+ * program takes the write access away between that check and the write, the token is lost: the host
+ * has zeroed its copy, and the call gives STATUS_ACCESS_VIOLATION, whatever the write's own status.
  */
 NTSTATUS unixcall_paneport_take_steam_token( void *args )
 {
@@ -73,13 +77,16 @@ NTSTATUS unixcall_paneport_take_steam_token( void *args )
     pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
     if (!bridge->take_steam_token( token, capacity, &size ))
     {
-        if (!(status = virtual_uninterrupted_write_memory( params->buffer, token, size )))
-            status = virtual_uninterrupted_write_memory( params->size, &size, sizeof(size) );
+        if (virtual_uninterrupted_write_memory( params->buffer, token, size ) ||
+            virtual_uninterrupted_write_memory( params->size, &size, sizeof(size) ))
+            status = STATUS_ACCESS_VIOLATION;
+        else status = STATUS_SUCCESS;
     }
     else if (size > capacity)
     {
-        if (!(status = virtual_uninterrupted_write_memory( params->size, &size, sizeof(size) )))
-            status = STATUS_BUFFER_TOO_SMALL;
+        if (virtual_uninterrupted_write_memory( params->size, &size, sizeof(size) ))
+            status = STATUS_ACCESS_VIOLATION;
+        else status = STATUS_BUFFER_TOO_SMALL;
     }
     else status = STATUS_INVALID_PARAMETER;
     SecureZeroMemory( token, sizeof(token) );

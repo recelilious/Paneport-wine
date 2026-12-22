@@ -46,6 +46,10 @@
  *  STATUS_ACCESS_VIOLATION for a pointer that cannot be written to, and
  *  STATUS_NOT_SUPPORTED outside of single-process mode.
  *
+ *  The pointers are checked before the token is taken, so that status leaves
+ *  the token in place, unless another thread changes the protection of the
+ *  memory during the call: then the token is lost, and later calls find none.
+ *
  * Nothing on the way writes the token or its size to a debug channel, and
  * ntdll.spec keeps the export out of the relay trace.
  */
