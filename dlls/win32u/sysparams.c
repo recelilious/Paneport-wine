@@ -302,7 +302,6 @@ UINT system_dpi;
 
 /* one lock for all processes, although what it guards belongs to each of them alone */
 static pthread_mutex_t user_mutex;
-static unsigned int user_lock_thread, user_lock_rec;
 
 static UINT gcd( UINT a, UINT b )
 {
@@ -345,18 +344,16 @@ void user_lock_init(void)
 void user_lock(void)
 {
     unix_mutex_lock( &user_mutex );
-    if (!user_lock_rec++) user_lock_thread = GetCurrentThreadId();
 }
 
 void user_unlock(void)
 {
-    if (!--user_lock_rec) user_lock_thread = 0;
     unix_mutex_unlock( &user_mutex );
 }
 
 void user_check_not_lock(void)
 {
-    if (user_lock_thread == GetCurrentThreadId())
+    if (__wine_unix_lock_held( &user_mutex ))
     {
         ERR( "BUG: holding USER lock\n" );
         assert( 0 );
