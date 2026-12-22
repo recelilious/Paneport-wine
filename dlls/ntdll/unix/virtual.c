@@ -9,7 +9,7 @@
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
- * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are.
+ * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2570,6 +2570,28 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
         /* exec + write may legitimately fail, in that case fall back to write only */
         if (!(unix_prot & PROT_WRITE)) return -1;
     }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* macOS refuses memory that is writable and executable at once, unless it was mapped with
+     * MAP_JIT as ARM64EC code is, and may refuse to make written memory executable. What Windows
+     * code makes executable outside an image is code of the guest, which the translator reads and
+     * never runs, so it gets its other permissions. An image keeps the refusal of a page that isn't
+     * writable, and one with ARM64EC code of every page, because the host runs its code itself. */
+    if (unix_prot & PROT_EXEC)
+    {
+        struct file_view *view;
+
+        if (!mprotect( base, size, unix_prot )) return 0;
+        if (errno != EACCES) return -1;
+        if (!(view = find_view( base, 0 )) ||
+            ((view->protect & SEC_IMAGE) && (!(unix_prot & PROT_WRITE) || (view->protect & VPROT_ARM64EC))))
+        {
+            errno = EACCES;
+            return -1;
+        }
+        unix_prot &= ~PROT_EXEC;
+    }
+#endif
 
     return mprotect( base, size, unix_prot );
 }
