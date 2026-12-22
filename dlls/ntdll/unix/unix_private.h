@@ -11,6 +11,7 @@
  * Changed for Paneport on 2026-12-09: declares paneport_pool_log and the pool's failure text, and counts the pages that the JIT code pool changed in place, the calls on its memory that the system refused, its image regions and the images that they had no room for.
  * Changed for Paneport on 2026-12-18: counts the flushes of the instruction cache that NtFlushInstructionCache made and the bytes that they covered.
  * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
+ * Changed for Paneport on 2026-12-22: declares the record of a Windows process, and points each thread's data and TEB at its process's.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -37,6 +38,7 @@
 #include "wine/server.h"
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "wine/unix_process.h"
 
 struct msghdr;
 
@@ -117,6 +119,15 @@ static inline ULONG_PTR get_system_affinity_mask(void)
 }
 
 
+/* What ntdll's Unix side keeps for one Windows process. The other Unix libraries see the first
+ * part and their own slot in it (wine/unix_process.h). A thread belongs to one process for its
+ * life. */
+
+struct ntdll_process
+{
+    struct unix_process unix_process;   /* the part that every Unix library sees */
+};
+
 /* per-thread data for the Unix side, stored at the bottom of the signal stack */
 
 struct thread_data
@@ -136,16 +147,25 @@ struct thread_data
     void        *param;             /* thread entry point parameter */
     struct list  entry;             /* entry in TEB list */
     struct paneport_thread *paneport; /* Paneport: the thread's record for thread control */
+    struct ntdll_process *process;  /* Paneport: the record of the thread's process */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
 };
 
 extern pthread_key_t thread_data_key;
+extern struct ntdll_process first_process;
+extern BOOL thread_data_key_valid;
 
 static inline struct thread_data *get_thread_data(void)
 {
     return pthread_getspecific( thread_data_key );
+}
+
+/* the record of the calling thread's process */
+static inline struct ntdll_process *get_process(void)
+{
+    return (struct ntdll_process *)get_unix_process();
 }
 
 /* thread private data, stored in NtCurrentTeb()->GdiTebBatch */
@@ -155,6 +175,8 @@ struct teb_data
     SYSTEM_SERVICE_TABLE     *syscall_table; /* 214/0370 syscall table */
     struct syscall_frame     *syscall_frame; /* 218/0378 current syscall frame */
     int                       syscall_trace; /* 21c/0380 syscall trace flag */
+    int                       reserved;      /* 220/0384 Paneport: kept for the mark of a killed thread */
+    struct unix_process      *process;       /* 224/0388 Paneport: the record of the thread's process */
 };
 
 C_ASSERT( sizeof(struct teb_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
@@ -162,10 +184,12 @@ C_ASSERT( sizeof(struct teb_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_table ) == 0x370 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_frame ) == 0x378 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_trace ) == 0x380 );
+C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, process ) == 0x388 );
 #else
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_table ) == 0x214 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_frame ) == 0x218 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_trace ) == 0x21c );
+C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, process ) == 0x224 );
 #endif
 
 /* returns TRUE if the async is complete; FALSE if it should be restarted */

@@ -9,6 +9,7 @@
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
+ * Changed for Paneport on 2026-12-22: points each thread's data and TEB at the record of its process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -5072,6 +5073,7 @@ void virtual_init(void)
     pthread_mutexattr_t attr;
 
     pthread_key_create( &thread_data_key, NULL );
+    thread_data_key_valid = TRUE;
     pthread_mutexattr_init( &attr );
     pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
     pthread_mutex_init( &virtual_mutex, &attr );
@@ -5477,6 +5479,7 @@ static void init_teb( struct thread_data *data, void *ptr )
     teb->Tib.ExceptionList = (void *)~0u;
 #endif
     teb->Peb = peb;
+    ((struct teb_data *)&teb->GdiTebBatch)->process = &data->process->unix_process;
     teb->Tib.Self = &teb->Tib;
     teb->Tib.StackBase = (void *)~0ul;
     teb->Tib.FiberData = (void *)0x1e00;
@@ -5490,9 +5493,10 @@ static void init_teb( struct thread_data *data, void *ptr )
     list_add_head( &teb_list, &data->entry );
 }
 
-static struct thread_data *init_thread_data( void *ptr )
+static struct thread_data *init_thread_data( void *ptr, struct ntdll_process *process )
 {
     struct thread_data *data = ptr;
+    data->process    = process;
     data->request_fd = -1;
     data->reply_fd   = -1;
     data->wait_fd[0] = -1;
@@ -5570,7 +5574,7 @@ struct thread_data *virtual_alloc_first_thread_data(void)
     status = map_view( &view, NULL, signal_stack_mask + 1 + kernel_stack_size, MEM_TOP_DOWN,
                        VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, 4 * limit_4g, 0, 0 );
     assert( !status );
-    thread_data = init_thread_data( view->base );
+    thread_data = init_thread_data( view->base, &first_process );
     pthread_setspecific( thread_data_key, thread_data );
     return thread_data;
 }
@@ -5688,7 +5692,7 @@ struct thread_data *virtual_alloc_thread_data(void)
     status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, limit_4g, 0, 0 );
     if (!status)
     {
-        data = init_thread_data( view->base );
+        data = init_thread_data( view->base, get_process() );
         VIRTUAL_DEBUG_DUMP_VIEW( view );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
