@@ -3,6 +3,7 @@
  *
  * Copyright 1999, 2005 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: keeps how many locks lie below the guest code of a callback.
+ * Changed for Paneport on 2026-12-23: in single-process mode, lets a thread that is ended before it has a syscall frame go on to the dispatcher, which ends it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2675,7 +2676,9 @@ static void end_paneport_handler( struct thread_data *data, ucontext_t *sigconte
     ULONG_PTR rsp = RSP_sig(sigcontext);
 
     if (!is_thread_killed( data )) return;
-    if (data->teb && !is_inside_signal_stack( data, (void *)rsp ) && !is_inside_syscall( data, rsp ))
+    /* a new thread runs no code of the program before it has its first frame */
+    if (get_syscall_frame( data ) && !is_inside_signal_stack( data, (void *)rsp ) &&
+        !is_inside_syscall( data, rsp ))
         rsp = (ULONG_PTR)get_syscall_frame( data );
     else if (data->parked && !data->lock_depth)
         rsp = (rsp - 128 /* red zone */) & ~15;
