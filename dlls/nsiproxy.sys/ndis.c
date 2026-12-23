@@ -3,6 +3,7 @@
  *
  * Copyright 2003, 2006, 2011 Juan Lang
  * Copyright 2021 Huw Davies
+ * Changed for Paneport on 2026-12-22: builds without the routing headers that the iPhoneOS SDK lacks, and frees the interface messages at their start.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -86,6 +87,7 @@
 #include "wine/debug.h"
 #include "wine/unixlib.h"
 
+#include "route_ios.h"
 #include "unix_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(nsi);
@@ -424,7 +426,7 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
     {
         int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_IFLIST, entry->if_index };
         size_t needed;
-        char *buf = NULL, *end;
+        char *buf = NULL, *next, *end;
         struct if_msghdr *ifm;
         struct if_data ifdata;
 
@@ -432,9 +434,9 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
         buf = malloc( needed );
         if (!buf) goto done;
         if (sysctl( mib, ARRAY_SIZE(mib), buf, &needed, NULL, 0 ) == -1) goto done;
-        for (end = buf + needed; buf < end; buf += ifm->ifm_msglen)
+        for (next = buf, end = buf + needed; next < end; next += ifm->ifm_msglen)
         {
-            ifm = (struct if_msghdr *) buf;
+            ifm = (struct if_msghdr *)next;
             if (ifm->ifm_type == RTM_IFINFO)
             {
                 ifdata = ifm->ifm_data;
