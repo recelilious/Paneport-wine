@@ -1,5 +1,6 @@
 /*
  * Copyright 2014 Henri Verbeet for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 6a4a18ba8108 by Nikolay Sivov, which repairs arcs and rounded corners.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1035,6 +1036,13 @@ static inline void d2d_point_transform(D2D1_POINT_2F *dst, const D2D1_MATRIX_3X2
 {
     dst->x = x * matrix->_11 + y * matrix->_21 + matrix->_31;
     dst->y = x * matrix->_12 + y * matrix->_22 + matrix->_32;
+}
+
+static inline void d2d_bezier_segment_transform(D2D1_BEZIER_SEGMENT *segment, const D2D1_MATRIX_3X2_F *matrix)
+{
+    d2d_point_transform(&segment->point1, matrix, segment->point1.x, segment->point1.y);
+    d2d_point_transform(&segment->point2, matrix, segment->point2.x, segment->point2.y);
+    d2d_point_transform(&segment->point3, matrix, segment->point3.x, segment->point3.y);
 }
 
 static inline void d2d_rect_expand(D2D1_RECT_F *dst, const D2D1_POINT_2F *point)

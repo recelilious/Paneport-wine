@@ -2,6 +2,7 @@
  * Dialog functions
  *
  * Copyright 1993, 1994, 1996 Alexandre Julliard
+ * Changed for Paneport on 2026-12-23: carries Wine's commit cd3e9ba0a76a by Abdullah Ahmed, which keeps all 64 bits of a dialog's result.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -775,11 +776,11 @@ HWND WINAPI CreateDialogIndirectParamW( HINSTANCE hInst, LPCDLGTEMPLATEW dlgTemp
 /***********************************************************************
  *           DIALOG_DoDialogBox
  */
-INT DIALOG_DoDialogBox( HWND hwnd, HWND owner )
+INT_PTR DIALOG_DoDialogBox( HWND hwnd, HWND owner )
 {
     DIALOGINFO * dlgInfo;
     MSG msg;
-    INT retval;
+    INT_PTR retval;
     BOOL bFirstEmpty;
 
     if (!(dlgInfo = DIALOG_get_info( hwnd, FALSE ))) return -1;

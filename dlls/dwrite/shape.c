@@ -3,6 +3,7 @@
  *
  * Copyright 2010 Aric Stewart for CodeWeavers
  * Copyright 2014 Nikolay Sivov for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 48e3b996945f by Nikolay Sivov, which sets the script and the language always.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -288,21 +289,14 @@ HRESULT shape_get_positions(struct scriptshaping_context *context, const unsigne
     return S_OK;
 }
 
-static unsigned int shape_get_script_lang_index(struct scriptshaping_context *context, const unsigned int *scripts,
+static void shape_get_script_lang_index(struct scriptshaping_context *context, const unsigned int *scripts,
         unsigned int table, unsigned int *script_index, unsigned int *language_index)
 {
-    unsigned int script;
+    *script_index = *language_index = ~0u;
 
     /* Resolve script tag to actually supported script. */
-    if ((script = shape_select_script(context->cache, table, scripts, script_index)))
-    {
-        unsigned int language = context->language_tag;
-
-        if ((language = shape_select_language(context->cache, table, *script_index, language, language_index)))
-            return script;
-    }
-
-    return 0;
+    if (shape_select_script(context->cache, table, scripts, script_index))
+        shape_select_language(context->cache, table, *script_index, context->language_tag, language_index);
 }
 
 HRESULT shape_get_glyphs(struct scriptshaping_context *context, const unsigned int *scripts)

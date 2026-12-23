@@ -3,6 +3,7 @@
  *
  * Copyright 2011 Andrew Eikum for CodeWeavers
  *           2022 Huw Davies
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 5a66c3e86945 by Paul Gofman, which lets the time of a position not overflow.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1068,9 +1069,9 @@ static NTSTATUS oss_get_capture_buffer(void *args)
     if(devpos)
        *devpos = stream->written_frames;
     if(qpcpos){
-        LARGE_INTEGER stamp, freq;
-        NtQueryPerformanceCounter(&stamp, &freq);
-        *qpcpos = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        LARGE_INTEGER stamp;
+        NtQueryPerformanceCounter(&stamp, NULL);
+        *qpcpos = stamp.QuadPart;
     }
 
     return oss_unlock_result(stream, &params->result, *frames ? S_OK : AUDCLNT_S_BUFFER_EMPTY);
@@ -1344,9 +1345,9 @@ static NTSTATUS oss_get_position(void *args)
         *pos *= stream->fmt->nBlockAlign;
 
     if(qpctime){
-        LARGE_INTEGER stamp, freq;
-        NtQueryPerformanceCounter(&stamp, &freq);
-        *qpctime = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        LARGE_INTEGER stamp;
+        NtQueryPerformanceCounter(&stamp, NULL);
+        *qpctime = stamp.QuadPart;
     }
 
     return oss_unlock_result(stream, &params->result, S_OK);

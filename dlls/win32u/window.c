@@ -3,6 +3,7 @@
  *
  * Copyright 1993, 1994 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: knows the desktop window that the server created for this process.
+ * Changed for Paneport on 2026-12-23: carries Wine's commits ae5f89804555 by Octavia Togami and e93c13bec081 by Rémi Bernon, which free the bitmaps of icons and flash a window without a wait.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2491,6 +2492,13 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
         {
             icon_small = get_window_icon_info( hwnd, ICON_SMALL, icon_small, &ii_small );
             user_driver->pSetWindowIcons( hwnd, icon, &ii, icon_small, &ii_small );
+            if (icon_small)
+            {
+                NtGdiDeleteObjectApp( ii_small.hbmColor );
+                NtGdiDeleteObjectApp( ii_small.hbmMask );
+            }
+            NtGdiDeleteObjectApp( ii.hbmColor );
+            NtGdiDeleteObjectApp( ii.hbmMask );
         }
 
         owner_hint = NtUserGetWindowRelative(hwnd, GW_OWNER);
@@ -5273,7 +5281,7 @@ BOOL WINAPI NtUserFlashWindowEx( FLASHWINFO *info )
 
     if (is_iconic( info->hwnd ))
     {
-        NtUserRedrawWindow( info->hwnd, 0, 0, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_FRAME );
+        NtUserRedrawWindow( info->hwnd, 0, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME );
 
         win = get_win_ptr( info->hwnd );
         if (!win || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return FALSE;
@@ -5304,7 +5312,7 @@ BOOL WINAPI NtUserFlashWindowEx( FLASHWINFO *info )
         release_win_ptr( win );
 
         if (!info->dwFlags || info->dwFlags & FLASHW_CAPTION)
-            send_message( hwnd, WM_NCACTIVATE, wparam, 0 );
+            send_notify_message( hwnd, WM_NCACTIVATE, wparam, 0, 0 );
 
         user_driver->pFlashWindowEx( info );
         return wparam;

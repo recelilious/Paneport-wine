@@ -2,6 +2,7 @@
  * Unit test suite for *scanf functions.
  *
  * Copyright 2002 Uwe Bonnes
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 62621e50bafe by Vishnunithyasoundhar S, which tests a null file.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -32,6 +33,9 @@ static void test_fscanf( void )
     char buf[1024];
     FILE *fp;
     int ret;
+
+    ret = fscanf(NULL, "%s", buf);
+    ok(ret == -1, "fscanf returned %d, expected -1\n", ret);
 
     fp = fopen(file_name, "wb");
     ok(fp != NULL, "fp = %p\n", fp);

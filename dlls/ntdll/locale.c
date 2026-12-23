@@ -3,6 +3,7 @@
  *
  * Copyright 2004, 2019 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: gives the 64-bit PEB the host addresses of the code page tables, for a 32-bit process that has a window.
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 90d140f6ae82 by Alexandre Julliard, which looks for resources of unknown languages, too.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -399,7 +400,14 @@ ULONG get_resource_lcids( LANGID *langs, ULONG size, LCID lcid )
     if (PRIMARYLANGID(lcid) != LANG_NEUTRAL)  /* explicit language */
     {
         const NLS_LOCALE_LCID_INDEX *entry = find_lcid_entry( locale_table, lcid );
-        if (entry) append_ui_lang_with_neutral( merged, &len, entry->idx );
+        if (!entry)  /* invalid locale, use it anyway */
+        {
+            if (len < size) langs[len++] = lcid;
+            if (len < size) langs[len++] = MAKELANGID( PRIMARYLANGID(lcid), SUBLANG_NEUTRAL );
+            if (len < size) langs[len++] = MAKELANGID( LANG_NEUTRAL, SUBLANG_NEUTRAL );
+            return len;
+        }
+        append_ui_lang_with_neutral( merged, &len, entry->idx );
         merged[len++] = 0;  /* neutral */
     }
     else

@@ -2,6 +2,7 @@
  * IXmlReader implementation
  *
  * Copyright 2010, 2012-2013, 2016-2017 Nikolay Sivov
+ * Changed for Paneport on 2026-12-23: carries Wine's commits 43cd1bd76273, 581ecf5f4180 and b81d6cd02d62 by Nikolay Sivov, which keep characters whole across reads.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -931,12 +932,29 @@ static int readerinput_get_utf8_convlen(xmlreaderinput *readerinput)
 
     assert(len);
 
-    /* complete single byte char */
-    if (!(buffer->data[len-1] & 0x80)) return len;
-
-    /* find start byte of multibyte char */
-    while (--len && !(buffer->data[len] & 0xc0))
-        ;
+    /* Not a single-byte case. */
+    if (buffer->data[len-1] & 0x80)
+    {
+        /* Leading byte 11xxxxxx, skip one. */
+        if ((buffer->data[len-1] & 0xc0) == 0xc0)
+        {
+            --len;
+        }
+        /* One of continuation bytes 10xxxxxx. */
+        else if ((buffer->data[len-1] & 0xc0) == 0x80)
+        {
+            /* Second byte of 3 or 4 byte sequence, skip two. */
+            if (len >= 2 && ((buffer->data[len-2] & 0xe0) == 0xe0))
+            {
+                len -= 2;
+            }
+            /* Third byte of 4 byte sequence, skip three. */
+            else if (len >= 3 && ((buffer->data[len-3] & 0xf0) == 0xf0))
+            {
+                len -= 3;
+            }
+        }
+    }
 
     return len;
 }
@@ -969,7 +987,7 @@ static void readerinput_shrinkraw(xmlreaderinput *readerinput, int len)
         len = readerinput_get_convlen(readerinput);
 
     assert(len >= 0);
-    memmove(buffer->data, buffer->data + buffer->cur + (buffer->written - len), len);
+    memmove(buffer->data, buffer->data + buffer->cur + len, buffer->written - buffer->cur - len);
     /* everything below cur is lost too */
     buffer->written -= len + buffer->cur;
     /* after this point we don't need cur offset really,
@@ -1092,9 +1110,9 @@ static HRESULT reader_more(xmlreader *reader)
         MultiByteToWideChar(cp, 0, src->data + src->cur, len, ptr, dest_len);
         ptr[dest_len] = 0;
         dest->written += dest_len*sizeof(WCHAR);
-        /* get rid of processed data */
-        readerinput_shrinkraw(readerinput, len);
     }
+    /* get rid of processed data */
+    readerinput_shrinkraw(readerinput, len);
 
     fixup_buffer_cr(dest, prev_len);
     return hr;

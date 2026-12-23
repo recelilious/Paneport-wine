@@ -2,6 +2,7 @@
  * Copyright 2010 Maarten Lankhorst for CodeWeavers
  * Copyright 2011 Andrew Eikum for CodeWeavers
  * Copyright 2022 Huw Davies
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 5a66c3e86945 by Paul Gofman, which lets the time of a position not overflow.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1808,9 +1809,9 @@ static NTSTATUS alsa_get_capture_buffer(void *args)
     if(params->devpos)
       *params->devpos = stream->written_frames;
     if(params->qpcpos){ /* fixme: qpc of recording time */
-        LARGE_INTEGER stamp, freq;
-        NtQueryPerformanceCounter(&stamp, &freq);
-        *params->qpcpos = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        LARGE_INTEGER stamp;
+        NtQueryPerformanceCounter(&stamp, NULL);
+        *params->qpcpos = stamp.QuadPart;
     }
 
     return alsa_unlock_result(stream, &params->result, *frames ? S_OK : AUDCLNT_S_BUFFER_EMPTY);
@@ -2179,9 +2180,9 @@ static NTSTATUS alsa_get_position(void *args)
         *params->pos = position;
 
     if(params->qpctime){
-        LARGE_INTEGER stamp, freq;
-        NtQueryPerformanceCounter(&stamp, &freq);
-        *params->qpctime = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        LARGE_INTEGER stamp;
+        NtQueryPerformanceCounter(&stamp, NULL);
+        *params->qpctime = stamp.QuadPart;
     }
 
     return alsa_unlock_result(stream, &params->result, S_OK);

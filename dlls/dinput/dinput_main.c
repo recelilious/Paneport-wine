@@ -4,6 +4,7 @@
  * Copyright 1998,1999 Lionel Ulmer
  * Copyright 2000-2002 TransGaming Technologies Inc.
  * Copyright 2007 Vitaliy Margolen
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 9e6034969eaa by Connor McAdams, which lets no other messages in while a device is acquired.
  *
  *
  * This library is free software; you can redistribute it and/or
@@ -457,7 +458,7 @@ void dinput_hooks_acquire_device( IDirectInputDevice8W *iface )
     list_add_tail( &acquired_device_list, &impl->entry );
     LeaveCriticalSection( &dinput_hook_crit );
 
-    SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0 );
+    SendMessageTimeoutW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0, SMTO_BLOCK, INFINITE, NULL );
 }
 
 void dinput_hooks_unacquire_device( IDirectInputDevice8W *iface )
@@ -468,7 +469,7 @@ void dinput_hooks_unacquire_device( IDirectInputDevice8W *iface )
     list_remove( &impl->entry );
     LeaveCriticalSection( &dinput_hook_crit );
 
-    SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0 );
+    SendMessageTimeoutW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0, SMTO_BLOCK, INFINITE, NULL );
 }
 
 void input_thread_add_user(void)
@@ -490,7 +491,7 @@ void input_thread_remove_user(void)
 
         if (!(stop_event = CreateEventW( NULL, FALSE, FALSE, NULL )))
             ERR( "Failed to create stop event, error %lu\n", GetLastError() );
-        SendMessageW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_THREAD_STOP, 0 );
+        SendMessageTimeoutW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_THREAD_STOP, 0, SMTO_BLOCK, INFINITE, NULL );
         WaitForSingleObject( stop_event, INFINITE );
         CloseHandle( stop_event );
         CloseHandle( dinput_thread );

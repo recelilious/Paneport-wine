@@ -3,6 +3,7 @@
  *
  * Copyright 2000 Jon Griffiths
  * Copyright 2005 Juan Lang
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 91c8ca4b612e by Jacek Caban, which stops an unwind at its target.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1126,7 +1127,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
         {
             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
-            if (table->ScopeRecord[i].JumpTarget) continue;
+            if (table->ScopeRecord[i].JumpTarget)
+            {
+                if (dispatch->TargetPc == base + table->ScopeRecord[i].JumpTarget) break;
+                continue;
+            }
 
             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
@@ -1204,7 +1209,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
         {
             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
-            if (table->ScopeRecord[i].JumpTarget) continue;
+            if (table->ScopeRecord[i].JumpTarget)
+            {
+                if (dispatch->TargetPc == base + table->ScopeRecord[i].JumpTarget) break;
+                continue;
+            }
 
             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
@@ -1281,7 +1290,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
         {
             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
-            if (table->ScopeRecord[i].JumpTarget) continue;
+            if (table->ScopeRecord[i].JumpTarget)
+            {
+                if (dispatch->TargetIp == base + table->ScopeRecord[i].JumpTarget) break;
+                continue;
+            }
 
             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
                 dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&

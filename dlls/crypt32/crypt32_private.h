@@ -1,6 +1,7 @@
 /*
  * Copyright 2005 Juan Lang
  * Changed for Paneport on 2026-12-22: the call that asks the host about a chain.
+ * Changed for Paneport on 2026-12-23: carries Wine's commit a358d7ecf13b by Michael Nelson, which keeps the order of signed attributes.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31,6 +32,16 @@ BOOL cng_prepare_signature(const char *alg_oid, BYTE *encoded_sig, DWORD encoded
  * as a CSP key container name. Caller frees with CryptMemFree.  Returns
  * NULL on failure. */
 WCHAR *CRYPT32_AllocateUniqueContainerName(void);
+
+/* Encodes attributes as a SET OF while preserving the order in which they
+ * appear in attributes->rgAttr, rather than sorting them into DER order.
+ * Needed when hashing PKCS#7 authenticated attributes in order to verify a
+ * signature: the signature covers the attributes exactly as the signer
+ * encoded them, and that encoding is not required to be canonical.
+ * On success *pbEncoded is LocalAlloc'd and the caller frees it.
+ */
+BOOL CRYPT_AsnEncodePKCSAttributesUnsorted(const CRYPT_ATTRIBUTES *attributes,
+ BYTE **pbEncoded, DWORD *pcbEncoded);
 
 /* a few asn.1 tags we need */
 #define ASN_BOOL            (ASN_UNIVERSAL | ASN_PRIMITIVE | 0x01)

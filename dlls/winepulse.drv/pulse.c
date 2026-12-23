@@ -3,6 +3,7 @@
  * Copyright 2010-2011 Maarten Lankhorst for CodeWeavers
  * Copyright 2011 Andrew Eikum for CodeWeavers
  * Copyright 2022 Huw Davies
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 5a66c3e86945 by Paul Gofman, which lets the time of a position not overflow.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1492,7 +1493,7 @@ static void pulse_read(struct pulse_stream *stream)
 
         if (stream->started)
         {
-            LARGE_INTEGER stamp, freq;
+            LARGE_INTEGER stamp;
             ACPacket *p, *next;
 
             if (!(p = (ACPacket*)list_head(&stream->packet_free_head)))
@@ -1509,8 +1510,8 @@ static void pulse_read(struct pulse_stream *stream)
             {
                 stream->held_bytes += stream->period_bytes;
             }
-            NtQueryPerformanceCounter(&stamp, &freq);
-            p->qpcpos = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+            NtQueryPerformanceCounter(&stamp, NULL);
+            p->qpcpos = stamp.QuadPart;
             p->discont = 0;
             list_remove(&p->entry);
             list_add_tail(&stream->packet_filled_head, &p->entry);
@@ -2334,9 +2335,9 @@ static NTSTATUS pulse_get_position(void *args)
 
     if (params->qpctime)
     {
-        LARGE_INTEGER stamp, freq;
-        NtQueryPerformanceCounter(&stamp, &freq);
-        *params->qpctime = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        LARGE_INTEGER stamp;
+        NtQueryPerformanceCounter(&stamp, NULL);
+        *params->qpctime = stamp.QuadPart;
     }
 
     params->result = S_OK;

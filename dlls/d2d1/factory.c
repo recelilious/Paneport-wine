@@ -1,5 +1,6 @@
 /*
  * Copyright 2014 Henri Verbeet for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 9b1eb4638339 by Nikolay Sivov, which uses no memory that may have moved.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -844,6 +845,7 @@ static HRESULT parse_effect_inputs(IXmlReader *reader, struct d2d_effect_registr
 
     min_inputs = d2d_effect_properties_get_property_by_name(effect->properties, L"MinInputs");
     max_inputs = d2d_effect_properties_get_property_by_name(effect->properties, L"MaxInputs");
+    inputs = d2d_effect_properties_get_property_by_name(effect->properties, L"Inputs");
 
     if (!IXmlReader_IsEmptyElement(reader))
     {

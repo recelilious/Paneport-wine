@@ -2,6 +2,7 @@
  * Server-side message queues
  *
  * Copyright (C) 2000 Alexandre Julliard
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 77bf09aaa120 by Marc-Aurel Zent, which stops the repeat of a key on a change of the foreground.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -198,6 +199,7 @@ static unsigned int cursor_history_latest;
 
 static void queue_hardware_message( struct desktop *desktop, struct message *msg, int always_queue );
 static void free_message( struct message *msg );
+static void stop_key_repeat( struct desktop *desktop );
 
 /* set the caret window in a given thread input, requires write lock on the thread input shared member */
 static void set_caret_window( struct thread_input *input, input_shm_t *shared, user_handle_t win )
@@ -654,6 +656,7 @@ static void set_foreground_input( struct desktop *desktop, struct process *proce
     old_input_shm = desktop->foreground_input ? desktop->foreground_input->shared : &dummy_obj.shm.input;
 
     set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 1 );
+    stop_key_repeat( desktop );
     desktop->foreground_input = input;
     desktop->foreground_pid = process->id;
 

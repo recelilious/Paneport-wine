@@ -5,6 +5,7 @@
  * Changed for Paneport on 2026-11-15, 2026-11-16 and 2026-11-22: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, takes the TEB from x18 again instead of TPIDR_EL0, and keeps Wine 11.20's prologues of the syscall and Unix call dispatchers, without the request's global variables.
  * Changed for Paneport on 2026-11-23: in single-process mode, takes faults from the host's signal dispatcher and delivers thread control through SIGUSR2.
  * Changed for Paneport on 2026-11-27 and 2026-12-04: keeps the TEB in the thread's TSD and takes it from there instead of x18, checks the TSD's layout, and in single-process mode sets the syscall frame only for the SIGUSR2 of the system call return's slowpath, which raises it until it does, ends the app for a fault signal that came off the signal stack, and lets a fault signal that came at thread control's trampoline go to the faulting instruction again.
+ * Changed for Paneport on 2026-12-23: carries Wine's commit fede0b891ad5 by Jacek Caban, which leaves 16 bytes below the stack pointer alone.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -358,7 +359,7 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
 
     if (is_emulated_code( context->Pc ))
     {
-        CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT)) & ~15);
+        CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT) - 16) & ~15);
 
         data->teb->ChpeV2CpuAreaInfo->InSimulation = 1;
         *user_context = *context;
@@ -1625,7 +1626,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 
     if (is_emulated_code( frame->pc ))
     {
-        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
+        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
 
         data->teb->ChpeV2CpuAreaInfo->InSimulation = 1;
         user_context->ContextFlags = CONTEXT_FULL;

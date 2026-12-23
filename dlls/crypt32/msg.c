@@ -1,5 +1,6 @@
 /*
  * Copyright 2007 Juan Lang
+ * Changed for Paneport on 2026-12-23: carries Wine's commit a358d7ecf13b by Michael Nelson, which keeps the order of signed attributes.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1136,9 +1137,22 @@ static BOOL CSignedMsgData_UpdateAuthenticatedAttributes(
                 LPBYTE encodedAttrs;
                 DWORD size;
 
-                ret = CryptEncodeObjectEx(X509_ASN_ENCODING, PKCS_ATTRIBUTES,
-                 &msg_data->info->rgSignerInfo[i].AuthAttrs,
-                 CRYPT_ENCODE_ALLOC_FLAG, NULL, &encodedAttrs, &size);
+                /* The signature covers the authenticated attributes exactly
+                 * as the signer encoded them, and that encoding is not
+                 * required to be in canonical DER SET OF order.  Sorting
+                 * them here would change the digest and reject a valid
+                 * signature, so preserve the decoded order when verifying.
+                 * When signing, sort as DER requires.
+                 */
+                if (flag == Verify)
+                    ret = CRYPT_AsnEncodePKCSAttributesUnsorted(
+                     &msg_data->info->rgSignerInfo[i].AuthAttrs,
+                     &encodedAttrs, &size);
+                else
+                    ret = CryptEncodeObjectEx(X509_ASN_ENCODING,
+                     PKCS_ATTRIBUTES,
+                     &msg_data->info->rgSignerInfo[i].AuthAttrs,
+                     CRYPT_ENCODE_ALLOC_FLAG, NULL, &encodedAttrs, &size);
                 if (ret)
                 {
                     ret = CryptHashData(

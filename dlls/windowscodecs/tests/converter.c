@@ -1,6 +1,7 @@
 /*
  * Copyright 2009 Vincent Povirk
  * Copyright 2016 Dmitry Timoshkov
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 6d3de83a2482 by Dmitry Timoshkov, which tests 32bppRGB to 32bppBGRA.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -912,11 +913,11 @@ static void test_can_convert(void)
         {WIC_PIXEL_FORMAT(1bppIndexed), TRUE, TRUE, 33},
         {WIC_PIXEL_FORMAT(2bppIndexed), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(4bppIndexed), TRUE, TRUE, 35},
-        {WIC_PIXEL_FORMAT(8bppIndexed), TRUE, TRUE, 12},
+        {WIC_PIXEL_FORMAT(8bppIndexed), TRUE, TRUE, 11},
         {WIC_PIXEL_FORMAT(BlackWhite), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(2bppGray), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(4bppGray), TRUE, TRUE, 35},
-        {WIC_PIXEL_FORMAT(8bppGray), TRUE, TRUE, 12},
+        {WIC_PIXEL_FORMAT(8bppGray), TRUE, TRUE, 11},
         {WIC_PIXEL_FORMAT(16bppGray), TRUE, TRUE, 35},
 
         {WIC_PIXEL_FORMAT(8bppAlpha), TRUE, TRUE, 35, TRUE},
@@ -924,15 +925,15 @@ static void test_can_convert(void)
         {WIC_PIXEL_FORMAT(16bppBGR555), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(16bppBGR565), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(16bppBGRA5551), TRUE, TRUE, 33, TRUE},
-        {WIC_PIXEL_FORMAT(24bppBGR), TRUE, TRUE, 12},
+        {WIC_PIXEL_FORMAT(24bppBGR), TRUE, TRUE, 11},
         {WIC_PIXEL_FORMAT(24bppRGB), TRUE, TRUE, 29},
-        {WIC_PIXEL_FORMAT(32bppBGR), TRUE, TRUE, 13},
-        {WIC_PIXEL_FORMAT(32bppBGRA), TRUE, TRUE, 13},
-        {WIC_PIXEL_FORMAT(32bppPBGRA), TRUE, TRUE, 13},
+        {WIC_PIXEL_FORMAT(32bppBGR), TRUE, TRUE, 12},
+        {WIC_PIXEL_FORMAT(32bppBGRA), TRUE, TRUE, 12},
+        {WIC_PIXEL_FORMAT(32bppPBGRA), TRUE, TRUE, 12},
         {WIC_PIXEL_FORMAT(32bppRGB), TRUE, TRUE, 11, TRUE},
         {WIC_PIXEL_FORMAT(32bppRGBA), TRUE, TRUE, 11, TRUE},
         {WIC_PIXEL_FORMAT(32bppPRGBA), TRUE, TRUE, 11, TRUE},
-        {WIC_PIXEL_FORMAT(32bppGrayFloat), TRUE, TRUE, 12},
+        {WIC_PIXEL_FORMAT(32bppGrayFloat), TRUE, TRUE, 11},
 
         {WIC_PIXEL_FORMAT(48bppRGB), TRUE, TRUE, 35},
         {WIC_PIXEL_FORMAT(48bppBGR), TRUE, TRUE, 35, TRUE},
@@ -2421,6 +2422,7 @@ START_TEST(converter)
 
     test_conversion(&testdata_32bppRGBA, &testdata_32bppRGB, "RGBA -> RGB", FALSE);
     test_conversion(&testdata_32bppRGB, &testdata_32bppRGBA, "RGB -> RGBA", FALSE);
+    test_conversion(&testdata_32bppRGB, &testdata_32bppBGRA, "RGB -> BGRA", FALSE);
     test_conversion(&testdata_32bppRGBA, &testdata_32bppRGBA, "RGBA -> RGBA", FALSE);
     test_conversion(&testdata_32bppRGBA80, &testdata_32bppPRGBA, "RGBA -> PRGBA", FALSE);
 

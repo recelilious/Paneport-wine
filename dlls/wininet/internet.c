@@ -6,6 +6,7 @@
  * Copyright 2002 Jaco Greeff
  * Copyright 2002 TransGaming Technologies Inc.
  * Copyright 2004 Mike McCormack for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 3fef3b5d3a57 by James Hawkins, which deletes the files of broken downloads.
  *
  * Ulrich Czekalla
  * Aric Stewart
@@ -4685,10 +4686,10 @@ void req_file_release(req_file_t *req_file)
     if(InterlockedDecrement(&req_file->ref))
         return;
 
-    if(!req_file->is_committed)
-        DeleteFileW(req_file->file_name);
     if(req_file->file_handle && req_file->file_handle != INVALID_HANDLE_VALUE)
         CloseHandle(req_file->file_handle);
+    if(!req_file->is_committed)
+        DeleteFileW(req_file->file_name);
     free(req_file->file_name);
     free(req_file->url);
     free(req_file);
