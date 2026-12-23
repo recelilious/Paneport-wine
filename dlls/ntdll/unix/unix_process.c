@@ -60,6 +60,7 @@ struct ntdll_process first_process =
 {
     .unix_process.slot = 0,
     .threads = LIST_INIT( first_process.threads ),
+    .background_sends = LIST_INIT( first_process.background_sends ),
     NTDLL_PROCESS_INIT
 };
 
@@ -432,6 +433,7 @@ static struct ntdll_process *alloc_process( ULONG64 handle, unsigned int role )
     pthread_mutex_init( &process->dir_mutex, NULL );
     pthread_mutex_init( &process->threads_mutex, NULL );
     list_init( &process->threads );
+    list_init( &process->background_sends );
 
     mutex_lock( &process_slots_mutex );
     for (slot = process_slots + 1; slot < process_slots + ARRAY_SIZE(process_slots); slot++)
@@ -1276,6 +1278,7 @@ static BOOL reap_process( struct process_slot *slot, BOOL last )
     while (virtual_reap_process( process, 64 )) /* again */;
     file_reap_process( process );
     sync_reap_process( process );
+    socket_reap_process( process );
     close_std_fds( process );  /* of a process whose server went before it could wrap them */
     server_reap_process( process );
     free_process( process );
