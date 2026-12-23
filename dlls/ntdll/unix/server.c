@@ -47,6 +47,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -283,6 +284,29 @@ static unsigned int send_request( int request_fd, const struct __server_request_
 
 
 /***********************************************************************
+ *           skip_reply_data
+ *
+ * Takes the data of a reply that the caller's buffer cannot take, because it is a bad pointer of the
+ * program: the call fails then, and the next one finds its own reply. A system may have taken some
+ * of the data for the read that failed and not say so, and the server may still be sending a large
+ * reply. Less than the whole is there then, and nobody can tell where the next reply would start.
+ */
+static BOOL skip_reply_data( int reply_fd, size_t size )
+{
+    char buffer[1024];
+    int ret, left;
+
+    if (ioctl( reply_fd, FIONREAD, &left ) == -1 || left < size) return FALSE;
+    while (size)
+    {
+        if ((ret = read( reply_fd, buffer, min( size, sizeof(buffer) ))) > 0) size -= ret;
+        else if (!ret || errno != EINTR) return FALSE;
+    }
+    return TRUE;
+}
+
+
+/***********************************************************************
  *           read_reply_data
  *
  * Read data from the reply buffer; helper for wait_reply.
@@ -302,6 +326,7 @@ static unsigned int read_reply_data( int reply_fd, void *buffer, size_t size )
         if (!ret) break;
         if (errno == EINTR) continue;
         if (errno == EPIPE) break;
+        if (errno == EFAULT && skip_reply_data( reply_fd, size )) return STATUS_ACCESS_VIOLATION;
         server_protocol_perror("read");
     }
     /* the server closed the connection; time to die... */
