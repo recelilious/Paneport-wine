@@ -1102,7 +1102,7 @@ static void join_threads( struct ntdll_process *process, BOOL all )
     mutex_unlock( &process->threads_mutex );
 
     LIST_FOR_EACH_ENTRY( data, &joinable, struct thread_data, thread_entry )
-        pthread_join( data->pthread_id, NULL );
+        paneport_join_thread( data );
 }
 
 

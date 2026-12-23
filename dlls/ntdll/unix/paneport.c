@@ -709,8 +709,8 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
         paneport_log( PP_WINE_LOG_ERROR, "too many threads for thread control" );
 #ifdef __APPLE__
         /* the server's interruptions find no slot for the thread. The server still sets the thread's
-         * priority by the name, which libpthread's own right keeps until the thread has ended */
-        mach_port_deallocate( mach_task_self(), port );
+         * priority by the name, and whoever joins the thread gives the right back */
+        data->exit_port = port;
 #endif
     }
     if (bridge && bridge->mark_thread( PP_THREAD_MARK_GUEST ))
@@ -723,13 +723,12 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
  *
  * Undoes paneport_init_thread when the thread ends, before it closes its server pipes.
  *
- * The send right goes back once the slot is clear. An interruption that comes later finds no
- * slot for the name. One that found the slot before suspends the thread by its name, sees the
- * slot gone or owned again, and resumes whatever it suspended: libpthread's own right keeps the
- * name on this thread until the thread has ended, and a name given out again after that comes
- * with another serial.
+ * The send right stays for paneport_join_thread. An interruption that comes later finds no slot for
+ * the name. One that found the slot before suspends the thread by its name, sees the slot gone or
+ * owned again, and resumes whatever it suspended: the right keeps the name on this thread until the
+ * thread has been joined, and a name given out again after that comes with another serial.
  *
- * One gap stays open, between the end of the thread and the server's read of its closed pipes.
+ * One gap stays open, between the join of the thread and the server's read of its closed pipes.
  * Until then the server may still use the name, for an interruption that found the slot before or
  * for the thread's priority, and the name may already stand for something else: for another
  * thread, whose priority then changes or which stops for a moment, or for a port that is no
@@ -746,16 +745,52 @@ void paneport_exit_thread( struct thread_data *data )
     if (thread)
     {
 #ifdef __APPLE__
-        mach_port_t port = thread->port;
+        data->exit_port = thread->port;
 #endif
         WriteRelease( &thread->tid, 0 );
         data->paneport = NULL;
         WriteRelease( &thread->used, 0 );
-#ifdef __APPLE__
-        mach_port_deallocate( mach_task_self(), port );
-#endif
     }
     if (bridge) bridge->unmark_thread();
+}
+
+
+/***********************************************************************
+ *           paneport_join_thread
+ *
+ * Joins a thread that has left, and returns once nothing uses its memory any more.
+ *
+ * A thread ends on the kernel stack in its thread data. For a join, POSIX gives back only the stack
+ * that the thread was created with, and the first thread of a process has another one there. On
+ * Apple's systems the join of such a thread may return while the thread still runs its last steps.
+ * If its memory goes then, it faults, and the system finds no signal stack for the handler either and
+ * ends the whole Unix process with SIGILL. The right to the thread turns into a dead name when the
+ * system has ended the thread, which runs no code of the Unix process after that.
+ */
+void paneport_join_thread( struct thread_data *data )
+{
+    pthread_join( data->pthread_id, NULL );
+#ifdef __APPLE__
+    if (data->exit_port)
+    {
+        const unsigned int round = 50, patience = 2000000;  /* in microseconds */
+        mach_port_type_t type;
+        unsigned int waited = 0;
+
+        while (!mach_port_type( mach_task_self(), data->exit_port, &type ) &&
+               !(type & MACH_PORT_TYPE_DEAD_NAME) && waited < patience)
+        {
+            usleep( round );
+            waited += round;
+        }
+        if (waited)
+            paneport_log( waited < patience ? PP_WINE_LOG_INFO : PP_WINE_LOG_ERROR,
+                          "thread %04x still ran after its join, for %u us or more",
+                          (unsigned int)data->tid, waited );
+        mach_port_deallocate( mach_task_self(), data->exit_port );
+        data->exit_port = 0;
+    }
+#endif
 }
 
 

@@ -6,6 +6,7 @@
  * Changed for Paneport on 2026-12-04: the last chance of NtRaiseException names the exception and its first parameters in every case.
  * Changed for Paneport on 2026-12-22: counts the threads of each process, leaves the join of a killed thread and what an ended process leaves to the reaper in single-process mode, and no longer closes the process's descriptors at its last thread's end.
  * Changed for Paneport on 2026-12-22: in single-process mode, a thread that sets its own priority gets the class of service that fits.
+ * Changed for Paneport on 2026-12-23: in single-process mode, a thread's memory goes only once the system has ended the thread.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1581,7 +1582,8 @@ static DECLSPEC_NORETURN void exit_thread( int status )
     {
         if (data->pthread_id && (!paneport_mode || paneport_claim_thread( data )))
         {
-            pthread_join( data->pthread_id, NULL );
+            if (paneport_mode) paneport_join_thread( data );
+            else pthread_join( data->pthread_id, NULL );
             virtual_free_thread_data( data );
         }
     }

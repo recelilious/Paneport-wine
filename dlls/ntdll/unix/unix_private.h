@@ -295,6 +295,7 @@ struct thread_data
     int          lock_depth;        /* Paneport: how many locks of the Unix libraries the thread holds */
     struct held_lock locks[8];      /* Paneport: the first of them */
     int          guest_lock_depth;  /* Paneport: those below the guest code that runs, more than 0 in a callback only */
+    unsigned int exit_port;         /* Paneport: Apple's right to the thread, for paneport_join_thread */
     struct list  thread_entry;      /* Paneport: entry in the record's list of threads to join */
     BOOL         left;              /* Paneport: the thread entered pthread_exit_wrapper */
     BOOL         aborted;           /* Paneport: through abort_thread, so no thread of its own joins it */
@@ -584,6 +585,7 @@ extern BOOL paneport_add_guest_reservation( ULONG_PTR base, ULONG_PTR size, ULON
 extern void paneport_remove_guest_reservation( ULONG64 handle );
 extern void paneport_init_thread( struct thread_data *data, int unix_tid );
 extern void paneport_exit_thread( struct thread_data *data );
+extern void paneport_join_thread( struct thread_data *data );
 extern void paneport_set_thread_class( int base_priority );
 extern void paneport_log_first_thread(void);
 extern struct paneport_save_area *paneport_take_area( struct thread_data *data, ULONG64 *pc, ULONG64 *sp,
