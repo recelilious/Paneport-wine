@@ -14,6 +14,7 @@
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
  * Changed for Paneport on 2026-12-23: says in the host's log when the JIT code pool hands out a range for generated code, finds no room for an aligned view in a reserved area that holds no aligned address, and gives a process a copy of its own of an image's shared section that does not lie on host pages.
  * Changed for Paneport on 2026-12-23: carries Wine's commits dedead43f26e by Brendan Shanks and 45d4eab6918b by Alexandre Julliard, which correct the ends of a thread's stack and keep the workaround for Rosetta to x86-64.
+ * Changed for Paneport on 2026-12-23: raises no guard page exception for an access beside a guard page on the same host page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -7253,9 +7254,13 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
         struct thread_stack_info stack_info;
         if (!is_inside_thread_stack( data, page, &stack_info ))
         {
+            /* On a larger host page the guard may be on another page than the address. Windows raises
+             * nothing then, so the access runs again without the guard, which is lost. */
+            BOOL is_guard = (get_page_vprot( addr ) & VPROT_GUARD) != 0;
+
             set_page_vprot_bits( page, host_page_size, 0, VPROT_GUARD );
             mprotect_range( page, host_page_size, 0, 0 );
-            ret = STATUS_GUARD_PAGE_VIOLATION;
+            ret = is_guard ? STATUS_GUARD_PAGE_VIOLATION : STATUS_SUCCESS;
         }
         else ret = grow_thread_stack( data, page, &stack_info );
     }
