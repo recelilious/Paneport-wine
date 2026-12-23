@@ -706,6 +706,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     list_init( &process->rawinput_entry );
     list_init( &process->kernel_object );
     list_init( &process->thread_list );
+    list_init( &process->system_apc );
     list_init( &process->locks );
     list_init( &process->asyncs );
     list_init( &process->classes );

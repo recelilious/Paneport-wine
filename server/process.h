@@ -4,6 +4,7 @@
  * Copyright (C) 1999 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: keeps the number that ntdll gave a process.
  * Changed for Paneport on 2026-12-23: declares get_program_address and get_process_address.
+ * Changed for Paneport on 2026-12-23: gives a process a queue of system APCs for the thread that is the first to finish its system call.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -94,6 +95,7 @@ struct process
     struct pe_image_info image_info;      /* main exe image info */
     unsigned int         client;          /* Paneport: the number that ntdll gave the process, or 0 */
     unsigned int         role;            /* Paneport: what the process is to the session */
+    struct list          system_apc;      /* Paneport: for the first thread that waits or ends its system call */
 };
 
 /* process functions */

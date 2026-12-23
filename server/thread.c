@@ -6,6 +6,7 @@
  * Changed for Paneport on 2026-12-23: moves the addresses that a 32-bit program gives for another process's memory into that process's window, and in single-process mode repeats the interruption of a thread until the thread has answered it.
  * Changed for Paneport on 2026-12-23: carries Wine's commit 3d15b75cfa11 by Alexandre Julliard, which clears the error when a descriptor is found.
  * Changed for Paneport on 2026-12-23: in single-process mode, takes the registers of a thread that goes on with its system call, and gives such a thread a system APC only when no other can run it.
+ * Changed for Paneport on 2026-12-23: in single-process mode, lets the first thread that ends its system call run an APC that found all threads of its process in one.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -646,6 +647,8 @@ static void cleanup_thread( struct thread *thread )
     }
     clear_apc_queue( &thread->system_apc );
     clear_apc_queue( &thread->user_apc );
+    if (thread->process && thread->process->running_threads <= 1)  /* no other thread will run these */
+        clear_apc_queue( &thread->process->system_apc );
     free( thread->req_data );
     free( thread->reply_data );
     if (thread->request_fd) release_object( thread->request_fd );
@@ -1301,6 +1304,12 @@ static int wait_on_handles( const union select_op *select_op, unsigned int count
     return ret;
 }
 
+/* check if there is a system apc that the thread should run */
+static int has_system_apc( struct thread *thread )
+{
+    return !list_empty( &thread->system_apc ) || !list_empty( &thread->process->system_apc );
+}
+
 /* check if the thread waiting condition is satisfied */
 static int check_wait( struct thread *thread )
 {
@@ -1310,8 +1319,7 @@ static int check_wait( struct thread *thread )
 
     assert( wait );
 
-    if ((wait->flags & SELECT_INTERRUPTIBLE) && !list_empty( &thread->system_apc ))
-        return STATUS_KERNEL_APC;
+    if ((wait->flags & SELECT_INTERRUPTIBLE) && has_system_apc( thread )) return STATUS_KERNEL_APC;
 
     if ((wait->flags & SELECT_COOPERATIVE_SUSPEND) && thread->context)
     {
@@ -1584,7 +1592,7 @@ static void repeat_interruption( void *private )
     thread->interrupt_timeout = NULL;
     if ((context && context->status == STATUS_PENDING && !context->cooperative &&
          is_process_init_done( thread->process )) ||
-        (!list_empty( &thread->system_apc ) && !is_in_apc_wait( thread )))
+        (has_system_apc( thread ) && !is_in_apc_wait( thread )))
         interrupt_thread( thread );
 }
 
@@ -1612,16 +1620,28 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
         }
         if (!thread)
         {
-            /* then use the first one that accepts a signal, and one that runs a system call only when
-             * there is no other: it takes the APC once the call is done or waits */
+            int in_call = 0;
+
+            /* then use the first one that accepts a signal. When all run a system call, the APC is
+             * for the first of them that has done its call or waits. */
             LIST_FOR_EACH_ENTRY( candidate, &process->thread_list, struct thread, proc_entry )
             {
                 int ret;
 
                 if (paneport_mode && candidate->is_system) continue;
                 if (!(ret = interrupt_thread( candidate ))) continue;
-                if (!thread || ret != WINE_PANEPORT_THREAD_IN_CALL) thread = candidate;
-                if (ret != WINE_PANEPORT_THREAD_IN_CALL) break;
+                if (ret == WINE_PANEPORT_THREAD_IN_CALL) in_call = 1;
+                else
+                {
+                    thread = candidate;
+                    break;
+                }
+            }
+            if (!thread && in_call)
+            {
+                grab_object( apc );
+                list_add_tail( &process->system_apc, &apc->entry );
+                return 1;
             }
         }
         if (!thread) return 0;  /* nothing found */
@@ -1691,6 +1711,7 @@ static struct thread_apc *thread_dequeue_apc( struct thread *thread, int system 
     struct thread_apc *apc = NULL;
     struct list *ptr = list_head( system ? &thread->system_apc : &thread->user_apc );
 
+    if (!ptr && system) ptr = list_head( &thread->process->system_apc );
     if (ptr)
     {
         apc = LIST_ENTRY( ptr, struct thread_apc, entry );
