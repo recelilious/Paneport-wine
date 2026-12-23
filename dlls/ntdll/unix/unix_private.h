@@ -545,6 +545,8 @@ extern void copy_xstate( XSAVE_AREA_HEADER *dst, XSAVE_AREA_HEADER *src, UINT64 
 
 extern void set_process_instrumentation_callback( void *callback );
 
+extern void thread_contexts_to_server( struct context_data server_contexts[2], USHORT machine,
+                                       const void *native_context, const void *wow_context );
 extern void contexts_to_server( struct context_data server_contexts[2], CONTEXT *context );
 extern void *get_cpu_area( struct thread_data *data, USHORT machine );
 extern NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE_T commit_size );
@@ -603,6 +605,10 @@ extern BOOL paneport_is_killed( const struct thread_data *data );
 extern void paneport_interrupt_again( struct thread_data *data );
 extern void paneport_stop_now( struct thread_data *data );
 extern void paneport_stop_later( struct thread_data *data, CONTEXT *context );
+extern int paneport_interrupt_call( struct thread_data *data, ULONG64 sp, ULONG64 pc,
+                                    struct context_data *contexts );
+extern BOOL paneport_read_memory( void *dst, const void *src, SIZE_T size );
+extern BOOL paneport_write_memory( void *dst, const void *src, SIZE_T size );
 extern BOOL paneport_enter_slowpath( struct thread_data *data );
 extern BOOL paneport_take_slowpath( struct thread_data *data );
 extern BOOL paneport_fault_at_entry( struct thread_data *data, ULONG64 pc );

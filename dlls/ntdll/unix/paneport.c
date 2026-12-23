@@ -63,6 +63,7 @@
 #endif
 #ifdef __APPLE__
 # include <mach/mach.h>
+# include <mach/vm_map.h>
 # include <pthread/qos.h>
 # include <TargetConditionals.h>
 #endif
@@ -636,7 +637,12 @@ void paneport_log_counters(void)
  * writes the call's results into x0, x1 and the flags, keeping the new pc, or moves the new pc
  * back one instruction to restart the call. The trampoline therefore starts one instruction
  * after a slot that tells the restart apart, and the registers it saves already hold the
- * call's results. */
+ * call's results.
+ *
+ * A SIGUSR1 that finds the thread in one of Wine's system calls goes another way. There the thread may
+ * hold a lock that the server itself needs, such as the allocator's, so it must not stop, nor wait for
+ * a reply of the server. The server's thread marks it to stop when the call is done, and reads the
+ * registers of the program where the call saved them (paneport_interrupt_call). */
 
 #define PANEPORT_MAX_THREADS 4096
 
@@ -651,6 +657,7 @@ struct paneport_thread
                                   * not taken for the thread that had it before */
 #ifdef __APPLE__
     mach_port_t        port;     /* our own send right on the thread's port */
+    struct thread_data *data;    /* the thread's data, which stays while the thread has the slot */
 #endif
     LONG               pending;  /* PANEPORT_IRQ_ bits */
     LONG               injected; /* the trampoline is on its way */
@@ -712,6 +719,7 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
         thread->entry_fault = 0;
 #ifdef __APPLE__
         thread->port = port;
+        thread->data = data;
 #else
         thread->answer = PANEPORT_ANSWER_NONE;
 #endif
@@ -911,6 +919,30 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
 
 
 /***********************************************************************
+ *           paneport_read_memory
+ *
+ * Reads memory of a program through the kernel, which reports an error where an access of our own would
+ * fault, for a thread that must not fault.
+ */
+BOOL paneport_read_memory( void *dst, const void *src, SIZE_T size )
+{
+    vm_size_t done = 0;
+
+    return !vm_read_overwrite( mach_task_self(), (vm_address_t)src, size, (vm_address_t)dst, &done ) &&
+           done == size;
+}
+
+
+/***********************************************************************
+ *           paneport_write_memory
+ */
+BOOL paneport_write_memory( void *dst, const void *src, SIZE_T size )
+{
+    return !vm_write( mach_task_self(), (vm_address_t)dst, (vm_offset_t)src, size );
+}
+
+
+/***********************************************************************
  *           wait_for_user_boundary
  *
  * Waits until a suspended thread no longer runs, or waits uninterruptibly, inside the kernel.
@@ -954,6 +986,14 @@ static BOOL wait_for_user_boundary( unsigned int tid )
  * thread's code, allocates nothing and takes no lock while the thread is suspended; it waits
  * only for the kernel to bring the thread to its user boundary.
  *
+ * A SIGUSR1 looks first whether the thread runs one of Wine's system calls, and then leaves everything
+ * but its mark alone (paneport_interrupt_call): it aborts nothing, and the thread needs no trampoline.
+ * That look needs no user boundary either. Only the sp and the pc count for it, and a thread that still
+ * runs inside the kernel has those with which it came there. The kernel may change them before the
+ * thread goes on: the end of a call leaves both in the system call, a signal's handler goes back to
+ * them or to where a dispatcher looks for the mark, and before a handler's end the sp lies in the signal
+ * stack. All that follows is about the other way, with the trampoline.
+ *
  * The thread's system call is aborted safely right after each suspension, and the read waits
  * until the thread has reached its user boundary: a wait that the abort ends has the call's
  * result or restart written into the user state that is read, and an abort-woken thread runs
@@ -992,17 +1032,27 @@ static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int ro
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
     unsigned int round;
     LONG bit, serial;
+    int ret;
 
     if (sig == SIGQUIT) bit = PANEPORT_IRQ_QUIT;
     else if (sig == SIGUSR1) bit = PANEPORT_IRQ_USR1;
-    else return 1;  /* such as SIGINT for a console's Ctrl+C, which has no console here */
+    /* such as SIGINT for a console's Ctrl+C, which has no console here */
+    else return WINE_PANEPORT_THREAD_INTERRUPTED;
 
-    if (!(thread = find_thread( tid, &serial ))) return 0;
-    if (thread_suspend( tid ) != KERN_SUCCESS) return 0;
+    if (!(thread = find_thread( tid, &serial ))) return WINE_PANEPORT_THREAD_GONE;
+    if (thread_suspend( tid ) != KERN_SUCCESS) return WINE_PANEPORT_THREAD_GONE;
     if (!same_thread( thread, tid, serial ))
     {
         thread_resume( tid );
-        return 0;
+        return WINE_PANEPORT_THREAD_GONE;
+    }
+    if (sig == SIGUSR1 && !thread->injected &&
+        !thread_get_state( tid, ARM_THREAD_STATE64, (thread_state_t)&state, &count ) &&
+        (ret = paneport_interrupt_call( thread->data, arm_thread_state64_get_sp( state ),
+                                        arm_thread_state64_get_pc( state ), contexts )))
+    {
+        thread_resume( tid );
+        return ret;
     }
     InterlockedOr( &thread->pending, bit );
     if (sig == SIGQUIT) WriteRelease( &thread->killed, 1 );
@@ -1021,20 +1071,22 @@ static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int ro
             thread_resume( tid );
             if (round + 1 == rounds)
             {
-                if (rounds < PANEPORT_BOUNDARY_ROUNDS) return 1;  /* the caller comes back later */
+                /* the caller comes back later */
+                if (rounds < PANEPORT_BOUNDARY_ROUNDS) return WINE_PANEPORT_THREAD_INTERRUPTED;
                 InterlockedIncrement( &paneport_boundary_timeouts );
                 paneport_log( PP_WINE_LOG_WARNING, "thread control: thread %04x never reached its user "
                               "boundary, and its interruption stays pending", tid );
-                return 1;
+                return WINE_PANEPORT_THREAD_INTERRUPTED;
             }
             sched_yield();
-            if (thread_suspend( tid ) != KERN_SUCCESS) return 0;
+            if (thread_suspend( tid ) != KERN_SUCCESS) return WINE_PANEPORT_THREAD_GONE;
             if (!same_thread( thread, tid, serial ))
             {
                 thread_resume( tid );
-                return 0;
+                return WINE_PANEPORT_THREAD_GONE;
             }
         }
+        count = ARM_THREAD_STATE64_COUNT;
         if (thread_get_state( tid, ARM_THREAD_STATE64, (thread_state_t)&state, &count ))
             goto failed;
         thread->pc = arm_thread_state64_get_pc( state );
@@ -1051,13 +1103,13 @@ static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int ro
     /* the trampoline has not saved the registers yet: the thread may still wait in the kernel */
     else if (!thread->area) abort_call( tid );
     thread_resume( tid );
-    return 1;
+    return WINE_PANEPORT_THREAD_INTERRUPTED;
 
 failed:
     /* a thread whose state cannot be read or written is ending */
     __atomic_fetch_and( &thread->pending, ~bit, __ATOMIC_SEQ_CST );
     thread_resume( tid );
-    return 0;
+    return WINE_PANEPORT_THREAD_GONE;
 }
 
 

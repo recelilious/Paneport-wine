@@ -6,7 +6,7 @@
  * Changed for Paneport on 2026-12-04: the last chance of NtRaiseException names the exception and its first parameters in every case.
  * Changed for Paneport on 2026-12-22: counts the threads of each process, leaves the join of a killed thread and what an ended process leaves to the reaper in single-process mode, and no longer closes the process's descriptors at its last thread's end.
  * Changed for Paneport on 2026-12-22: in single-process mode, a thread that sets its own priority gets the class of service that fits.
- * Changed for Paneport on 2026-12-23: has a thread that must stop before a callback go back to the callback's start.
+ * Changed for Paneport on 2026-12-23: has a thread that must stop before a callback go back to the callback's start, and gives the server the registers of another thread too.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1068,28 +1068,36 @@ static NTSTATUS context_from_server( void *dst, const struct context_data *from,
 
 
 /***********************************************************************
- *           contexts_to_server
+ *           thread_contexts_to_server
+ *
+ * The registers of any thread, whose process runs a program for this machine.
  */
-void contexts_to_server( struct context_data server_contexts[2], CONTEXT *context )
+void thread_contexts_to_server( struct context_data server_contexts[2], USHORT machine,
+                                const void *native_context, const void *wow_context )
 {
     unsigned int count = 0;
-    void *native_context = get_native_context( context );
-    void *wow_context = get_wow_context( context );
 
     if (native_context)
     {
         context_to_server( &server_contexts[count++], native_machine, native_context, native_machine );
-        if (wow_context) context_to_server( &server_contexts[count++], main_image_info.Machine,
-                                            wow_context, main_image_info.Machine );
-        else if (native_machine != main_image_info.Machine)
-            context_to_server( &server_contexts[count++], main_image_info.Machine,
-                               native_context, native_machine );
+        if (wow_context) context_to_server( &server_contexts[count++], machine, wow_context, machine );
+        else if (native_machine != machine)
+            context_to_server( &server_contexts[count++], machine, native_context, native_machine );
     }
     else
-        context_to_server( &server_contexts[count++], native_machine,
-                           wow_context, main_image_info.Machine );
+        context_to_server( &server_contexts[count++], native_machine, wow_context, machine );
 
     if (count < 2) memset( &server_contexts[1], 0, sizeof(server_contexts[1]) );
+}
+
+
+/***********************************************************************
+ *           contexts_to_server
+ */
+void contexts_to_server( struct context_data server_contexts[2], CONTEXT *context )
+{
+    thread_contexts_to_server( server_contexts, main_image_info.Machine,
+                               get_native_context( context ), get_wow_context( context ) );
 }
 
 

@@ -1066,6 +1066,9 @@ static int interrupt_paneport_thread( struct thread *thread )
         break;
     case WINE_PANEPORT_THREAD_IN_CALL:
         if (!need_context) break;
+        /* the thread brings the registers itself when these are not of its process's kind */
+        if (regs[0].machine != native_machine ||
+            (regs[1].machine && regs[1].machine != thread->process->machine)) break;
         set_context_registers( thread, &regs[0], regs[1].machine ? &regs[1] : NULL, IN_CALL_COOKIE );
         if (list_empty( &thread->system_apc )) return ret;
         break;
