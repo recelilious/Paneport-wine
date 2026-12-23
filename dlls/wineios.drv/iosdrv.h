@@ -46,6 +46,7 @@
 #include "wine/debug.h"
 #include "wine/gdi_driver.h"
 #include "wine/server.h"
+#include "picture.h"
 #include "unixlib.h"
 
 /* messages that the driver posts to its windows */
@@ -84,6 +85,9 @@ extern BOOL iosdrv_active_wanted(void);
 extern void iosdrv_compose_later(void);  /* lock held */
 extern void iosdrv_get_mode_size( SIZE *size );  /* lock held */
 extern SIZE iosdrv_monitor_size(void);
+extern void iosdrv_update_picture(void);  /* lock held */
+extern void iosdrv_get_picture( struct iosdrv_picture *picture );  /* with the signals blocked */
+extern void iosdrv_get_canvas( double width, double height, struct iosdrv_canvas *canvas );  /* lock held */
 extern void iosdrv_wait_for_present(void);
 extern void iosdrv_report_present(void);
 
@@ -103,6 +107,8 @@ extern void iosdrv_update_cursor_position( BOOL reveal );  /* without a lock */
 extern void iosdrv_compose(void);       /* lock held, and given up while it waits for the GPU */
 extern BOOL iosdrv_window_visible( HWND hwnd );  /* lock held */
 extern HWND iosdrv_toplevel_window( HWND hwnd );
+extern BOOL iosdrv_client_rect( HWND hwnd, struct iosdrv_rect *rect );  /* without a lock */
+extern BOOL iosdrv_windows_above( HWND hwnd, struct iosdrv_rect *bounds );  /* lock held */
 extern SIZE iosdrv_desktop_size(void);
 extern void iosdrv_set_desktop_size( SIZE size );
 extern void iosdrv_fit_windows( SIZE old_size );
@@ -129,12 +135,22 @@ extern void iosdrv_cursor_set_image( void *image, int hot_x, int hot_y, UINT wid
 extern void iosdrv_cursor_move( int x, int y );
 extern void iosdrv_cursor_reveal(void);
 extern void iosdrv_cursor_refresh(void);
-extern void iosdrv_cursor_set_mode( UINT width, UINT height );
+extern void iosdrv_cursor_set_picture( const struct iosdrv_picture *mapping );
 extern void iosdrv_cursor_set_layer( void *layer );
 extern BOOL iosdrv_cursor_take(void);   /* on the main thread */
 extern void iosdrv_cursor_apply(void);  /* on the main thread, without the lock */
 
+/* overlay_ios.m, lock held: the windows above a swapchain's, in a sublayer like the cursor's, and by
+ * the same rules */
+extern void iosdrv_overlay_set( void *new_image, const struct iosdrv_rect *new_rect,
+                                const struct iosdrv_picture *mapping );
+extern void iosdrv_overlay_set_layer( void *layer );
+extern BOOL iosdrv_overlay_take(void);   /* on the main thread */
+extern void iosdrv_overlay_apply(void);  /* on the main thread, without the lock */
+
 /* metal_ios.m, lock held */
+extern HWND iosdrv_view_toplevel( struct iosdrv_rect *window );
+extern void iosdrv_update_views( HWND hwnd );  /* without the lock */
 extern BOOL iosdrv_view_has_layer(void);
 extern BOOL iosdrv_view_owns_layer( const void *view );
 extern void iosdrv_wait_presents(void);

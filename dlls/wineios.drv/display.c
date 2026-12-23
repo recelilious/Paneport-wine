@@ -27,6 +27,7 @@
 #include "config.h"
 
 #include <math.h>
+#include <string.h>
 
 #include "iosdrv.h"
 #include "wine/unix_paneport.h"
@@ -46,6 +47,15 @@ static UINT current_ratio;     /* the current mode's index in mode_ratios */
 static UINT current_frequency; /* the current mode's refresh rate */
 static BOOL active_wanted;     /* the program should have focus: the display is attached */
 static BOOL activation_changed; /* no thread has posted the last change of active_wanted yet */
+
+/* The part of the layer that a swapchain's picture may take, which is all of it: a layout that has
+ * the controls beside the picture will set a smaller one. */
+static struct iosdrv_area picture_frame = { 0, 0, 1, 1 };
+
+/* What the layer shows of the monitor. It changes with both locks and is read with either: input must
+ * not wait for a present that holds the driver's. picture_mutex is the last lock that a thread takes. */
+static struct iosdrv_picture picture;
+static pthread_mutex_t picture_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* the current mode's size, atomic: the width in the upper half. It changes under the lock and is
  * read without, since a present can hold the lock while a thread needs the size for an input */
@@ -74,6 +84,47 @@ SIZE iosdrv_monitor_size(void)
     return size;
 }
 
+/***********************************************************************
+ *           iosdrv_update_picture
+ *
+ * Works out what the layer shows: the window of the swapchain that has it, or the whole monitor.
+ * After every change of the mode, the views, or the windows. Lock held.
+ */
+void iosdrv_update_picture(void)
+{
+    static const struct iosdrv_area whole = { 0, 0, 1, 1 };
+    struct iosdrv_rect window, above;
+    struct iosdrv_picture new_picture;
+    HWND toplevel = iosdrv_view_toplevel( &window );
+    SIZE size;
+
+    iosdrv_get_mode_size( &size );
+    iosdrv_picture_fit( &new_picture, toplevel ? &window : NULL, size.cx, size.cy, display.width, display.height,
+                        toplevel ? &picture_frame : &whole );
+    /* a message box can stand beside the swapchain's window, and is shown there */
+    if (toplevel && iosdrv_windows_above( toplevel, &above )) iosdrv_picture_extend( &new_picture, &above );
+    if (!memcmp( &new_picture, &picture, sizeof(picture) )) return;
+
+    pthread_mutex_lock( &picture_mutex );
+    picture = new_picture;
+    pthread_mutex_unlock( &picture_mutex );
+    iosdrv_cursor_set_picture( &picture );
+}
+
+/* A signal that ended the thread here would leave the lock taken, so the caller blocks them. */
+void iosdrv_get_picture( struct iosdrv_picture *ret )
+{
+    pthread_mutex_lock( &picture_mutex );
+    *ret = picture;
+    pthread_mutex_unlock( &picture_mutex );
+}
+
+/* The drawables for an image of the swapchain that has the layer. Lock held. */
+void iosdrv_get_canvas( double width, double height, struct iosdrv_canvas *canvas )
+{
+    iosdrv_picture_canvas( &picture, width, height, display.width, display.height, canvas );
+}
+
 /* The mode or the screen's size changed. The cursor scales from the mode's pixels to the layer. Lock held. */
 static void update_mode_size(void)
 {
@@ -81,7 +132,9 @@ static void update_mode_size(void)
 
     iosdrv_get_mode_size( &size );
     __atomic_store_n( &mode_pixels, ((UINT64)size.cx << 32) | (UINT)size.cy, __ATOMIC_SEQ_CST );
-    iosdrv_cursor_set_mode( size.cx, size.cy );
+    iosdrv_update_picture();
+    /* the layer's size can change without the picture */
+    iosdrv_cursor_set_picture( &picture );
 }
 
 
