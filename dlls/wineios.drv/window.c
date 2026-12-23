@@ -195,7 +195,6 @@ BOOL iosdrv_windows_above( HWND hwnd, struct iosdrv_rect *bounds )
 /* Shows the windows above that of the swapchain that has the layer, or none without one. Lock held. */
 static void show_windows_above( HWND hwnd )
 {
-    struct iosdrv_picture picture;
     struct iosdrv_rect bounds = {0};
     struct window *window;
     void *image = NULL;
@@ -217,8 +216,7 @@ static void show_windows_above( HWND hwnd )
             free( bits );
         }
     }
-    iosdrv_get_picture( &picture );
-    iosdrv_overlay_set( image, &bounds, &picture );
+    iosdrv_overlay_set( image, &bounds );
 }
 
 
@@ -226,7 +224,7 @@ static void show_windows_above( HWND hwnd )
  *           iosdrv_compose
  *
  * Presents the windows, or shows those above a swapchain's while one has the layer. Every change of
- * the windows and the views comes here, so the picture follows them here too.
+ * the windows that the driver knows comes here, so the picture follows them here too.
  */
 void iosdrv_compose(void)
 {

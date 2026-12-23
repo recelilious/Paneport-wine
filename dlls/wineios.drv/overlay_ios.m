@@ -36,11 +36,12 @@
 
 /* While a swapchain has the layer, a message box or a menu above its window is one image in a CALayer
  * between the picture and the cursor. Without it the player would see a game that stands still and
- * takes no input. It costs a frame of the game nothing in the driver, and changes only when one of
- * those windows does. Like cursor_ios.m, this file includes no Windows header, iosdrv_mutex guards
+ * takes no input. It adds nothing to a frame of the game, and is made anew only when one of those
+ * windows changes, which holds the lock that the game's next drawable needs too. Like cursor_ios.m, this file includes no Windows header, iosdrv_mutex guards
  * what is not the main thread's, and only the main thread's job of layer_ios.m changes the layers. */
 
-void iosdrv_overlay_set( void *new_image, const struct iosdrv_rect *new_rect, const struct iosdrv_picture *mapping );
+void iosdrv_overlay_set( void *new_image, const struct iosdrv_rect *new_rect );
+void iosdrv_overlay_set_picture( const struct iosdrv_picture *mapping );
 void iosdrv_overlay_set_layer( void *layer );
 int iosdrv_overlay_take(void);
 void iosdrv_overlay_apply(void);
@@ -74,16 +75,21 @@ static struct
  * Shows the image, whose reference it takes, at a place on the monitor, or nothing with NULL. Lock
  * held, on any thread.
  */
-void iosdrv_overlay_set( void *new_image, const struct iosdrv_rect *new_rect, const struct iosdrv_picture *mapping )
+void iosdrv_overlay_set( void *new_image, const struct iosdrv_rect *new_rect )
 {
     if (!image && !new_image) return;
     CGImageRelease( image );
     image = new_image;
-    if (image)
-    {
-        rect = *new_rect;
-        picture = *mapping;
-    }
+    if (image) rect = *new_rect;
+    dirty = YES;
+    if (parent) iosdrv_layer_post();
+}
+
+/* What the layer shows of the monitor changed, and with it the image's place. Lock held, on any thread. */
+void iosdrv_overlay_set_picture( const struct iosdrv_picture *mapping )
+{
+    picture = *mapping;
+    if (!image) return;
     dirty = YES;
     if (parent) iosdrv_layer_post();
 }

@@ -250,14 +250,14 @@ static void release_all(void)
     }
 }
 
-/* Whether the pointer can get to less than the monitor, where the server keeps it anyway */
+/* Whether the swapchain's window is less than the monitor, where the server keeps the pointer anyway */
 static BOOL picture_is_part( struct iosdrv_picture *picture )
 {
     SIZE size = iosdrv_monitor_size();
 
     iosdrv_get_picture( picture );
-    return picture->reach.left > 0 || picture->reach.top > 0 ||
-           picture->reach.right < size.cx || picture->reach.bottom < size.cy;
+    return picture->window.left > 0 || picture->window.top > 0 ||
+           picture->window.right < size.cx || picture->window.bottom < size.cy;
 }
 
 /* A motion can take the pointer out of a picture that is smaller than the monitor, where the player

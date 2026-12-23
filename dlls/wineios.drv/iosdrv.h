@@ -142,8 +142,8 @@ extern void iosdrv_cursor_apply(void);  /* on the main thread, without the lock 
 
 /* overlay_ios.m, lock held: the windows above a swapchain's, in a sublayer like the cursor's, and by
  * the same rules */
-extern void iosdrv_overlay_set( void *new_image, const struct iosdrv_rect *new_rect,
-                                const struct iosdrv_picture *mapping );
+extern void iosdrv_overlay_set( void *new_image, const struct iosdrv_rect *new_rect );
+extern void iosdrv_overlay_set_picture( const struct iosdrv_picture *mapping );
 extern void iosdrv_overlay_set_layer( void *layer );
 extern BOOL iosdrv_overlay_take(void);   /* on the main thread */
 extern void iosdrv_overlay_apply(void);  /* on the main thread, without the lock */

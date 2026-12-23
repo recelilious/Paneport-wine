@@ -27,6 +27,7 @@
 #include "config.h"
 
 #include <math.h>
+#include <string.h>
 
 #include "picture.h"
 
@@ -34,6 +35,28 @@
 static int is_whole( const struct iosdrv_area *area )
 {
     return area->x == 0 && area->y == 0 && area->width == 1 && area->height == 1;
+}
+
+
+/* Places the source in its own shape, as large as fits into the frame, and centered there. */
+static void place_source( struct iosdrv_picture *picture, int mode_width, int mode_height,
+                          const struct iosdrv_area *frame )
+{
+    /* in fractions of the layer, at the size that the monitor has there without a frame */
+    double width = (double)(picture->source.right - picture->source.left) / mode_width;
+    double height = (double)(picture->source.bottom - picture->source.top) / mode_height;
+    double scale = fmin( frame->width / width, frame->height / height );
+
+    picture->area.width = width * scale;
+    picture->area.height = height * scale;
+    picture->area.x = frame->x + (frame->width - picture->area.width) / 2;
+    picture->area.y = frame->y + (frame->height - picture->area.height) / 2;
+}
+
+static struct iosdrv_area rect_to_layer( const struct iosdrv_picture *picture, const struct iosdrv_rect *rect )
+{
+    return iosdrv_picture_to_layer( picture, rect->left, rect->top, rect->right - rect->left,
+                                    rect->bottom - rect->top );
 }
 
 
@@ -47,36 +70,51 @@ static int is_whole( const struct iosdrv_area *area )
 void iosdrv_picture_fit( struct iosdrv_picture *picture, const struct iosdrv_rect *window, int mode_width,
                          int mode_height, int screen_width, int screen_height, const struct iosdrv_area *frame )
 {
-    const struct iosdrv_rect monitor = { 0, 0, mode_width, mode_height };
-    double width, height, scale;
+    const struct iosdrv_rect monitor = { 0, 0, mode_width, mode_height }, none = { 0, 0, 0, 0 };
     int covers = !window || window->left >= window->right || window->top >= window->bottom ||
                  (window->left <= 0 && window->top <= 0 &&
                   window->right >= mode_width && window->bottom >= mode_height);
 
     picture->source = covers ? monitor : *window;
-    picture->reach = picture->source;
-    picture->area = *frame;
+    picture->window = picture->source;
+    picture->above = none;
+    picture->area = picture->image = *frame;
     if (mode_width <= 0 || mode_height <= 0 || screen_width <= 0 || screen_height <= 0) return;
     if (covers && is_whole( frame )) return;
 
-    /* in fractions of the layer, at the size that the monitor has there without a frame */
-    width = (double)(picture->source.right - picture->source.left) / mode_width;
-    height = (double)(picture->source.bottom - picture->source.top) / mode_height;
-    scale = fmin( frame->width / width, frame->height / height );
-    picture->area.width = width * scale;
-    picture->area.height = height * scale;
-    picture->area.x = frame->x + (frame->width - picture->area.width) / 2;
-    picture->area.y = frame->y + (frame->height - picture->area.height) / 2;
+    place_source( picture, mode_width, mode_height, frame );
+    picture->image = picture->area;
 }
 
 
-/* Lets the pointer get to the rectangle too. */
-void iosdrv_picture_extend( struct iosdrv_picture *picture, const struct iosdrv_rect *rect )
+/***********************************************************************
+ *           iosdrv_picture_extend
+ *
+ * Adds the rectangle around the windows above the swapchain's. One that would lie partly outside
+ * the frame, as a message box does that Wine centers on the monitor and not on the game's window,
+ * makes the source larger, and everything in it smaller, until the frame holds both: the player
+ * must see such a window and touch it, or the game seems to hang.
+ */
+void iosdrv_picture_extend( struct iosdrv_picture *picture, const struct iosdrv_rect *above, int mode_width,
+                            int mode_height, const struct iosdrv_area *frame )
 {
-    if (rect->left < picture->reach.left) picture->reach.left = rect->left;
-    if (rect->top < picture->reach.top) picture->reach.top = rect->top;
-    if (rect->right > picture->reach.right) picture->reach.right = rect->right;
-    if (rect->bottom > picture->reach.bottom) picture->reach.bottom = rect->bottom;
+    static const double tolerance = 1e-9;
+    struct iosdrv_area area;
+
+    if (above->left >= above->right || above->top >= above->bottom || mode_width <= 0 || mode_height <= 0) return;
+    picture->above = *above;
+
+    area = rect_to_layer( picture, above );
+    if (area.x >= frame->x - tolerance && area.y >= frame->y - tolerance &&
+        area.x + area.width <= frame->x + frame->width + tolerance &&
+        area.y + area.height <= frame->y + frame->height + tolerance) return;
+
+    if (above->left < picture->source.left) picture->source.left = above->left;
+    if (above->top < picture->source.top) picture->source.top = above->top;
+    if (above->right > picture->source.right) picture->source.right = above->right;
+    if (above->bottom > picture->source.bottom) picture->source.bottom = above->bottom;
+    place_source( picture, mode_width, mode_height, frame );
+    picture->image = rect_to_layer( picture, &picture->window );
 }
 
 
@@ -84,14 +122,17 @@ void iosdrv_picture_extend( struct iosdrv_picture *picture, const struct iosdrv_
  *           iosdrv_picture_canvas
  *
  * The drawables for a swapchain's image of the size. The layer stretches a drawable to its own
- * size, so a drawable has the image's size when the picture fills the layer. Else it is the
- * smallest one that has the layer's shape and shows every pixel of the image, and the picture is a
- * part of it. An image of another shape than its window is stretched to the window's, as on Windows.
+ * size, so a drawable has the image's size when the image fills the layer. Else it is the smallest
+ * one that has the layer's shape and shows every pixel of the image, which takes a part of it. While
+ * a window above makes the image smaller it has the screen's size, since its size must not change
+ * with every step of a window that moves. An image of another shape than its window is stretched to
+ * the window's, as on Windows.
  */
 void iosdrv_picture_canvas( const struct iosdrv_picture *picture, double width, double height,
                             int screen_width, int screen_height, struct iosdrv_canvas *canvas )
 {
-    const struct iosdrv_area *area = &picture->area;
+    const struct iosdrv_area *area = &picture->image;
+    int extended = memcmp( &picture->source, &picture->window, sizeof(picture->source) ) != 0;
     double shape, limit, max_width = fmax( screen_width, width ), max_height = fmax( screen_height, height );
 
     canvas->width = canvas->picture_width = width;
@@ -99,11 +140,19 @@ void iosdrv_picture_canvas( const struct iosdrv_picture *picture, double width, 
     canvas->x = canvas->y = 0;
     if (is_whole( area ) || width < 1 || height < 1 || screen_width <= 0 || screen_height <= 0) return;
 
-    shape = (area->width * screen_width) / (area->height * screen_height);
-    if (width < height * shape) width = height * shape;
-    else height = width / shape;
-    width /= area->width;
-    height /= area->height;
+    if (extended)
+    {
+        width = screen_width;
+        height = screen_height;
+    }
+    else
+    {
+        shape = (area->width * screen_width) / (area->height * screen_height);
+        if (width < height * shape) width = height * shape;
+        else height = width / shape;
+        width /= area->width;
+        height /= area->height;
+    }
 
     /* no more pixels than the screen has, or than the image if that has more */
     limit = fmin( max_width / width, max_height / height );
@@ -121,13 +170,31 @@ void iosdrv_picture_canvas( const struct iosdrv_picture *picture, double width, 
 }
 
 
-/* Keeps a place on the monitor inside what the pointer can get to. */
+/* Moves a place to the nearest pixel of the rectangle, and returns the square of the way there. */
+static double move_into( const struct iosdrv_rect *rect, int *x, int *y )
+{
+    double way_x = *x, way_y = *y;
+
+    if (*x > rect->right - 1) *x = rect->right - 1;
+    if (*x < rect->left) *x = rect->left;
+    if (*y > rect->bottom - 1) *y = rect->bottom - 1;
+    if (*y < rect->top) *y = rect->top;
+    way_x -= *x;
+    way_y -= *y;
+    return way_x * way_x + way_y * way_y;
+}
+
+/* Keeps a place on the monitor inside the swapchain's window or the windows above it, whichever is
+ * nearer. Between them lies what the player does not see. */
 void iosdrv_picture_clamp( const struct iosdrv_picture *picture, int *x, int *y )
 {
-    if (*x > picture->reach.right - 1) *x = picture->reach.right - 1;
-    if (*x < picture->reach.left) *x = picture->reach.left;
-    if (*y > picture->reach.bottom - 1) *y = picture->reach.bottom - 1;
-    if (*y < picture->reach.top) *y = picture->reach.top;
+    int above_x = *x, above_y = *y;
+    double way = move_into( &picture->window, x, y );
+
+    if (picture->above.left >= picture->above.right) return;
+    if (move_into( &picture->above, &above_x, &above_y ) >= way) return;
+    *x = above_x;
+    *y = above_y;
 }
 
 

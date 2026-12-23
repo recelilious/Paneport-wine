@@ -326,6 +326,9 @@ static void *create_view( void *window )
     iosdrv_update_picture();
     iosdrv_unlock();
     iosdrv_update_views( window );
+    iosdrv_lock();
+    if (iosdrv_view_has_layer()) iosdrv_compose();  /* a window can lie above it already */
+    iosdrv_unlock();
     return view;
 }
 
@@ -466,7 +469,10 @@ static void *next_drawable( void *handle, struct iosdrv_metal_picture *picture )
         picture->y = view->canvas.y;
         picture->width = view->canvas.picture_width;
         picture->height = view->canvas.picture_height;
-        picture->whole = picture->width == view->canvas.width && picture->height == view->canvas.height;
+        /* only an image that the drawable has pixel for pixel: a window that nearly has the screen's
+         * shape can fill a drawable of another size than its image */
+        picture->whole = picture->width == view->canvas.width && picture->height == view->canvas.height &&
+                         view->canvas.width == view->size.width && view->canvas.height == view->size.height;
     }
     iosdrv_unlock();
 

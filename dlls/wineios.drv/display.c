@@ -101,14 +101,15 @@ void iosdrv_update_picture(void)
     iosdrv_get_mode_size( &size );
     iosdrv_picture_fit( &new_picture, toplevel ? &window : NULL, size.cx, size.cy, display.width, display.height,
                         toplevel ? &picture_frame : &whole );
-    /* a message box can stand beside the swapchain's window, and is shown there */
-    if (toplevel && iosdrv_windows_above( toplevel, &above )) iosdrv_picture_extend( &new_picture, &above );
+    if (toplevel && iosdrv_windows_above( toplevel, &above ))
+        iosdrv_picture_extend( &new_picture, &above, size.cx, size.cy, &picture_frame );
     if (!memcmp( &new_picture, &picture, sizeof(picture) )) return;
 
     pthread_mutex_lock( &picture_mutex );
     picture = new_picture;
     pthread_mutex_unlock( &picture_mutex );
     iosdrv_cursor_set_picture( &picture );
+    iosdrv_overlay_set_picture( &picture );
 }
 
 /* A signal that ended the thread here would leave the lock taken, so the caller blocks them. */
@@ -135,6 +136,7 @@ static void update_mode_size(void)
     iosdrv_update_picture();
     /* the layer's size can change without the picture */
     iosdrv_cursor_set_picture( &picture );
+    iosdrv_overlay_set_picture( &picture );
 }
 
 

@@ -42,8 +42,10 @@ struct iosdrv_area
 struct iosdrv_picture
 {
     struct iosdrv_rect source;  /* the pixels of the monitor that it shows */
-    struct iosdrv_rect reach;   /* the pixels of the monitor that the pointer can get to */
     struct iosdrv_area area;    /* where the source lies in the layer */
+    struct iosdrv_rect window;  /* the part of the source that the swapchain's image is for */
+    struct iosdrv_area image;   /* where that lies in the layer */
+    struct iosdrv_rect above;   /* around the windows above it, which the pointer gets to too, or empty */
 };
 
 /* the size of a swapchain's drawables, and the part of them that its image takes */
@@ -56,7 +58,8 @@ struct iosdrv_canvas
 extern void iosdrv_picture_fit( struct iosdrv_picture *picture, const struct iosdrv_rect *window, int mode_width,
                                 int mode_height, int screen_width, int screen_height,
                                 const struct iosdrv_area *frame );
-extern void iosdrv_picture_extend( struct iosdrv_picture *picture, const struct iosdrv_rect *rect );
+extern void iosdrv_picture_extend( struct iosdrv_picture *picture, const struct iosdrv_rect *above, int mode_width,
+                                   int mode_height, const struct iosdrv_area *frame );
 extern void iosdrv_picture_canvas( const struct iosdrv_picture *picture, double width, double height,
                                    int screen_width, int screen_height, struct iosdrv_canvas *canvas );
 extern void iosdrv_picture_to_monitor( const struct iosdrv_picture *picture, double x, double y,
