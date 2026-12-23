@@ -530,6 +530,20 @@ static int has_waiting_dock_host(void)
     return 0;
 }
 
+/* terminate every process but the Dock host */
+static void kill_programs(void)
+{
+    struct process *process;
+
+restart:
+    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+    {
+        if (process->role == WINE_PANEPORT_ROLE_DOCK_HOST) continue;
+        terminate_process( process, NULL, 1 );
+        goto restart;
+    }
+}
+
 /* callback for server shutdown */
 static void server_shutdown_timeout( void *arg )
 {
@@ -546,9 +560,14 @@ static void server_shutdown_timeout( void *arg )
         if (shutdown_event) set_event( shutdown_event );
         if (paneport_mode)
         {
-            /* the Dock host may sign off; nothing else that runs still has something to do */
-            timeout_t timeout = has_waiting_dock_host() ? paneport_sign_off_timeout() : 0;
+            timeout_t timeout = 0;
 
+            /* the Dock host may sign off; nothing else that runs still has something to do */
+            if (has_waiting_dock_host())
+            {
+                timeout = paneport_sign_off_timeout();
+                kill_programs();
+            }
             shutdown_timeout = add_timeout_user( timeout, server_shutdown_timeout, NULL );
             close_master_socket( timeout + 2 * -TICKS_PER_SEC );
             break;
@@ -958,26 +977,14 @@ void terminate_client_process( unsigned int client, int exit_code )
 /* end the session, as the host asks: at once, but for a Dock host that wants to sign off */
 void stop_paneport_session(void)
 {
-    struct process *process;
-
     if (shutdown_stage > 1 || !has_waiting_dock_host())
     {
         shutdown_master_socket();
         return;
     }
-    if (!shutdown_stage)
-    {
-        if (shutdown_timeout) remove_timeout_user( shutdown_timeout );
-        server_shutdown_timeout( NULL );
-    }
-
-restart:
-    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
-    {
-        if (process->role == WINE_PANEPORT_ROLE_DOCK_HOST) continue;
-        terminate_process( process, NULL, 1 );
-        goto restart;
-    }
+    if (shutdown_stage) return;  /* the Dock host signs off already */
+    if (shutdown_timeout) remove_timeout_user( shutdown_timeout );
+    server_shutdown_timeout( NULL );
 }
 
 /* kill all processes being attached to a console renderer */

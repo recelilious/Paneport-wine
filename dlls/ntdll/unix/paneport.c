@@ -2146,6 +2146,11 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         return PP_WINE_E_OUT_OF_MEMORY;
     }
     if (!paneport_set_program_lists( session )) return PP_WINE_E_OUT_OF_MEMORY;
+    if (!paneport_set_shares( session ))
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "the session names an unknown share of the JIT pool" );
+        return PP_WINE_E_INVALID_ARGUMENT;
+    }
     if (!paneport_init_paths( session ))
     {
         paneport_log( PP_WINE_LOG_ERROR, "the session's folders are not absolute paths, or its "

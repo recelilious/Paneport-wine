@@ -1438,27 +1438,66 @@ void paneport_wait_for_reaper(void)
 }
 
 
+/* The classes of generated code, as the session's configuration names them. The session's start sets
+ * them, and nothing changes them after that. */
+static enum code_class title_class   = CODE_CLASS_LARGE;
+static enum code_class program_class = CODE_CLASS_MEDIUM;
+static enum code_class helper_class  = CODE_CLASS_SMALL;
+
+
+/***********************************************************************
+ *           set_share
+ */
+static BOOL set_share( enum code_class *code_class, uint32_t share )
+{
+    switch (share)
+    {
+    case 0: return TRUE;
+    case WINE_PANEPORT_SHARE_TINY:   *code_class = CODE_CLASS_TINY; return TRUE;
+    case WINE_PANEPORT_SHARE_SMALL:  *code_class = CODE_CLASS_SMALL; return TRUE;
+    case WINE_PANEPORT_SHARE_MEDIUM: *code_class = CODE_CLASS_MEDIUM; return TRUE;
+    case WINE_PANEPORT_SHARE_LARGE:  *code_class = CODE_CLASS_LARGE; return TRUE;
+    default: return FALSE;
+    }
+}
+
+
+/***********************************************************************
+ *           paneport_set_shares
+ *
+ * Takes the shares of the host's JIT code pool from the session's configuration, when the session
+ * starts. FALSE for a value that is none.
+ */
+BOOL paneport_set_shares( const struct wine_paneport_session *session )
+{
+    if (session->struct_size < sizeof(*session)) return TRUE;
+    return set_share( &title_class, session->title_share ) &&
+           set_share( &program_class, session->program_share ) &&
+           set_share( &helper_class, session->helper_share );
+}
+
+
 /***********************************************************************
  *           admit_process
  *
  * Has the memory manager keep room in the host's JIT code pool for the code that a new process will
- * generate, before the server gets to know the process. A program that the host launches for the
- * title gets the most. So does the first one that the Dock host starts and that is no helper, since
- * it is the game or what starts the game. A helper gets the least.
+ * generate, before the server gets to know the process. The title's program is the one that the host
+ * launches for it, or the first one that the Dock host starts and that is no helper, since that is
+ * the game or what starts the game.
  */
 static BOOL admit_process( struct ntdll_process *process )
 {
     const LONG client = get_process_slot( process )->client;
-    enum code_class code_class = CODE_CLASS_MEDIUM;
+    enum code_class code_class = program_class;
     struct ntdll_process *parent;
 
-    if (process->role == WINE_PANEPORT_ROLE_HELPER) code_class = CODE_CLASS_SMALL;
+    if (process->role == WINE_PANEPORT_ROLE_HELPER) code_class = helper_class;
     else if (process->launched)
     {
-        if (process->role == WINE_PANEPORT_ROLE_TITLE) code_class = CODE_CLASS_LARGE;
+        if (process->role == WINE_PANEPORT_ROLE_TITLE) code_class = title_class;
     }
     else if ((parent = get_process())->role == WINE_PANEPORT_ROLE_DOCK_HOST &&
-             !InterlockedCompareExchange( &parent->game_client, client, 0 )) code_class = CODE_CLASS_LARGE;
+             !InterlockedCompareExchange( &parent->game_client, client, 0 )) code_class = title_class;
 
     if (!virtual_admit_process( process, code_class )) return TRUE;
     errno = ENOMEM;

@@ -111,7 +111,22 @@ struct wine_paneport_session
     const char *helper_programs;
                                 /* the programs that run as helpers, which don't keep the session:
                                    the same form; or NULL */
+    uint32_t    title_share;    /* which WINE_PANEPORT_SHARE_ of the JIT pool the title's program
+                                   gets: the one that the host launches, or the first one that a
+                                   Dock host starts and that is no helper; 0 for _LARGE */
+    uint32_t    program_share;  /* any other program's share, the Dock host's too; 0 for _MEDIUM */
+    uint32_t    helper_share;   /* a helper's share; 0 for _SMALL */
+    uint32_t    reserved2;      /* 0 */
 };
+
+/* The shares of the JIT pool that a process can get for the code that it generates. The room of a
+ * share is kept free for the process, which may take more as long as there is room that is kept
+ * for no other. When a share does not fit, the process gets a smaller one, and when the smallest
+ * does not fit, it does not start. */
+#define WINE_PANEPORT_SHARE_TINY   1  /*   4 MiB */
+#define WINE_PANEPORT_SHARE_SMALL  2  /*  16 MiB */
+#define WINE_PANEPORT_SHARE_MEDIUM 3  /*  52 MiB */
+#define WINE_PANEPORT_SHARE_LARGE  4  /* 100 MiB */
 
 /* The sizes of a session without the members of versions 3, 4 and 6. */
 #define WINE_PANEPORT_SESSION_SIZE_V2 offsetof(struct wine_paneport_session, address_limit)
