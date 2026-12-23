@@ -1818,7 +1818,8 @@ void kill_thread( struct thread *thread, int violent_death )
     cleanup_thread( thread );
     release_unix_tid( thread );
     remove_process_thread( thread->process, thread );
-    if (!thread->process->running_threads) clear_apc_queue( &thread->process->system_apc );
+    /* a system thread may never look at the queue, and queue_apc passes it over */
+    if (!thread->process->user_threads) clear_apc_queue( &thread->process->system_apc );
     release_object( thread );
 }
 

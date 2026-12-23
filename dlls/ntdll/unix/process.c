@@ -773,7 +773,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     TRACE( "%s image %s cmdline %s parent %p machine %x\n", debugstr_us( &path ),
            debugstr_us( &params->ImagePathName ), debugstr_us( &params->CommandLine ), parent, machine );
 
-    /* a debugger stops the threads of a process, which can hold locks that all processes share there */
+    /* no program has shown a need for a debugger there, and none has been tried */
     if (paneport_mode && debug) return STATUS_NOT_SUPPORTED;
 
     /* only a Unix process has a current folder of its own */
