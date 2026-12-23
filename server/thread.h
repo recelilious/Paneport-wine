@@ -82,7 +82,7 @@ struct thread
     int                    unix_pid;      /* Unix pid of client */
     int                    unix_tid;      /* Unix tid of client */
     struct context        *context;       /* current context */
-    struct timeout_user   *interrupt_timeout; /* repeats an interruption that the thread did not answer yet */
+    struct timeout_user   *interrupt_timeout; /* repeats an interruption until it is answered */
     client_ptr_t           suspend_cookie;/* wait cookie of suspending select */
     client_ptr_t           teb;           /* TEB address (in client address space) */
     client_ptr_t           entry_point;   /* entry point (in client address space) */

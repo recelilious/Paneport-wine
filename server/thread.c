@@ -1015,7 +1015,11 @@ static int interrupt_thread( struct thread *thread )
 {
     if (!send_thread_signal( thread, SIGUSR1 )) return 0;
     if (paneport_mode && !thread->interrupt_timeout)
+    {
+        /* the call may have waited 100 ms for the thread, and others need the server before the next */
+        set_current_time();
         thread->interrupt_timeout = add_timeout_user( -TICKS_PER_SEC / 10, repeat_interruption, thread );
+    }
     return 1;
 }
 
