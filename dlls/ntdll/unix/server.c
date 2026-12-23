@@ -5,6 +5,7 @@
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the server socket from the launch, makes each thread one that thread control can interrupt, skips the task port and the host's main thread, reports the start, and closes a process's descriptors at its end.
  * Changed for Paneport on 2026-11-30: builds for iOS, which has no bootstrap server to send the task port to.
  * Changed for Paneport on 2026-12-22: keeps the connection to the server and the cache of descriptors in the record of the process, which the reaper closes at the process's end in single-process mode, and sets the signals of the server's calls and the machine once.
+ * Changed for Paneport on 2026-12-23: fails only the call when no descriptor is free for one that the server sends.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1082,7 +1083,8 @@ void CDECL wine_server_send_fd( int fd )
 /***********************************************************************
  *           receive_fd
  *
- * Receive a file descriptor passed from the server.
+ * Receive a file descriptor passed from the server. Returns -1 without one when the table of the
+ * descriptors is full, which every process shares in single-process mode.
  */
 int wine_server_receive_fd( obj_handle_t *handle )
 {
@@ -1110,7 +1112,10 @@ int wine_server_receive_fd( obj_handle_t *handle )
             for (cmsg = CMSG_FIRSTHDR( &msghdr ); cmsg; cmsg = CMSG_NXTHDR( &msghdr, cmsg ))
             {
                 if (cmsg->cmsg_level != SOL_SOCKET) continue;
-                if (cmsg->cmsg_type == SCM_RIGHTS) fd = *(int *)CMSG_DATA(cmsg);
+                if (cmsg->cmsg_type == SCM_RIGHTS)
+                {
+                    if (cmsg->cmsg_len >= CMSG_LEN( sizeof(fd) )) fd = *(int *)CMSG_DATA(cmsg);
+                }
 #ifdef SCM_CREDENTIALS
                 else if (cmsg->cmsg_type == SCM_CREDENTIALS)
                 {
@@ -1125,6 +1130,15 @@ int wine_server_receive_fd( obj_handle_t *handle )
         if (!ret) break;
         if (errno == EINTR) continue;
         if (errno == EPIPE) break;
+        if (errno == EMFILE || errno == ENFILE || errno == EMSGSIZE)
+        {
+            /* The table is full. Linux delivers the message without the descriptor then. Where the
+             * call fails instead, the rest of the message may still be there, and the next receipt
+             * must not take it for its own. */
+            do ret = recv( get_process()->fd_socket, handle, sizeof(*handle), MSG_DONTWAIT );
+            while (ret == -1 && errno == EINTR);
+            return -1;
+        }
         server_protocol_perror("recvmsg");
     }
     /* the server closed the connection; time to die... */
@@ -1867,7 +1881,8 @@ void server_init_process( struct thread_data *data )
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
 
     /* receive the first thread request fd on the main socket */
-    data->request_fd = wine_server_receive_fd( &version );
+    if ((data->request_fd = wine_server_receive_fd( &version )) == -1)
+        server_protocol_error( "no descriptor is free for the requests\n" );
 
 #ifdef SO_PASSCRED
     /* now that we hopefully received the server_pid, disable SO_PASSCRED */
