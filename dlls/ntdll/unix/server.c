@@ -5,6 +5,7 @@
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the server socket from the launch, makes each thread one that thread control can interrupt, skips the task port and the host's main thread, reports the start, and closes a process's descriptors at its end.
  * Changed for Paneport on 2026-11-30: builds for iOS, which has no bootstrap server to send the task port to.
  * Changed for Paneport on 2026-12-22: closes the launch's standard handles too when a process ends before it took them.
+ * Changed for Paneport on 2026-12-23: waits for the server in single-process mode in a call that thread control can end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31,6 +32,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #ifdef HAVE_LWP_H
 #include <lwp.h>
 #endif
@@ -378,6 +380,16 @@ static int wait_select_reply( int wait_fd[2], void *cookie )
     for (;;)
     {
         int ret;
+
+        /* In single-process mode a thread that another one suspends has to leave its wait and hand
+         * its registers over. Apple's read goes on through the interruption, its poll ends
+         * (paneport_interrupt_thread). Nobody else reads the pipe, so the read then finds the reply. */
+        if (paneport_mode)
+        {
+            struct pollfd pfd = { .fd = wait_fd[0], .events = POLLIN };
+
+            if (poll( &pfd, 1, -1 ) == -1 && errno == EINTR) continue;
+        }
         ret = read( wait_fd[0], &reply, sizeof(reply) );
         if (ret == sizeof(reply))
         {
