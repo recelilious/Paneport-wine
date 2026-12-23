@@ -2,6 +2,7 @@
  * WoW64 synchronization objects and functions
  *
  * Copyright 2021 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: tells the modules of a debugged 32-bit process from the 64-bit ones by its window.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1675,6 +1676,25 @@ static NTSTATUS get_image_machine( HANDLE handle, USHORT *machine )
     return status;
 }
 
+/* whether an address of a debugged process is out of reach of its 32-bit code; with windows, the
+ * 64-bit PEB of a 32-bit process lies in the window of that process, as its 32-bit modules do */
+static BOOL is_64bit_address( const CLIENT_ID *id, const void *addr )
+{
+    OBJECT_ATTRIBUTES attr = { sizeof(attr) };
+    CLIENT_ID process_id = { id->UniqueProcess };
+    PROCESS_BASIC_INFORMATION info;
+    NTSTATUS status;
+    HANDLE process;
+
+    if (!((ULONG_PTR)addr >> 32)) return FALSE;
+    if (!wow64_window_base()) return TRUE;
+
+    if (NtOpenProcess( &process, PROCESS_QUERY_LIMITED_INFORMATION, &attr, &process_id )) return TRUE;
+    status = NtQueryInformationProcess( process, ProcessBasicInformation, &info, sizeof(info), NULL );
+    NtClose( process );
+    return status || (ULONG_PTR)addr >> 32 != (ULONG_PTR)info.PebBaseAddress >> 32;
+}
+
 /* helper to wow64_NtWaitForDebugEvent; only pass debug events for current machine */
 static BOOL filter_out_state_change( HANDLE handle, DBGUI_WAIT_STATE_CHANGE *state )
 {
@@ -1683,7 +1703,7 @@ static BOOL filter_out_state_change( HANDLE handle, DBGUI_WAIT_STATE_CHANGE *sta
     switch (state->NewState)
     {
     case DbgLoadDllStateChange:
-        filter_out = ((ULONG64)state->StateInfo.LoadDll.BaseOfDll >> 32) != 0;
+        filter_out = is_64bit_address( &state->AppClientId, state->StateInfo.LoadDll.BaseOfDll );
         if (!filter_out)
         {
             USHORT machine;
@@ -1691,7 +1711,7 @@ static BOOL filter_out_state_change( HANDLE handle, DBGUI_WAIT_STATE_CHANGE *sta
         }
         break;
     case DbgUnloadDllStateChange:
-        filter_out = ((ULONG_PTR)state->StateInfo.UnloadDll.BaseAddress >> 32) != 0;
+        filter_out = is_64bit_address( &state->AppClientId, state->StateInfo.UnloadDll.BaseAddress );
         break;
     default:
         filter_out = FALSE;

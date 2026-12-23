@@ -1,3 +1,4 @@
+# Changed for Paneport on 2026-12-22: builds window32.c.
 MODULE    = wow64win.dll
 IMPORTS   = wow64 win32u ntdll
 ENABLE_ARCHS = aarch64 x86_64
@@ -7,4 +8,5 @@ EXTRADLLFLAGS = -nodefaultlibs
 SOURCES = \
 	gdi.c \
 	syscall.c \
-	user.c
+	user.c \
+	window32.c

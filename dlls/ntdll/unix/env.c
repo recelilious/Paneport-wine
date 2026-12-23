@@ -5,6 +5,7 @@
  * Copyright 2003       Eric Pouech
  * Changed for Paneport on 2026-11-23, 2026-11-24 and 2026-11-25: in single-process mode, takes the standard handles from the launch, starts in the program's folder, runs the boot step in the process instead of wineboot, runs a program not at its base instead of starting it through start.exe, and ends the app through the host instead of exiting after the help of WINEDLLOVERRIDES.
  * Changed for Paneport on 2026-12-22: keeps the process's identity, arguments and user locale in the record of the process, and leaves the name of the Unix process alone in single-process mode.
+ * Changed for Paneport on 2026-12-22: in single-process mode, logs where the main image lies, and refuses a program without relocations whose base is taken instead of running it elsewhere.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1885,6 +1886,37 @@ static void init_peb( RTL_USER_PROCESS_PARAMETERS *params, BOOL debugged )
 
 
 /*************************************************************************
+ *		check_main_image_base
+ *
+ * Whether the main image can run where it was mapped, for single-process mode. An image without
+ * relocations can only run at its preferred base: elsewhere its code would use addresses that
+ * belong to something else, so the program must not start.
+ */
+static NTSTATUS check_main_image_base(void)
+{
+    const IMAGE_DOS_HEADER *dos = main_module;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)dos + dos->e_lfanew);
+    BOOL fixed = !!(nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED);
+    ULONG_PTR base;
+
+    if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        base = ((const IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase;
+    else
+        base = ((const IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase + user_space_wow_base;
+
+    paneport_window_log( FALSE, "main image: mapped at 0x%llx, wants 0x%llx, %s",
+                         (unsigned long long)(ULONG_PTR)main_module, (unsigned long long)base,
+                         fixed ? "without relocations" : "with relocations" );
+
+    if (!fixed || (ULONG_PTR)main_module == base) return STATUS_SUCCESS;
+
+    paneport_window_log( TRUE, "main image: the program has no relocations, and its base 0x%llx "
+                         "is taken", (unsigned long long)base );
+    return STATUS_CONFLICTING_ADDRESSES;
+}
+
+
+/*************************************************************************
  *		build_initial_params
  *
  * Build process parameters from scratch, for processes without a parent.
@@ -1929,7 +1961,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
     /* in single-process mode the host's own mappings may hold the image's base, and start.exe
      * could only start the program in another process: the PE loader relocates the image when
      * it builds the main module, as it relocates a dll */
-    if (paneport_mode && status == STATUS_IMAGE_NOT_AT_BASE) status = STATUS_SUCCESS;
+    if (paneport_mode && NT_SUCCESS(status)) status = check_main_image_base();
     /* fail only if the file contained an explicit path */
     if (status == STATUS_DLL_NOT_FOUND &&
         (strpbrk( main_argv[1], "/\\" ) || (main_argv[1][0] && main_argv[1][1] == ':')))
@@ -2070,6 +2102,9 @@ void init_startup_info(void)
         MESSAGE( "wine: failed to start %s: %x\n", debugstr_us(&nt_name), status );
         NtTerminateProcess( GetCurrentProcess(), status );
     }
+    /* only for the host's log: the PE loader refuses a program that cannot run where it lies, as
+     * upstream's does, so that the parent has a process with an exit code */
+    if (paneport_mode) check_main_image_base();
 
     virtual_alloc_first_teb();
 

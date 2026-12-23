@@ -2,6 +2,8 @@
  * nsiproxy.sys
  *
  * Copyright 2021 Huw Davies
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: answers nsi.dll inside the process in single-process mode, and leaves out change notifications in the iOS build.
+ * Changed for Paneport on 2026-12-23: reads the caller's buffer before it blocks signals.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -25,6 +27,9 @@
 #include <stdarg.h>
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <limits.h>
@@ -32,8 +37,12 @@
 #include <linux/rtnetlink.h>
 #endif
 #ifdef __APPLE__
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE  /* the iPhoneOS SDK has no sys/kern_event.h */
+#define USE_KERNEL_EVENTS
 #include <sys/ioctl.h>
 #include <sys/kern_event.h>
+#endif
 #endif
 
 #include "ntstatus.h"
@@ -49,6 +58,7 @@
 #include "wine/nsi.h"
 #include "wine/debug.h"
 #include "wine/unixlib.h"
+#include "wine/unix_paneport.h"
 #include "unix_private.h"
 #include "nsiproxy_private.h"
 
@@ -159,7 +169,7 @@ static NTSTATUS unix_nsi_get_parameter_ex( void *args )
     return nsi_get_parameter_ex( params );
 }
 
-#if defined(HAVE_LINUX_RTNETLINK_H) || defined(__APPLE__)
+#if defined(HAVE_LINUX_RTNETLINK_H) || defined(USE_KERNEL_EVENTS)
 static struct
 {
     const NPI_MODULEID *module;
@@ -247,7 +257,7 @@ static NTSTATUS poll_events(void)
     }
     return STATUS_SUCCESS;
 }
-#elif defined(__APPLE__)
+#elif defined(USE_KERNEL_EVENTS)
 static NTSTATUS poll_events(void)
 {
     static int sock = -1;
@@ -341,6 +351,152 @@ static NTSTATUS unix_nsi_get_notification( void *args )
 }
 #endif
 
+/* Paneport's single-process mode has no driver host. There nsi.dll makes the ioctls that have no
+ * asynchronous part as a Unix call, with the same buffers as in device.c. */
+
+static NTSTATUS in_process_enumerate_all( const struct nsiproxy_enumerate_all *in, UINT in_size,
+                                          BYTE *out, UINT out_size )
+{
+    struct nsi_enumerate_all_ex params = { 0 };
+    ULONGLONG size;
+    NTSTATUS status;
+
+    if (in_size != sizeof(*in)) return STATUS_INVALID_PARAMETER;
+
+    size = (ULONGLONG)in->key_size + in->rw_size + in->dynamic_size + in->static_size;
+    if (out_size < sizeof(UINT) || (in->count && size > (out_size - sizeof(UINT)) / in->count))
+        return STATUS_INVALID_PARAMETER;
+
+    params.module = &in->module;
+    params.table = in->table;
+    params.first_arg = in->first_arg;
+    params.second_arg = in->second_arg;
+    params.key_data = out + sizeof(UINT);
+    params.key_size = in->key_size;
+    params.rw_data = (BYTE *)params.key_data + in->key_size * in->count;
+    params.rw_size = in->rw_size;
+    params.dynamic_data = (BYTE *)params.rw_data + in->rw_size * in->count;
+    params.dynamic_size = in->dynamic_size;
+    params.static_data = (BYTE *)params.dynamic_data + in->dynamic_size * in->count;
+    params.static_size = in->static_size;
+    params.count = in->count;
+
+    status = nsi_enumerate_all_ex( &params );
+    if (status == STATUS_SUCCESS || status == STATUS_BUFFER_OVERFLOW) *(UINT *)out = params.count;
+    return status;
+}
+
+static NTSTATUS in_process_get_all_parameters( const struct nsiproxy_get_all_parameters *in, UINT in_size,
+                                               BYTE *out, UINT out_size )
+{
+    struct nsi_get_all_parameters_ex params = { 0 };
+
+    if (in_size < offsetof( struct nsiproxy_get_all_parameters, key[0] ) ||
+        in_size - offsetof( struct nsiproxy_get_all_parameters, key[0] ) < in->key_size)
+        return STATUS_INVALID_PARAMETER;
+    if (out_size < (ULONGLONG)in->rw_size + in->dynamic_size + in->static_size) return STATUS_INVALID_PARAMETER;
+
+    params.module = &in->module;
+    params.table = in->table;
+    params.first_arg = in->first_arg;
+    params.key = in->key;
+    params.key_size = in->key_size;
+    params.rw_data = out;
+    params.rw_size = in->rw_size;
+    params.dynamic_data = out + in->rw_size;
+    params.dynamic_size = in->dynamic_size;
+    params.static_data = out + in->rw_size + in->dynamic_size;
+    params.static_size = in->static_size;
+
+    return nsi_get_all_parameters_ex( &params );
+}
+
+static NTSTATUS in_process_get_parameter( const struct nsiproxy_get_parameter *in, UINT in_size,
+                                          BYTE *out, UINT out_size )
+{
+    struct nsi_get_parameter_ex params = { 0 };
+
+    if (in_size < offsetof( struct nsiproxy_get_parameter, key[0] ) ||
+        in_size - offsetof( struct nsiproxy_get_parameter, key[0] ) < in->key_size)
+        return STATUS_INVALID_PARAMETER;
+
+    params.module = &in->module;
+    params.table = in->table;
+    params.first_arg = in->first_arg;
+    params.key = in->key;
+    params.key_size = in->key_size;
+    params.param_type = in->param_type;
+    params.data = out;
+    params.data_size = out_size;
+    params.data_offset = in->data_offset;
+
+    return nsi_get_parameter_ex( &params );
+}
+
+static NTSTATUS unix_nsi_in_process_init( void *args )
+{
+    return __wine_paneport_get_bridge() ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS in_process_ioctl( const struct nsiproxy_in_process_ioctl_params *params, const void *user_in,
+                                  void *user_out )
+{
+    void *in, *out;
+    sigset_t blocked, old;
+    NTSTATUS status;
+
+    if (!__wine_paneport_get_bridge()) return STATUS_NOT_SUPPORTED;
+
+    /* The caller's buffers may be bad, and a fault leaves this call at once, so the one is read first and
+     * the other is written last, while no signal is blocked and no lock is held. */
+    if (!(in = malloc( max( params->in_size, 1 )))) return STATUS_NO_MEMORY;
+    memcpy( in, user_in, params->in_size );
+    if (!(out = calloc( 1, max( params->out_size, 1 ))))
+    {
+        free( in );
+        return STATUS_NO_MEMORY;
+    }
+
+    /* All processes of the app share the list of interfaces and its lock, so no thread may be
+     * suspended or ended while it holds that lock: the signals that do so wait. */
+    sigemptyset( &blocked );
+    sigaddset( &blocked, SIGQUIT );
+    sigaddset( &blocked, SIGUSR1 );
+    sigaddset( &blocked, SIGUSR2 );
+    pthread_sigmask( SIG_BLOCK, &blocked, &old );
+
+    switch (params->code)
+    {
+    case IOCTL_NSIPROXY_WINE_ENUMERATE_ALL:
+        status = in_process_enumerate_all( in, params->in_size, out, params->out_size );
+        break;
+    case IOCTL_NSIPROXY_WINE_GET_ALL_PARAMETERS:
+        status = in_process_get_all_parameters( in, params->in_size, out, params->out_size );
+        break;
+    case IOCTL_NSIPROXY_WINE_GET_PARAMETER:
+        status = in_process_get_parameter( in, params->in_size, out, params->out_size );
+        break;
+    default:
+        status = STATUS_NOT_SUPPORTED;
+        break;
+    }
+
+    pthread_sigmask( SIG_SETMASK, &old, NULL );
+
+    if (status == STATUS_SUCCESS || status == STATUS_BUFFER_OVERFLOW)
+        memcpy( user_out, out, params->out_size );
+    free( out );
+    free( in );
+    return status;
+}
+
+static NTSTATUS unix_nsi_in_process_ioctl( void *args )
+{
+    const struct nsiproxy_in_process_ioctl_params *params = args;
+
+    return in_process_ioctl( params, (const void *)(UINT_PTR)params->in, (void *)(UINT_PTR)params->out );
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     icmp_get_reply,
@@ -349,4 +505,40 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     unix_nsi_get_all_parameters_ex,
     unix_nsi_get_parameter_ex,
     unix_nsi_get_notification,
+    unix_nsi_in_process_init,
+    unix_nsi_in_process_ioctl,
 };
+
+C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == NSIPROXY_UNIX_IN_PROCESS_IOCTL + 1 );
+
+#ifdef _WIN64
+
+static NTSTATUS not_supported( void *args )
+{
+    return STATUS_NOT_SUPPORTED;
+}
+
+/* wow64.dll does not see the two pointers in the arguments of a 32-bit nsi.dll */
+static NTSTATUS wow64_nsi_in_process_ioctl( void *args )
+{
+    const struct nsiproxy_in_process_ioctl_params *params = args;
+
+    return in_process_ioctl( params, ULongToPtr( params->in ), ULongToPtr( params->out ) );
+}
+
+/* The driver has no 32-bit code; the last two calls are those of a 32-bit nsi.dll. */
+const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+{
+    not_supported,
+    not_supported,
+    not_supported,
+    not_supported,
+    not_supported,
+    not_supported,
+    unix_nsi_in_process_init,
+    wow64_nsi_in_process_ioctl,
+};
+
+C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == ARRAYSIZE(__wine_unix_call_funcs) );
+
+#endif  /* _WIN64 */

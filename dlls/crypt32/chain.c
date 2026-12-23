@@ -1,5 +1,6 @@
 /*
  * Copyright 2006 Juan Lang
+ * Changed for Paneport on 2026-12-22: asks the host about a chain whose root the root store does not hold.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -20,6 +21,8 @@
 #include <stdarg.h>
 #include <wchar.h>
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "winnls.h"
@@ -44,6 +47,8 @@ typedef struct _CertificateChainEngine
 {
     LONG       ref;
     HCERTSTORE hRoot;
+    HCERTSTORE hHostRoot; /* the root that the host vouched for, only while one chain is built again */
+    BOOL       ask_host;  /* FALSE when the program chose its roots */
     HCERTSTORE hWorld;
     DWORD      dwFlags;
     DWORD      dwUrlRetrievalTimeout;
@@ -116,6 +121,7 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
 {
     CertificateChainEngine *engine;
     HCERTSTORE worldStores[4];
+    BOOL ask_host = FALSE;
 
     if (root) {
         root = CertDuplicateStore(root);
@@ -124,8 +130,10 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
             root = CertDuplicateStore(config->hExclusiveRoot);
         else if (config->hRestrictedRoot)
             root = CertDuplicateStore(config->hRestrictedRoot);
-        else
+        else {
             root = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"Root");
+            ask_host = TRUE;
+        }
     }
 
     if(!root)
@@ -139,6 +147,8 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
 
     engine->ref = 1;
     engine->hRoot = root;
+    engine->hHostRoot = NULL;
+    engine->ask_host = ask_host;
     engine->hWorld = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
     worldStores[0] = CertDuplicateStore(engine->hRoot);
     worldStores[1] = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"CA");
@@ -509,11 +519,15 @@ static void CRYPT_FreeSimpleChain(PCERT_SIMPLE_CHAIN chain)
     CryptMemFree(chain);
 }
 
-static void CRYPT_CheckTrustedStatus(HCERTSTORE hRoot,
+static void CRYPT_CheckTrustedStatus(const CertificateChainEngine *engine,
  PCERT_CHAIN_ELEMENT rootElement)
 {
-    PCCERT_CONTEXT trustedRoot = CRYPT_FindCertInStore(hRoot,
+    PCCERT_CONTEXT trustedRoot = CRYPT_FindCertInStore(engine->hRoot,
      rootElement->pCertContext);
+
+    if (!trustedRoot && engine->hHostRoot)
+        trustedRoot = CRYPT_FindCertInStore(engine->hHostRoot,
+         rootElement->pCertContext);
 
     if (!trustedRoot)
         rootElement->TrustStatus.dwErrorStatus |=
@@ -522,7 +536,7 @@ static void CRYPT_CheckTrustedStatus(HCERTSTORE hRoot,
         CertFreeCertificateContext(trustedRoot);
 }
 
-static void CRYPT_CheckRootCert(HCERTSTORE hRoot,
+static void CRYPT_CheckRootCert(const CertificateChainEngine *engine,
  PCERT_CHAIN_ELEMENT rootElement)
 {
     PCCERT_CONTEXT root = rootElement->pCertContext;
@@ -535,7 +549,7 @@ static void CRYPT_CheckRootCert(HCERTSTORE hRoot,
         rootElement->TrustStatus.dwErrorStatus |=
          CERT_TRUST_IS_NOT_SIGNATURE_VALID;
     }
-    CRYPT_CheckTrustedStatus(hRoot, rootElement);
+    CRYPT_CheckTrustedStatus(engine, rootElement);
 }
 
 /* Decodes a cert's basic constraints extension (either szOID_BASIC_CONSTRAINTS
@@ -2005,7 +2019,7 @@ static void CRYPT_CheckSimpleChain(CertificateChainEngine *engine,
     if ((status = CRYPT_IsCertificateSelfSigned(rootElement->pCertContext)))
     {
         rootElement->TrustStatus.dwInfoStatus |= status;
-        CRYPT_CheckRootCert(engine->hRoot, rootElement);
+        CRYPT_CheckRootCert(engine, rootElement);
     }
     CRYPT_CombineTrustStatus(&chain->TrustStatus, &rootElement->TrustStatus);
 }
@@ -2905,6 +2919,111 @@ static void dump_chain_para(const CERT_CHAIN_PARA *pChainPara)
     }
 }
 
+/* Builds the chains from cert and returns the best one, with the others as its lower quality chains. */
+static BOOL build_best_chain(CertificateChainEngine *engine, PCCERT_CONTEXT cert,
+ LPFILETIME pTime, HCERTSTORE hAdditionalStore, DWORD flags, CertificateChain **ret_chain)
+{
+    CertificateChain *chain = NULL, *alternate;
+    BOOL ret;
+
+    ret = CRYPT_BuildCandidateChainFromCert(engine, cert, pTime,
+     hAdditionalStore, flags, &chain);
+    if (!ret)
+        return FALSE;
+
+    do {
+        alternate = CRYPT_BuildAlternateContextFromChain(engine,
+         pTime, hAdditionalStore, flags, chain);
+
+        /* Alternate contexts are added as "lower quality" contexts of
+         * chain, to avoid loops in alternate chain creation.
+         * The highest-quality chain is chosen at the end.
+         */
+        if (alternate)
+            ret = CRYPT_AddAlternateChainToChain(chain, alternate);
+    } while (ret && alternate);
+    *ret_chain = CRYPT_ChooseHighestQualityChain(chain);
+    return ret;
+}
+
+/* Windows fetches a root that it trusts when a chain first needs it. Here the host is asked, which matters where it does not
+ * list its roots, as on iOS. Returns a store with the root that the host's chain ends in, or NULL when the host does not
+ * trust the chain. The answer is for this chain only: the host may refuse another one that ends in the same root. */
+static HCERTSTORE get_host_root(const CERT_SIMPLE_CHAIN *chain, const FILETIME *time)
+{
+    struct find_host_root_params params = { 0 };
+    PCCERT_CONTEXT root = NULL;
+    DWORD i, needed = 0, *sizes;
+    BYTE *certs, *ptr;
+    FILETIME now;
+    NTSTATUS status;
+    HCERTSTORE ret = NULL;
+    SIZE_T size = 0;
+
+    if (!time)
+    {
+        GetSystemTimeAsFileTime(&now);
+        time = &now;
+    }
+    for (i = 0; i < chain->cElement; i++)
+        size += chain->rgpElement[i]->pCertContext->cbCertEncoded;
+    sizes = CryptMemAlloc(chain->cElement * sizeof(*sizes));
+    certs = ptr = CryptMemAlloc(size);
+    params.size = 4096;
+    params.root = CryptMemAlloc(params.size);
+    if (!sizes || !certs || !params.root)
+        goto done;
+    for (i = 0; i < chain->cElement; i++)
+    {
+        PCCERT_CONTEXT cert = chain->rgpElement[i]->pCertContext;
+
+        sizes[i] = cert->cbCertEncoded;
+        memcpy(ptr, cert->pbCertEncoded, cert->cbCertEncoded);
+        ptr += cert->cbCertEncoded;
+    }
+
+    params.time = ((ULONGLONG)time->dwHighDateTime << 32) | time->dwLowDateTime;
+    params.certs = certs;
+    params.sizes = sizes;
+    params.count = chain->cElement;
+    params.needed = &needed;
+    if ((status = CRYPT32_CALL( find_host_root, &params )) == STATUS_BUFFER_TOO_SMALL)
+    {
+        CryptMemFree(params.root);
+        params.size = needed;
+        if (!(params.root = CryptMemAlloc(params.size)))
+            goto done;
+        status = CRYPT32_CALL( find_host_root, &params );
+    }
+    if (status)
+    {
+        TRACE_(chain)("the host does not vouch for the chain: %#lx\n", status);
+        goto done;
+    }
+
+    if (!(root = CertCreateCertificateContext(X509_ASN_ENCODING, params.root, needed)))
+        goto done;
+    if (!CRYPT_IsCertificateSelfSigned(root))
+    {
+        TRACE_(chain)("the host's chain does not end in a root\n");
+        goto done;
+    }
+    if ((ret = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL)) &&
+        !CertAddCertificateContextToStore(ret, root, CERT_STORE_ADD_ALWAYS, NULL))
+    {
+        CertCloseStore(ret, 0);
+        ret = NULL;
+    }
+
+done:
+    if (root)
+        CertFreeCertificateContext(root);
+    CryptMemFree(params.root);
+    CryptMemFree(certs);
+    CryptMemFree(sizes);
+    return ret;
+}
+
 BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
  PCCERT_CONTEXT pCertContext, LPFILETIME pTime, HCERTSTORE hAdditionalStore,
  PCERT_CHAIN_PARA pChainPara, DWORD dwFlags, LPVOID pvReserved,
@@ -2913,6 +3032,7 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
     CertificateChainEngine *engine;
     BOOL ret;
     CertificateChain *chain = NULL;
+    HCERTSTORE host_root;
 
     TRACE("(%p, %p, %s, %p, %p, %08lx, %p, %p)\n", hChainEngine, pCertContext,
      debugstr_filetime(pTime), hAdditionalStore, pChainPara, dwFlags,
@@ -2938,25 +3058,33 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
     if (TRACE_ON(chain))
         dump_chain_para(pChainPara);
     /* FIXME: what about HCCE_LOCAL_MACHINE? */
-    ret = CRYPT_BuildCandidateChainFromCert(engine, pCertContext, pTime,
-     hAdditionalStore, dwFlags, &chain);
-    if (ret)
+    ret = build_best_chain(engine, pCertContext, pTime, hAdditionalStore,
+     dwFlags, &chain);
+    if (ret && engine->ask_host &&
+        !(dwFlags & CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE) &&
+        (chain->context.TrustStatus.dwErrorStatus &
+         (CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN)) &&
+        (host_root = get_host_root(chain->context.rgpChain[0], pTime)))
     {
-        CertificateChain *alternate = NULL;
+        CertificateChainEngine vouched = *engine;
+        HCERTSTORE additional = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0,
+         CERT_STORE_CREATE_NEW_FLAG, NULL);
+
+        vouched.hHostRoot = host_root;
+        CertAddStoreToCollection(additional, host_root, 0, 0);
+        if (hAdditionalStore)
+            CertAddStoreToCollection(additional, hAdditionalStore, 0, 0);
+        CertFreeCertificateChain((PCCERT_CHAIN_CONTEXT)chain);
+        chain = NULL;
+        ret = build_best_chain(&vouched, pCertContext, pTime, additional,
+         dwFlags, &chain);
+        CertCloseStore(additional, 0);
+        CertCloseStore(host_root, 0);
+    }
+    if (chain)
+    {
         PCERT_CHAIN_CONTEXT pChain;
 
-        do {
-            alternate = CRYPT_BuildAlternateContextFromChain(engine,
-             pTime, hAdditionalStore, dwFlags, chain);
-
-            /* Alternate contexts are added as "lower quality" contexts of
-             * chain, to avoid loops in alternate chain creation.
-             * The highest-quality chain is chosen at the end.
-             */
-            if (alternate)
-                ret = CRYPT_AddAlternateChainToChain(chain, alternate);
-        } while (ret && alternate);
-        chain = CRYPT_ChooseHighestQualityChain(chain);
         if (!(dwFlags & CERT_CHAIN_RETURN_LOWER_QUALITY_CONTEXTS))
             CRYPT_FreeLowerQualityChains(chain);
         pChain = (PCERT_CHAIN_CONTEXT)chain;

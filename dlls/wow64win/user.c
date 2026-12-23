@@ -2,6 +2,7 @@
  * WoW64 User functions
  *
  * Copyright 2021 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-22: translates the pointers among the numbers of window calls and messages with window32.c, and converts the parameter of NtUserGetPresentRect, the table of window procedures of NtUserInitializeClientPfnArrays, and the window procedures and instances that NtUserSetWindowLong and NtUserSetClassLong set.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1677,6 +1678,20 @@ NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
 
     switch (code)
     {
+    case NtUserCallHwndParam_GetPresentRect:
+        {
+            struct
+            {
+                ULONG rect;
+                UINT dpi;
+            } *params32 = UlongToPtr( param );
+            struct get_window_rects_params params;
+
+            params.rect = UlongToPtr( params32->rect );
+            params.dpi = params32->dpi;
+            return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, code );
+        }
+
     case NtUserCallHwndParam_GetScrollInfo:
         {
             struct
@@ -1754,7 +1769,7 @@ NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
         }
 
     default:
-        return NtUserCallHwndParam( hwnd, param, code );
+        return NtUserCallHwndParam( hwnd, hwnd_param_32to64( param, code ), code );
     }
 }
 
@@ -1792,7 +1807,7 @@ NTSTATUS WINAPI wow64_NtUserCallOneParam( UINT *args )
     ULONG_PTR arg = get_ulong( &args );
     ULONG code = get_ulong( &args );
 
-    return NtUserCallOneParam( arg, code );
+    return NtUserCallOneParam( one_param_32to64( arg, code ), code );
 }
 
 NTSTATUS WINAPI wow64_NtUserCallTwoParam( UINT *args )
@@ -1826,6 +1841,7 @@ NTSTATUS WINAPI wow64_NtUserCallTwoParam( UINT *args )
         }
 
     default:
+        two_param_32to64( &arg1, &arg2, code );
         return NtUserCallTwoParam( arg1, arg2, code );
     }
 }
@@ -3404,7 +3420,19 @@ NTSTATUS WINAPI wow64_NtUserInitializeClientPfnArrays( UINT *args )
     const ntuser_client_func_ptr *workers = get_ptr( &args );
     HINSTANCE user_module = get_ptr( &args );
 
-    return NtUserInitializeClientPfnArrays( procsA, procsW, workers, user_module );
+    struct ntuser_client_procs_table table;
+    UINT i;
+
+    /* the 64-bit fields hold pointers of the 32-bit process */
+    for (i = 0; i < NTUSER_NB_PROCS; i++)
+    {
+        table.A[i][0] = UlongToPtr( PtrToUlong( procsA[i][0] ));
+        table.W[i][0] = UlongToPtr( PtrToUlong( procsW[i][0] ));
+    }
+    for (i = 0; i < NTUSER_NB_WORKERS; i++)
+        table.workers[i][0] = UlongToPtr( PtrToUlong( workers[i][0] ));
+
+    return NtUserInitializeClientPfnArrays( table.A, table.W, table.workers, user_module );
 }
 
 NTSTATUS WINAPI wow64_NtUserInitializeTouchInjection( UINT *args )
@@ -3531,6 +3559,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 {
     LRESULT ret = 0;
 
+    message_params_32to64( msg, &wparam, &lparam );
     switch (msg)
     {
     case WM_NCCREATE:
@@ -3856,7 +3885,7 @@ NTSTATUS WINAPI wow64_NtUserMessageCall( UINT *args )
             } *params32 = result_info;
             struct ime_driver_call_params params;
             if (msg == WINE_IME_POST_UPDATE) ERR( "Unexpected WINE_IME_POST_UPDATE message\n" );
-            params.himc = UlongToPtr( params32->himc );
+            params.himc = UlongToHandle( params32->himc );
             params.state = UlongToPtr( params32->state );
             params.compstr = UlongToPtr( params32->compstr );
             params.key_consumed = UlongToPtr( params32->key_consumed );
@@ -4191,7 +4220,7 @@ NTSTATUS WINAPI wow64_NtUserRegisterRawInputDevices( UINT *args )
         devices64[i].usUsagePage = devices32[i].usUsagePage;
         devices64[i].usUsage = devices32[i].usUsage;
         devices64[i].dwFlags = devices32[i].dwFlags;
-        devices64[i].hwndTarget = UlongToPtr( devices32[i].hwndTarget );
+        devices64[i].hwndTarget = UlongToHandle( devices32[i].hwndTarget );
     }
 
     return NtUserRegisterRawInputDevices( devices64, count, sizeof(*devices64) );
@@ -4406,6 +4435,10 @@ NTSTATUS WINAPI wow64_NtUserSetClassLong( UINT *args )
     INT offset = get_ulong( &args );
     LONG newval = get_ulong( &args );
     BOOL ansi = get_ulong( &args );
+
+    /* win32u compares these with addresses that it got as pointers */
+    if (wow64_window_base() && (offset == GCLP_HMODULE || offset == GCLP_WNDPROC))
+        return NtUserSetClassLongPtr( hwnd, offset, (LONG_PTR)UlongToPtr( newval ), ansi );
 
     return NtUserSetClassLong( hwnd, offset, newval, ansi );
 }
@@ -4764,7 +4797,7 @@ NTSTATUS WINAPI wow64_NtUserSetWindowLong( UINT *args )
     {
     case GWLP_HINSTANCE:
     case GWLP_WNDPROC:
-        return NtUserSetWindowLongPtr( hwnd, offset, (ULONG)newval, ansi );
+        return NtUserSetWindowLongPtr( hwnd, offset, (LONG_PTR)UlongToPtr( newval ), ansi );
     }
 
     return NtUserSetWindowLong( hwnd, offset, newval, ansi );
