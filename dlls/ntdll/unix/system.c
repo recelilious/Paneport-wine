@@ -6,6 +6,7 @@
  * Changed for Paneport on 2026-11-30: builds for iOS, where IOKit's registry and power sources are not available, with the generic firmware table and no battery.
  * Changed for Paneport on 2026-12-04: in single-process mode, the performance information reports the physical memory that the host derives from the app's memory limit, and no swap.
  * Changed for Paneport on 2026-12-22: keeps the execution state in the record of the process, reads the processor once for all processes, draws a cookie for each, and counts the memory of a process of single-process mode by its own views.
+ * Changed for Paneport on 2026-12-23: the ID registers of the processor on Apple's systems, from the features that the system reports.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2115,6 +2116,43 @@ static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs
 #undef READ_ID_REG
 #undef STR
     return regidx;
+}
+
+#elif defined(__APPLE__)
+
+/* FEAT_CRC32 has a name of its own in Apple's documentation. */
+static BOOLEAN has_crc32(void)
+{
+    int val;
+    size_t size = sizeof(val);
+
+    if (has_feature( "FEAT_CRC32" )) return TRUE;
+    return !sysctlbyname( "hw.optional.armv8_crc32", &val, &size, NULL, 0 ) && val;
+}
+
+/* A process cannot read the ID registers here. The system answers for one feature at a time
+ * instead, and this puts the answers for the features that help an emulator of x86 code into the
+ * fields that the Arm Architecture Reference Manual gives them. A feature that the system does not
+ * confirm counts as absent. FEAT_AFP and FEAT_RPRES are left out: code that uses them needs bits of
+ * the floating-point control register that a context would have to keep. The system has no such
+ * answer for MIDR_EL1 and CTR_EL0. All cores have the same features. */
+static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
+                                     WORD logical_thread_id )
+{
+    UINT64 isar0 = 0, isar1 = 0;
+
+    if (has_feature( "FEAT_AES" )) isar0 |= (UINT64)(has_feature( "FEAT_PMULL" ) ? 2 : 1) << 4;
+    if (has_feature( "FEAT_SHA1" )) isar0 |= (UINT64)1 << 8;
+    if (has_feature( "FEAT_SHA256" )) isar0 |= (UINT64)1 << 12;
+    if (has_crc32()) isar0 |= (UINT64)1 << 16;
+    if (has_feature( "FEAT_LSE" )) isar0 |= (UINT64)2 << 20;
+    if (has_feature( "FEAT_FlagM" )) isar0 |= (UINT64)(has_feature( "FEAT_FlagM2" ) ? 2 : 1) << 52;
+
+    if (has_feature( "FEAT_LRCPC" )) isar1 |= (UINT64)(has_feature( "FEAT_LRCPC2" ) ? 2 : 1) << 20;
+
+    regs[0] = (struct smbios_wine_id_reg_value_arm64){ 0x4030, isar0 }; /* ID_AA64ISAR0_EL1 */
+    regs[1] = (struct smbios_wine_id_reg_value_arm64){ 0x4031, isar1 }; /* ID_AA64ISAR1_EL1 */
+    return 2;
 }
 
 #else
