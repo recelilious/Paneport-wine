@@ -791,7 +791,7 @@ static inline struct thread_data *init_handler( void *sigcontext )
 
 #ifdef __linux__
     amd64_data->syscall_dispatch = 0; /* SYSCALL_DISPATCH_FILTER_ALLOW */
-    if (fs32_sel) arch_prctl( ARCH_SET_FS, amd64_data->pthread_teb );
+    if (amd64_data->fs) arch_prctl( ARCH_SET_FS, amd64_data->pthread_teb );
 #elif defined __APPLE__
     _thread_set_tsd_base( (uint64_t)amd64_data->pthread_teb );
 
@@ -821,7 +821,7 @@ static inline void leave_handler( struct thread_data *data, ucontext_t *sigconte
         !is_inside_syscall( data, RSP_sig(sigcontext) ))
     {
         amd64_data->syscall_dispatch = 1;  /* SYSCALL_DISPATCH_FILTER_BLOCK */
-        if (fs32_sel) __asm__ volatile( "movw %0,%%fs" :: "r" (fs32_sel) );
+        if (amd64_data->fs) __asm__ volatile( "movw %0,%%fs" :: "r" (amd64_data->fs) );
     }
 #elif defined __APPLE__
     if (!is_inside_signal_stack( data, (void *)RSP_sig(sigcontext )) &&
@@ -3032,7 +3032,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
 
 #if defined __linux__
     arch_prctl( ARCH_SET_GS, teb );
-    if (fs32_sel)
+    if (thread_data->fs)
     {
         arch_prctl( ARCH_GET_FS, &thread_data->pthread_teb );
         alloc_fs_sel( fs32_sel >> 3, get_wow_teb( teb ));
