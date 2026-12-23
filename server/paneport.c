@@ -210,10 +210,10 @@ char *paneport_get_nls_dir(void)
     return strdup( server_args.nls_dir );
 }
 
-/* interrupt a thread of a client process instead of sending it a signal */
-int paneport_interrupt_thread( unsigned int tid, int sig )
+/* interrupt a thread of a client process instead of sending it a signal; returns a WINE_PANEPORT_THREAD_ value */
+int paneport_interrupt_thread( unsigned int tid, int sig, struct context_data *contexts )
 {
-    return server_args.interrupt_thread( tid, sig );
+    return server_args.interrupt_thread( tid, sig, contexts );
 }
 
 /* report that a process ended, once its last thread is gone */

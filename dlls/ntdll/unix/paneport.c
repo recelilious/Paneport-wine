@@ -58,6 +58,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+# include <sys/syscall.h>
+#endif
 #ifdef __APPLE__
 # include <mach/mach.h>
 # include <pthread/qos.h>
@@ -659,7 +662,18 @@ struct paneport_thread
     struct paneport_save_area *area; /* where the trampoline saved the registers */
     LONG               entry_fault; /* a pending fault signal came at the trampoline's entry */
     sigset_t           mask;     /* the thread's signal mask at that point */
+#ifndef __APPLE__
+    LONG               answer;   /* what the thread does about its interruption, a PANEPORT_ANSWER_ */
+    struct context_data contexts[2]; /* with PANEPORT_ANSWER_LATER, the registers of its program */
+#endif
 };
+
+#ifndef __APPLE__
+#define PANEPORT_ANSWER_NONE  0
+#define PANEPORT_ANSWER_ASKED 1  /* the server's thread has sent a signal */
+#define PANEPORT_ANSWER_NOW   2  /* paneport_stop_now */
+#define PANEPORT_ANSWER_LATER 3  /* paneport_stop_later */
+#endif
 
 static struct paneport_thread paneport_threads[PANEPORT_MAX_THREADS];
 
@@ -698,6 +712,8 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
         thread->entry_fault = 0;
 #ifdef __APPLE__
         thread->port = port;
+#else
+        thread->answer = PANEPORT_ANSWER_NONE;
 #endif
         InterlockedIncrement( &thread->serial );
         WriteRelease( &thread->tid, unix_tid );
@@ -759,12 +775,6 @@ void paneport_exit_thread( struct thread_data *data )
 }
 
 
-#if defined(__APPLE__) && defined(__aarch64__)
-
-extern void paneport_interrupt_restart(void);
-void paneport_interrupt_entry( struct paneport_save_area *area );
-
-
 /***********************************************************************
  *           find_thread
  *
@@ -783,6 +793,13 @@ static struct paneport_thread *find_thread( unsigned int tid, LONG *serial )
     }
     return NULL;
 }
+
+
+#if defined(__APPLE__) && defined(__aarch64__)
+
+extern void paneport_interrupt_restart(void);
+void paneport_interrupt_entry( struct paneport_save_area *area );
+
 
 /***********************************************************************
  *           same_thread
@@ -966,7 +983,8 @@ static BOOL wait_for_user_boundary( unsigned int tid )
  * the fault signal, the write undoes that, and paneport_interrupt_entry ends the app with its
  * message. Neither case comes up on CI.
  */
-static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds, BOOL hard )
+static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds, BOOL hard,
+                                      struct context_data *contexts )
 {
     kern_return_t (*abort_call)( thread_act_t ) = hard ? thread_abort : thread_abort_safely;
     struct paneport_thread *thread;
@@ -1097,9 +1115,46 @@ void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULO
 
 #else
 
-static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds, BOOL hard )
+/***********************************************************************
+ *           paneport_interrupt_thread
+ *
+ * The server's interruption of a thread on Linux, where the tests run and nothing forbids a signal. A
+ * thread that has not blocked its signals tells at once what it does. The server's thread waits for that
+ * right after it has sent the signal, for about 2 ms at most, and finds a later answer when it asks again.
+ */
+static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds, BOOL hard,
+                                      struct context_data *contexts )
 {
-    return 0;
+#ifdef __linux__
+    struct paneport_thread *thread;
+    LONG serial, answer;
+    unsigned int i;
+
+    if (!(thread = find_thread( tid, &serial ))) return WINE_PANEPORT_THREAD_GONE;
+    answer = ReadAcquire( &thread->answer );
+    /* a thread that goes on with its call may wait now, and run its system APCs there */
+    if (answer != PANEPORT_ANSWER_ASKED && (answer != PANEPORT_ANSWER_LATER || !contexts))
+    {
+        WriteRelease( &thread->answer, PANEPORT_ANSWER_ASKED );
+        if (syscall( SYS_tgkill, getpid(), tid, sig ) == -1) return WINE_PANEPORT_THREAD_GONE;
+        for (i = 0; (answer = ReadAcquire( &thread->answer )) == PANEPORT_ANSWER_ASKED && i < 100; i++)
+        {
+            if (i < 80) sched_yield();
+            else usleep( 50 );
+        }
+    }
+    if (answer == PANEPORT_ANSWER_ASKED) return WINE_PANEPORT_THREAD_BUSY;
+    if (answer != PANEPORT_ANSWER_LATER) return WINE_PANEPORT_THREAD_INTERRUPTED;
+    if (!contexts) return WINE_PANEPORT_THREAD_IN_CALL;
+    memcpy( contexts, thread->contexts, sizeof(thread->contexts) );
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+    /* the thread may have come to its stop meanwhile, or have left, and then it answers by itself */
+    if (!contexts[0].machine || ReadAcquire( &thread->answer ) != PANEPORT_ANSWER_LATER ||
+        ReadAcquire( &thread->serial ) != serial) return WINE_PANEPORT_THREAD_INTERRUPTED;
+    return WINE_PANEPORT_THREAD_IN_CALL;
+#else
+    return WINE_PANEPORT_THREAD_GONE;
+#endif
 }
 
 BOOL paneport_fault_at_entry( struct thread_data *data, ULONG64 pc )
@@ -1119,14 +1174,14 @@ void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULO
  *
  * The server's interrupt_thread (wine/server_paneport.h).
  */
-static int server_interrupt_thread( unsigned int tid, int sig )
+static int server_interrupt_thread( unsigned int tid, int sig, struct context_data *contexts )
 {
     /* the server repeats a SIGUSR1 until the thread has answered it, and does other things meanwhile */
     const unsigned int rounds = sig == SIGUSR1 ? 1 : PANEPORT_BOUNDARY_ROUNDS;
     int ret;
 
     pthread_mutex_lock( &interrupt_mutex );
-    ret = paneport_interrupt_thread( tid, sig, rounds, FALSE );
+    ret = paneport_interrupt_thread( tid, sig, rounds, FALSE, contexts );
     pthread_mutex_unlock( &interrupt_mutex );
     /* the reaper repeats a SIGQUIT until the thread has left */
     if (ret && sig == SIGQUIT) paneport_wake_reaper();
@@ -1169,7 +1224,7 @@ void paneport_interrupt_again( struct thread_data *data )
 
     if (!thread || !(tid = ReadAcquire( &thread->tid ))) return;
     pthread_mutex_lock( &interrupt_mutex );
-    paneport_interrupt_thread( tid, SIGQUIT, 1, TRUE );
+    paneport_interrupt_thread( tid, SIGQUIT, 1, TRUE, NULL );
     pthread_mutex_unlock( &interrupt_mutex );
 #else
     if (data->pthread_id) pthread_kill( data->pthread_id, SIGQUIT );
@@ -1189,6 +1244,42 @@ BOOL paneport_take_kill( struct thread_data *data )
     if (!thread || !ReadNoFence( &thread->killed )) return FALSE;
     mark_thread_killed( data );
     return TRUE;
+}
+
+
+/***********************************************************************
+ *           paneport_stop_now
+ *
+ * The calling thread is about to do what an interruption of the server asks for: it hands its registers
+ * over with a select, runs its system APCs and waits while it is suspended. That takes the mark of
+ * an interruption that came before.
+ */
+void paneport_stop_now( struct thread_data *data )
+{
+    if (data->teb) get_teb_data( data )->stop = FALSE;
+#ifndef __APPLE__
+    if (data->paneport) WriteRelease( &data->paneport->answer, PANEPORT_ANSWER_NOW );
+#endif
+}
+
+
+/***********************************************************************
+ *           paneport_stop_later
+ *
+ * An interruption found the calling thread in the middle of a system call. The thread goes on, with
+ * the mark that has it stop before it goes back to its program. It must not wait for the server here, not
+ * even for a reply, since the server may already wait for a lock that the thread holds. The context has
+ * the registers of the thread's program. It is NULL when there are none to read.
+ */
+void paneport_stop_later( struct thread_data *data, CONTEXT *context )
+{
+    if (data->teb) get_teb_data( data )->stop = TRUE;
+#ifndef __APPLE__
+    if (!data->paneport || data->paneport->answer == PANEPORT_ANSWER_LATER) return;
+    if (context) contexts_to_server( data->paneport->contexts, context );
+    else memset( data->paneport->contexts, 0, sizeof(data->paneport->contexts) );
+    WriteRelease( &data->paneport->answer, PANEPORT_ANSWER_LATER );
+#endif
 }
 
 

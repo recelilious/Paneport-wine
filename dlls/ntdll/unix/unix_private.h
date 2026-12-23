@@ -16,6 +16,7 @@
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch, and paneport_set_thread_class.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_paneport_take_steam_token.
  * Changed for Paneport on 2026-12-23: declares paneport_code_range_log.
+ * Changed for Paneport on 2026-12-23: gives the mark in the TEB of a thread that has been ended a second byte, for one that stops at the end of its system call.
  * Changed for Paneport on 2026-12-23: declares the call of the test harness's programs, which no build for iOS has.
  *
  * This library is free software; you can redistribute it and/or
@@ -302,6 +303,7 @@ struct thread_data
     LONG         parked;            /* Paneport: it waits where it may be ended, if it holds no lock */
     BOOL         leaving;           /* Paneport: it leaves when it gives its last lock back */
     int          signal_depth;      /* Paneport: its signal handlers that count as a lock */
+    BOOL         callback_refused;  /* Paneport: the thread had to stop instead of starting a callback */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -415,7 +417,9 @@ struct teb_data
     SYSTEM_SERVICE_TABLE     *syscall_table; /* 214/0370 syscall table */
     struct syscall_frame     *syscall_frame; /* 218/0378 current syscall frame */
     int                       syscall_trace; /* 21c/0380 syscall trace flag */
-    int                       killed;        /* 220/0384 Paneport: the thread has been ended */
+    BYTE                      killed;        /* 220/0384 Paneport: the thread has been ended */
+    BYTE                      stop;          /* 221/0385 Paneport: the thread stops before it goes back to its program */
+    WORD                      unused;        /* 222/0386 Paneport: 0, since the dispatchers test the four bytes at once */
     struct unix_process      *process;       /* 224/0388 Paneport: the record of the thread's process */
 };
 
@@ -425,6 +429,7 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_tabl
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_frame ) == 0x378 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_trace ) == 0x380 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, killed ) == 0x384 );
+C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, stop ) == 0x385 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, process ) == 0x388 );
 #else
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct teb_data, syscall_table ) == 0x214 );
@@ -540,9 +545,12 @@ extern void copy_xstate( XSAVE_AREA_HEADER *dst, XSAVE_AREA_HEADER *src, UINT64 
 
 extern void set_process_instrumentation_callback( void *callback );
 
+extern void contexts_to_server( struct context_data server_contexts[2], CONTEXT *context );
 extern void *get_cpu_area( struct thread_data *data, USHORT machine );
 extern NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE_T commit_size );
 extern void DECLSPEC_NORETURN leave_killed_thread(void);
+extern void DECLSPEC_NORETURN leave_marked_callback(void);
+extern void stop_at_return(void);
 extern BOOL begin_parked_wait( struct thread_data *data );
 extern void DECLSPEC_NORETURN abort_process( int status );
 extern void DECLSPEC_NORETURN exit_process( int status );
@@ -593,6 +601,8 @@ extern LONG paneport_take_pending( struct thread_data *data, BOOL *deferred );
 extern BOOL paneport_take_kill( struct thread_data *data );
 extern BOOL paneport_is_killed( const struct thread_data *data );
 extern void paneport_interrupt_again( struct thread_data *data );
+extern void paneport_stop_now( struct thread_data *data );
+extern void paneport_stop_later( struct thread_data *data, CONTEXT *context );
 extern BOOL paneport_enter_slowpath( struct thread_data *data );
 extern BOOL paneport_take_slowpath( struct thread_data *data );
 extern BOOL paneport_fault_at_entry( struct thread_data *data, ULONG64 pc );
@@ -1011,6 +1021,17 @@ static inline void leave_signal_handler( struct thread_data *data )
 {
     data->signal_depth--;
     data->lock_depth--;
+}
+
+/* In single-process mode an interruption that finds a thread in the middle of a system call must not hold
+ * it up: the thread may have a lock that the server or another process needs, such as the allocator's,
+ * and the server is another thread of the same Unix process. The thread goes on, and stops before it
+ * goes back to its program (stop_at_return). It may wait at once only in a wait of its own that
+ * begin_parked_wait has marked, with no lock but those below the guest code of a callback. This tells
+ * which of the two holds, in the handler of the interruption. */
+static inline BOOL is_in_parked_wait( struct thread_data *data )
+{
+    return data->parked && data->lock_depth - data->signal_depth == data->guest_lock_depth;
 }
 
 /* after a wait that begin_parked_wait allowed */

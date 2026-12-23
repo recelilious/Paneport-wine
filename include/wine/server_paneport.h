@@ -41,6 +41,8 @@
 #ifndef __WINE_WINE_SERVER_PANEPORT_H
 #define __WINE_WINE_SERVER_PANEPORT_H
 
+struct context_data;
+
 /* What a process is to the session, as the PP_WINE_ROLE_ values of paneport/wine_bridge.h say. */
 #define WINE_PANEPORT_ROLE_TITLE     0  /* the server runs on for it */
 #define WINE_PANEPORT_ROLE_DOCK_HOST 1  /* it starts the title */
@@ -60,8 +62,10 @@ struct wine_paneport_server_args
     /* Interrupts a thread of a client process as the server's SIGUSR1 (suspension, context,
      * system APCs) or SIGQUIT (termination) would, without sending a signal. tid is the thread's
      * Unix thread id as the client sent it: its Mach port name on macOS. Runs on the server's
-     * thread. Returns 1 when the thread will handle it, 0 when the thread is gone. */
-    int  (*interrupt_thread)( unsigned int tid, int sig );
+     * thread. Returns one of the WINE_PANEPORT_THREAD_ values below. contexts has room for two
+     * contexts, which WINE_PANEPORT_THREAD_IN_CALL fills with the native registers and those of a
+     * 32-bit program, or is NULL when the server wants no registers. */
+    int  (*interrupt_thread)( unsigned int tid, int sig, struct context_data *contexts );
 
     /* Hands a line of the server's diagnostics, such as a fatal error, to the host's log;
      * level is 0 debug, 1 info, 2 warning or 3 error. Any thread. */
@@ -101,6 +105,16 @@ static inline int wine_paneport_importance( int base_priority )
 #define WINE_PANEPORT_SERVER_CONNECT "__wine_paneport_server_connect"
 #define WINE_PANEPORT_SERVER_STOP    "__wine_paneport_server_stop"
 #define WINE_PANEPORT_SERVER_TERMINATE "__wine_paneport_server_terminate"
+
+/* What interrupt_thread returns. */
+#define WINE_PANEPORT_THREAD_GONE        0
+/* The thread will take the interruption and answer with a request, as after a signal. */
+#define WINE_PANEPORT_THREAD_INTERRUPTED 1
+/* The same, but the thread does not take any interruption now: ask again soon. */
+#define WINE_PANEPORT_THREAD_BUSY        2
+/* The thread runs a system call and goes on with it, since it may hold a lock that the server needs,
+ * such as the allocator's. It makes a select with its registers before it goes back to its program. */
+#define WINE_PANEPORT_THREAD_IN_CALL     3
 
 /* Sets the server up on the calling thread, before the server's thread exists: what the
  * wineserver program's main() does, without its master socket, signal handlers and limits.
