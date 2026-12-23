@@ -1314,19 +1314,22 @@ void paneport_process_started(void)
 }
 
 
+static void set_value( HANDLE key, const char *nameA, ULONG type, const void *data, ULONG size );
+
 /***********************************************************************
  *           create_volatile_environment
  *
  * The values of HKCU\Volatile Environment that wineboot writes at every boot, which the
- * process's environment takes: the user's profile folders and name.
+ * process's environment takes: the user's profile folders and name, and the computer's name, which
+ * stands for the domain and its server where there is none.
  */
-static void create_volatile_environment(void)
+static void create_volatile_environment( const WCHAR *computer )
 {
     static const char *names[] = { "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE",
                                    "HOMEPATH", "USERNAME", "CLIENTNAME", "SESSIONNAME", "HOMESHARE" };
     DWORD_PTR sid_data[(sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE) / sizeof(DWORD_PTR)];
     char path[512], value[512];
-    WCHAR pathW[512], nameW[32], valueW[512];
+    WCHAR pathW[512], nameW[32], valueW[512], server[MAX_COMPUTERNAME_LENGTH + 3] = {'\\','\\'};
     DWORD i, len = sizeof(sid_data);
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES attr;
@@ -1370,6 +1373,12 @@ static void create_volatile_environment(void)
         init_unicode_string( &name, nameW );
         len = ntdll_umbstowcs( value, strlen( value ) + 1, valueW, ARRAY_SIZE(valueW) );
         NtSetValueKey( key, &name, 0, REG_SZ, valueW, len * sizeof(WCHAR) );
+    }
+    if (computer[0])
+    {
+        wcscpy( server + 2, computer );
+        set_value( key, "USERDOMAIN", REG_SZ, computer, (wcslen( computer ) + 1) * sizeof(WCHAR) );
+        set_value( key, "LOGONSERVER", REG_SZ, server, (wcslen( server ) + 1) * sizeof(WCHAR) );
     }
     NtClose( key );
 }
@@ -2004,6 +2013,50 @@ static void create_hardware_keys(void)
 
 
 /***********************************************************************
+ *           create_computer_name
+ *
+ * Copies the computer's name of the prefix into the volatile key that GetComputerName and the
+ * process's environment read, as wineboot does at every boot (create_computer_name_keys in
+ * programs/wineboot/wineboot.c). Gives the name back too, or an empty one if the prefix has none.
+ */
+static void create_computer_name( WCHAR name[MAX_COMPUTERNAME_LENGTH + 1] )
+{
+    static const char nameA[] = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\ComputerName\\ComputerName";
+    ULONG buffer[(FIELD_OFFSET( KEY_VALUE_PARTIAL_INFORMATION, Data ) +
+                  (MAX_COMPUTERNAME_LENGTH + 1) * sizeof(WCHAR) + sizeof(ULONG) - 1) / sizeof(ULONG)];
+    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
+    WCHAR pathW[ARRAY_SIZE(nameA)], valueW[32];
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    NTSTATUS status;
+    HANDLE key;
+    ULONG len;
+
+    name[0] = 0;
+    ascii_to_unicode( pathW, nameA, ARRAY_SIZE(nameA) );
+    init_unicode_string( &str, pathW );
+    InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, 0, NULL );
+    if (NtOpenKey( &key, KEY_READ, &attr )) return;
+    ascii_to_unicode( valueW, "ComputerName", sizeof("ComputerName") );
+    init_unicode_string( &str, valueW );
+    status = NtQueryValueKey( key, &str, KeyValuePartialInformation, info, sizeof(buffer), &len );
+    NtClose( key );
+    /* a longer name comes cut, with an error */
+    if ((status && status != STATUS_BUFFER_OVERFLOW) || info->Type != REG_SZ) return;
+
+    len = min( info->DataLength / sizeof(WCHAR), MAX_COMPUTERNAME_LENGTH );
+    memcpy( name, info->Data, len * sizeof(WCHAR) );
+    name[len] = 0;
+    if (!name[0]) return;
+    if ((key = create_key( 0, "System\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName", TRUE )))
+    {
+        set_value( key, "ComputerName", REG_SZ, name, (wcslen( name ) + 1) * sizeof(WCHAR) );
+        NtClose( key );
+    }
+}
+
+
+/***********************************************************************
  *           paneport_boot
  *
  * Takes the place of run_wineboot for the first process of a session: the prefix comes from a
@@ -2013,7 +2066,7 @@ static void create_hardware_keys(void)
 void paneport_boot(void)
 {
     static const char eventA[] = "\\KernelObjects\\__wineboot_event";
-    WCHAR eventW[ARRAY_SIZE(eventA)];
+    WCHAR eventW[ARRAY_SIZE(eventA)], computer[MAX_COMPUTERNAME_LENGTH + 1];
     UNICODE_STRING name;
     OBJECT_ATTRIBUTES attr;
     HANDLE event;
@@ -2021,7 +2074,8 @@ void paneport_boot(void)
     virtual_init_user_shared_data();
     set_shared_data_version();
     create_drive_links();
-    create_volatile_environment();
+    create_computer_name( computer );
+    create_volatile_environment( computer );
     create_hardware_keys();
 
     /* a later process that runs run_wineboot finds the boot done */

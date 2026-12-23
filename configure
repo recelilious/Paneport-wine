@@ -17,6 +17,7 @@
 # Changed for Paneport on 2026-11-30: configures for the iPhoneOS SDK, which has no IOKit registry, CoreServices, DiskArbitration, ApplicationServices or AppKit; edited by hand, not regenerated.
 # Changed for Paneport on 2026-12-03: builds the display driver of single-process mode, wineios.drv, for macOS and iOS; edited by hand, not regenerated.
 # Changed for Paneport on 2026-12-05: builds winecoreaudio.drv on iOS too, with the frameworks that iOS has; edited by hand, not regenerated.
+# Changed for Paneport on 2026-12-22: builds dwrite's Unix library and sfnt2fon with a FreeType that is linked statically, with --with-freetype=static; edited by hand, not regenerated.
 ## -------------------- ##
 ## M4sh Initialization. ##
 ## -------------------- ##
@@ -18152,6 +18153,57 @@ fi
 
         if test "$ac_cv_header_ft2build_h" = "yes"
         then
+            if test "x$with_freetype" = xstatic
+            then
+                                                { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for a static FreeType" >&5
+printf %s "checking for a static FreeType... " >&6; }
+if test ${wine_cv_static_freetype+y}
+then :
+  printf %s "(cached) " >&6
+else case e in #(
+  e) cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+/* Override any GCC internal prototype to avoid an error.
+   Use char because int might match the return type of a GCC
+   builtin and then its argument prototype would still apply.
+   The 'extern "C"' is for builds by C++ compilers;
+   although this is not generally supported in C code supporting it here
+   has little cost and some practical benefit (sr 110532).  */
+#ifdef __cplusplus
+extern "C"
+#endif
+char FT_Init_FreeType (void);
+int
+main (void)
+{
+return FT_Init_FreeType ();
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  wine_cv_static_freetype=yes
+else case e in #(
+  e) wine_cv_static_freetype=no ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext ;;
+esac
+fi
+{ printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $wine_cv_static_freetype" >&5
+printf '%s\n' "$wine_cv_static_freetype" >&6; }
+                if test "$wine_cv_static_freetype" = yes
+                then
+
+printf '%s\n' "#define HAVE_STATIC_FREETYPE 1" >>confdefs.h
+
+                else
+                    FREETYPE_LIBS=""
+                fi
+            else
             { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for -lfreetype" >&5
 printf %s "checking for -lfreetype... " >&6; }
 if test ${ac_cv_lib_soname_freetype+y}
@@ -18215,6 +18267,7 @@ printf '%s\n' "#define SONAME_LIBFREETYPE \"$ac_cv_lib_soname_freetype\"" >>conf
         ;;
 esac
 fi
+            fi
         else
             FREETYPE_CFLAGS=""
             FREETYPE_LIBS=""
@@ -18224,7 +18277,7 @@ LIBS=$ac_save_pkg_LIBS
 fi
 
 fi
-if test "x$ac_cv_lib_soname_freetype" = x
+if test "x$ac_cv_lib_soname_freetype" = x -a "x$wine_cv_static_freetype" != xyes
 then :
   case "x$with_freetype" in
   xno) ;;

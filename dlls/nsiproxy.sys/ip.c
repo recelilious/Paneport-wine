@@ -3,6 +3,7 @@
  *
  * Copyright 2003, 2006, 2011 Juan Lang
  * Copyright 2021 Huw Davies
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: builds without the routing headers that the iPhoneOS SDK lacks, fills in every field of a route and lists the IPv6 interfaces on Apple's systems, and shows an empty table where the host shows none.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -23,6 +24,7 @@
 #endif
 
 #include "config.h"
+#include <errno.h>
 #include <stdarg.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -160,6 +162,7 @@ struct ip6stat {
 #include "wine/nsi.h"
 #include "wine/debug.h"
 
+#include "route_ios.h"
 #include "unix_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(nsi);
@@ -813,6 +816,23 @@ static NTSTATUS ipv6_ipstats_get_all_parameters( const void *key, UINT key_size,
 #endif
 }
 
+/* The info in the IP interface table entry corresponds to the link local IPv6 address, while the
+ * reported info for the loopback is different on Windows. */
+static BOOL describes_ipv6_interface( const struct sockaddr *addr, const struct ipv6_addr_scope *scopes, UINT size )
+{
+    const IN6_ADDR *in6 = (const IN6_ADDR *)&((const struct sockaddr_in6 *)addr)->sin6_addr;
+#ifdef __linux__
+    UINT scope_id = find_ipv6_addr_scope( in6, scopes, size );
+
+    return scope_id == 0xffffffff || scope_id == 0x1000 /* loopback */ || scope_id == 0x2000 /* link_local */;
+#else
+    /* elsewhere the scope of an address does not tell its kind */
+    static const IN6_ADDR loopback = { .u.Byte[15] = 1 };
+
+    return (in6->u.Byte[0] == 0xfe && (in6->u.Byte[1] & 0xc0) == 0x80) || !memcmp( in6, &loopback, sizeof(loopback) );
+#endif
+}
+
 static NTSTATUS ip_interface_fill( UINT fam, const char *unix_name, void *key_data, UINT key_size,
                                    void *rw_data, UINT rw_size, void *dynamic_data, UINT dynamic_size,
                                    void *static_data, UINT static_size, UINT_PTR *count )
@@ -828,7 +848,7 @@ static NTSTATUS ip_interface_fill( UINT fam, const char *unix_name, void *key_da
     unsigned int addr_scopes_size = 0;
     struct nsi_ip_interface_rw *rw = rw_data;
     struct ifaddrs *addrs, *entry, *entry2;
-    UINT num = 0, scope_id = 0xffffffff;
+    UINT num = 0;
     NET_LUID luid;
 
     if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
@@ -840,15 +860,7 @@ static NTSTATUS ip_interface_fill( UINT fam, const char *unix_name, void *key_da
     {
         if (!entry->ifa_addr || entry->ifa_addr->sa_family != fam) continue;
         if (unix_name && strcmp( entry->ifa_name, unix_name )) continue;
-        if (fam == AF_INET6)
-        {
-            scope_id = find_ipv6_addr_scope( (IN6_ADDR*)&((struct sockaddr_in6 *)entry->ifa_addr)->sin6_addr, addr_scopes,
-                                             addr_scopes_size );
-            /* Info in the IP interface table entry corresponds to link local IPv6 address, while reported info for
-             * loopback is different on Windows. */
-            if (scope_id != 0xffffffff && scope_id != 0x1000 /* loopback */ && scope_id != 0x2000 /* link_local */)
-                continue;
-        }
+        if (fam == AF_INET6 && !describes_ipv6_interface( entry->ifa_addr, addr_scopes, addr_scopes_size )) continue;
         if (!unix_name)
         {
             /* getifaddrs may return multipe entries for the same interface having different IP addresses.
@@ -856,13 +868,8 @@ static NTSTATUS ip_interface_fill( UINT fam, const char *unix_name, void *key_da
             for (entry2 = addrs; entry2 && entry2 != entry; entry2 = entry2->ifa_next)
             {
                 if (!entry2->ifa_addr || entry2->ifa_addr->sa_family != fam) continue;
-                if (fam == AF_INET6)
-                {
-                    scope_id = find_ipv6_addr_scope( (IN6_ADDR*)&((struct sockaddr_in6 *)entry2->ifa_addr)->sin6_addr,
-                                                     addr_scopes, addr_scopes_size );
-                    if (scope_id != 0xffffffff && scope_id != 0x1000 /* loopback */
-                        && scope_id != 0x2000 /* link_local */) continue;
-                }
+                if (fam == AF_INET6 && !describes_ipv6_interface( entry2->ifa_addr, addr_scopes, addr_scopes_size ))
+                    continue;
                 if (!strcmp( entry2->ifa_name, entry->ifa_name ))
                     break;
             }
@@ -906,7 +913,7 @@ static NTSTATUS ip_interface_fill( UINT fam, const char *unix_name, void *key_da
             if (rw)
             {
                 site_prefix_len = 64;
-                if (fam == AF_INET6 && iface_static.type != MIB_IF_TYPE_LOOPBACK)
+                if (fam == AF_INET6 && iface_static.type != MIB_IF_TYPE_LOOPBACK && entry->ifa_netmask)
                 {
                     /* For some reason prefix length reported on ipv4 is 64 for ipv4 addresses on Windows and
                      * prefix len is 64 for loopback device. */
@@ -963,9 +970,9 @@ static NTSTATUS ipv4_interface_get_all_parameters( const void *key, UINT key_siz
                                                    void *dynamic_data, UINT dynamic_size, void *static_data, UINT static_size )
 {
     struct nsi_ip_interface_key *ip_key = (void *)key;
-    const char *unix_name;
+    char unix_name[IFNAMSIZ];
 
-    if (!convert_luid_to_unix_name( &ip_key->luid, &unix_name )) return STATUS_NOT_FOUND;
+    if (!convert_luid_to_unix_name( &ip_key->luid, unix_name, sizeof(unix_name) )) return STATUS_NOT_FOUND;
 
     return ip_interface_fill( AF_INET, unix_name, ip_key, key_size, rw_data, rw_size, dynamic_data, dynamic_size,
                               static_data, static_size, NULL );
@@ -983,9 +990,9 @@ static NTSTATUS ipv6_interface_get_all_parameters( const void *key, UINT key_siz
                                                    void *dynamic_data, UINT dynamic_size, void *static_data, UINT static_size )
 {
     struct nsi_ip_interface_key *ip_key = (void *)key;
-    const char *unix_name;
+    char unix_name[IFNAMSIZ];
 
-    if (!convert_luid_to_unix_name( &ip_key->luid, &unix_name )) return STATUS_NOT_FOUND;
+    if (!convert_luid_to_unix_name( &ip_key->luid, unix_name, sizeof(unix_name) )) return STATUS_NOT_FOUND;
 
     return ip_interface_fill( AF_INET6, unix_name, ip_key, key_size, rw_data, rw_size, dynamic_data, dynamic_size,
                               static_data, static_size, NULL );
@@ -1112,12 +1119,12 @@ static NTSTATUS ip_unicast_get_all_parameters( const void *key, UINT key_size, v
     const struct nsi_ipv6_unicast_key *key6 = key;
     const struct nsi_ipv4_unicast_key *key4 = key;
     struct ifaddrs *addrs, *entry;
-    const char *unix_name;
+    char unix_name[IFNAMSIZ];
 
     TRACE( "%p %d %p %d %p %d %p %d\n", key, key_size, rw_data, rw_size, dynamic_data, dynamic_size,
            static_data, static_size );
 
-    if (!convert_luid_to_unix_name( &key6->luid, &unix_name )) return STATUS_NOT_FOUND;
+    if (!convert_luid_to_unix_name( &key6->luid, unix_name, sizeof(unix_name) )) return STATUS_NOT_FOUND;
 
     if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
 
@@ -1207,6 +1214,36 @@ static void update_static_address_found( DWORD address, UINT if_index, struct ns
         }
     }
 }
+
+#if !defined(__linux__) && defined(HAVE_SYS_SYSCTL_H)
+/* Read the routes or the neighbours of the host. The table can grow after the host told its size.
+ * A host that keeps it to itself, as iOS may, gives an empty one: GetAdaptersAddresses fails as a
+ * whole without the routes. The caller frees the buffer. */
+static NTSTATUS read_routing_table( int *mib, UINT mib_len, char **buf, size_t *size )
+{
+    char *new_buf;
+    int attempt;
+
+    *buf = NULL;
+    for (attempt = 0; attempt < 5; attempt++)
+    {
+        *size = 0;
+        if (sysctl( mib, mib_len, NULL, size, NULL, 0 ) == -1 || !*size) goto empty;
+        if (!(new_buf = realloc( *buf, *size ))) break;
+        *buf = new_buf;
+        if (sysctl( mib, mib_len, *buf, size, NULL, 0 ) != -1) return STATUS_SUCCESS;
+        if (errno != ENOMEM) goto empty;
+    }
+    free( *buf );
+    *buf = NULL;
+    return STATUS_NO_MEMORY;
+
+empty:
+    WARN( "The host shows no table, errno %d.\n", errno );
+    *size = 0;
+    return STATUS_SUCCESS;
+}
+#endif
 
 static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, void *rw_data, UINT rw_size,
                                               void *dynamic_data, UINT dynamic_size,
@@ -1322,20 +1359,20 @@ static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, voi
     {
         int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO }, sinarp_len;
         size_t needed;
-        char *buf = NULL, *lim, *next;
+        char *buf, *lim, *next;
         struct rt_msghdr *rtm;
+#ifdef SIN_ROUTER
         struct sockaddr_inarp *sinarp;
+#else
+        struct sockaddr_in *sinarp; /* the same up to the address, in every SDK */
+#endif
         struct sockaddr_dl *sdl;
 
-        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) == -1) return STATUS_NOT_SUPPORTED;
-
-        buf = malloc( needed );
-        if (!buf) return STATUS_NO_MEMORY;
-
-        if (sysctl( mib, ARRAY_SIZE(mib), buf, &needed, NULL, 0 ) == -1)
+        if ((status = read_routing_table( mib, ARRAY_SIZE(mib), &buf, &needed )))
         {
-            free( buf );
-            return STATUS_NOT_SUPPORTED;
+            free( luid_tbl );
+            free( iface_static );
+            return status;
         }
 
         lim = buf + needed;
@@ -1343,7 +1380,8 @@ static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, voi
         while (next < lim)
         {
             rtm = (struct rt_msghdr *)next;
-            sinarp = (struct sockaddr_inarp *)(rtm + 1);
+            if (rtm->rtm_msglen < sizeof(*rtm)) break;
+            sinarp = (void *)(rtm + 1);
             if (sinarp->sin_len) sinarp_len = (sinarp->sin_len + sizeof(int)-1) & ~(sizeof(int)-1);
             else sinarp_len = sizeof(int);
             sdl = (struct sockaddr_dl *)((char *)sinarp + sinarp_len);
@@ -1587,19 +1625,10 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
     {
         int mib[6] = { CTL_NET, PF_ROUTE, 0, PF_INET, NET_RT_DUMP, 0 };
         size_t needed;
-        char *buf = NULL, *lim, *next, *addr_ptr;
+        char *buf, *lim, *next, *addr_ptr;
         struct rt_msghdr *rtm;
 
-        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) < 0) return STATUS_NOT_SUPPORTED;
-
-        buf = malloc( needed );
-        if (!buf) return STATUS_NO_MEMORY;
-
-        if (sysctl( mib, 6, buf, &needed, NULL, 0 ) < 0)
-        {
-            free( buf );
-            return STATUS_NOT_SUPPORTED;
-        }
+        if ((status = read_routing_table( mib, ARRAY_SIZE(mib), &buf, &needed ))) return status;
 
         lim = buf + needed;
         for (next = buf; next < lim; next += rtm->rtm_msglen)
@@ -1608,6 +1637,7 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
             sa_family_t dst_family = AF_UNSPEC;
 
             rtm = (struct rt_msghdr *)next;
+            if (rtm->rtm_msglen < sizeof(*rtm)) break;
 
             if (rtm->rtm_type != RTM_GET)
             {
@@ -1622,6 +1652,10 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
             if (!convert_index_to_luid( entry.if_index, &entry.luid )) continue;
             entry.protocol = (rtm->rtm_flags & RTF_GATEWAY) ? MIB_IPPROTO_NETMGMT : MIB_IPPROTO_LOCAL;
             entry.metric = rtm->rtm_rmx.rmx_hopcount;
+            entry.loopback = entry.luid.Info.IfType == MIB_IF_TYPE_LOOPBACK;
+            entry.prefix.s_addr = 0;
+            entry.next_hop.s_addr = 0;
+            entry.prefix_len = 32; /* the route of a host has no netmask */
 
             addr_ptr = (char *)(rtm + 1);
 
@@ -1678,7 +1712,10 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
                     entry.prefix = addr;
                     dst_family = sa->sa_family;
                     break;
-                case RTA_GATEWAY: entry.next_hop = addr; break;
+                case RTA_GATEWAY:
+                    /* A route on the link itself names an address of its interface here */
+                    if (rtm->rtm_flags & RTF_GATEWAY) entry.next_hop = addr;
+                    break;
                 case RTA_NETMASK: entry.prefix_len = mask_v4_to_prefix( &addr ); break;
                 default:
                     WARN( "Unexpected address type 0x%x\n", i );
@@ -1847,7 +1884,7 @@ static NTSTATUS ipv6_forward_enumerate_all( void *key_data, UINT key_size, void 
         fclose(fp);
     }
 #else
-    FIXME( "not implemented\n" );
+    WARN( "not implemented\n" ); /* asked at every look for the adapters */
     *count = 0;
     return STATUS_SUCCESS;
 #endif
