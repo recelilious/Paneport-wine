@@ -382,6 +382,11 @@ static LONG server_gone;                 /* the server's thread has left its mai
 /* How long a process that ends itself waits for its other threads, in milliseconds. */
 #define EXIT_PATIENCE    2000
 
+/* How long the join of a thread waits for the system to end it, in microseconds: in the next thread of
+ * the process that ends, and in the reaper, which comes back on its next tick. */
+#define JOIN_PATIENCE        2000000
+#define REAPER_JOIN_PATIENCE 100000
+
 /* The stack size of a process's first thread. The stack carries only the process's start-up
  * code: signal_start_thread then switches to the kernel stack in the thread's data. 8 MiB, the
  * size of a main thread's stack, gives that code the room that it has upstream on Linux. */
@@ -1008,12 +1013,12 @@ void paneport_remove_thread( struct thread_data *data )
 
 
 /***********************************************************************
- *           paneport_claim_thread
+ *           claim_thread
  *
  * Takes a thread off its process's list for the caller, which then joins it. Returns FALSE when
  * another has taken it.
  */
-BOOL paneport_claim_thread( struct thread_data *data )
+static BOOL claim_thread( struct thread_data *data )
 {
     struct ntdll_process *process = data->process;
     struct thread_data *other;
@@ -1029,6 +1034,35 @@ BOOL paneport_claim_thread( struct thread_data *data )
     }
     mutex_unlock( &process->threads_mutex );
     return ret;
+}
+
+
+/***********************************************************************
+ *           put_thread_back
+ *
+ * Undoes claim_thread for a thread that the system has not ended yet.
+ */
+static void put_thread_back( struct thread_data *data )
+{
+    struct ntdll_process *process = data->process;
+
+    mutex_lock( &process->threads_mutex );
+    list_add_tail( &process->threads, &data->thread_entry );
+    mutex_unlock( &process->threads_mutex );
+}
+
+
+/***********************************************************************
+ *           paneport_free_thread
+ *
+ * Joins a thread of the calling thread's process that has left, and frees its data. The reaper
+ * joins a thread that was killed. One that takes too long here keeps its data until the process ends.
+ */
+void paneport_free_thread( struct thread_data *data )
+{
+    if (!data->pthread_id || !claim_thread( data )) return;
+    if (paneport_join_thread( data, JOIN_PATIENCE )) virtual_free_thread_data( data );
+    else put_thread_back( data );
 }
 
 
@@ -1085,12 +1119,14 @@ BOOL paneport_wait_for_threads(void)
  * Joins the threads of a process that nobody has joined yet: all of them once the last one has
  * left, and else those that were killed, which no thread of the process joins. Their memory stays
  * until it goes with the rest of the process's: other threads still use what a killed thread left on
- * its stack, such as its entry in the lists of ntdll's waits on addresses.
+ * its stack, such as its entry in the lists of ntdll's waits on addresses. Returns FALSE when the
+ * system has not ended one of them yet.
  */
-static void join_threads( struct ntdll_process *process, BOOL all )
+static BOOL join_threads( struct ntdll_process *process, BOOL all )
 {
     struct list joinable = LIST_INIT( joinable );
     struct thread_data *data, *next;
+    BOOL ret = TRUE;
 
     mutex_lock( &process->threads_mutex );
     LIST_FOR_EACH_ENTRY_SAFE( data, next, &process->threads, struct thread_data, thread_entry )
@@ -1101,8 +1137,16 @@ static void join_threads( struct ntdll_process *process, BOOL all )
     }
     mutex_unlock( &process->threads_mutex );
 
-    LIST_FOR_EACH_ENTRY( data, &joinable, struct thread_data, thread_entry )
-        paneport_join_thread( data );
+    LIST_FOR_EACH_ENTRY_SAFE( data, next, &joinable, struct thread_data, thread_entry )
+    {
+        /* one that takes long is enough to come back later: the others get no more time then, and
+         * it gets none on the next visit */
+        if (paneport_join_thread( data, ret && !data->joined ? REAPER_JOIN_PATIENCE : 0 )) continue;
+        list_remove( &data->thread_entry );
+        put_thread_back( data );
+        ret = FALSE;
+    }
+    return ret;
 }
 
 
@@ -1166,6 +1210,7 @@ static void log_remaining_threads( struct ntdll_process *process, ULONG64 waited
     struct thread_data *data;
     char text[256];
     size_t len = 0;
+    int count = 0;
 
 #ifdef ProcessPaneportHarnessCall
     InterlockedIncrement( &harness_late_ends );
@@ -1173,12 +1218,15 @@ static void log_remaining_threads( struct ntdll_process *process, ULONG64 waited
     text[0] = 0;
     mutex_lock( &process->threads_mutex );
     LIST_FOR_EACH_ENTRY( data, &process->threads, struct thread_data, thread_entry )
-        if (!data->left && len < sizeof(text) - 12)
+    {
+        if (data->left && !data->joined) continue;
+        if (len < sizeof(text) - 12)
             len += snprintf( text + len, sizeof(text) - len, " %04x", (unsigned int)data->tid );
+        count++;
+    }
     mutex_unlock( &process->threads_mutex );
     paneport_log( PP_WINE_LOG_WARNING, "process %04x: %d threads have not left %llu ms after its end:%s",
-                  (unsigned int)process->pid, (int)ReadAcquire( &process->live_threads ),
-                  (unsigned long long)waited, text );
+                  (unsigned int)process->pid, count, (unsigned long long)waited, text );
 }
 
 
@@ -1250,9 +1298,10 @@ static BOOL reap_process( struct process_slot *slot, BOOL last )
     struct ntdll_process *process = slot->process;
     BOOL ended = last || ReadAcquire( &slot->state ) == WINE_PANEPORT_PROCESS_EXITED;
     BOOL left = !ReadAcquire( &process->live_threads );
+    BOOL joined = join_threads( process, left );
 
-    join_threads( process, left );
-    if (!ended && !ReadAcquire( &process->exiting )) return interrupt_threads( process, FALSE );
+    if (!ended && !ReadAcquire( &process->exiting )) return interrupt_threads( process, FALSE ) || !joined;
+    if (!joined) left = FALSE;
 
     if (ended && !process->end_seen)
     {
@@ -1282,6 +1331,10 @@ static BOOL reap_process( struct process_slot *slot, BOOL last )
 
     if (!process->counters_logged)
     {
+        if (process->late_ends)
+            paneport_log( PP_WINE_LOG_INFO, "process %04x: %d threads were joined before the system had "
+                          "ended them, which took %d us more in all", (unsigned int)process->pid,
+                          (int)process->late_ends, (int)process->late_end_us );
         log_process_memory( process );
         paneport_log_counters();
         process->counters_logged = TRUE;

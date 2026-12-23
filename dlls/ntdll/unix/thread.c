@@ -1580,10 +1580,10 @@ static DECLSPEC_NORETURN void exit_thread( int status )
 
     if ((data = InterlockedExchangePointer( &process->prev_thread_data, get_thread_data() )))
     {
-        if (data->pthread_id && (!paneport_mode || paneport_claim_thread( data )))
+        if (paneport_mode) paneport_free_thread( data );
+        else if (data->pthread_id)
         {
-            if (paneport_mode) paneport_join_thread( data );
-            else pthread_join( data->pthread_id, NULL );
+            pthread_join( data->pthread_id, NULL );
             virtual_free_thread_data( data );
         }
     }
