@@ -8,6 +8,7 @@
  * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no vnode types and no device types of the file system.
  * Changed for Paneport on 2026-12-21: asks the lookup cache of lookup_cache.c before it reads a folder to find a name by another case.
  * Changed for Paneport on 2026-12-22: keeps the listings of open folders in the record of the process, and lists a folder through its descriptor, without a change of the Unix process's current directory.
+ * Changed for Paneport on 2026-12-23: takes a thread that has been ended out of its wait for a file.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -5964,6 +5965,14 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
 
     for (;;)
     {
+        /* in single-process mode a thread that has been ended leaves after its call, so neither the
+         * read nor the wait below starts again for it */
+        if (is_thread_killed( get_thread_data() ))
+        {
+            status = STATUS_THREAD_IS_TERMINATING;
+            goto err;
+        }
+
         if ((result = virtual_locked_read( unix_handle, (char *)buffer + total, length - total )) >= 0)
         {
             total += result;
@@ -6269,6 +6278,13 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
 
     for (;;)
     {
+        /* as in NtReadFile */
+        if (is_thread_killed( get_thread_data() ))
+        {
+            status = STATUS_THREAD_IS_TERMINATING;
+            goto err;
+        }
+
         result = write( unix_handle, (const char *)buffer + total, length - total );
 
         if (result >= 0)
