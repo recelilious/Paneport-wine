@@ -37,8 +37,8 @@ WINE_DECLARE_DEBUG_CHANNEL(key);
 /* The host's queue of keys and mouse events (input.md section 3). Its handler wakes the threads
  * that have a window, and the first of them drains the queue and sends what it took to the server.
  *
- * Locks: input_mutex is taken first, and iosdrv_mutex (through the cursor and the monitor's size)
- * and the pipes' lock of event.c under it. The input handler takes only the last one: it runs on
+ * Locks: input_mutex is taken first, and iosdrv_mutex (through the cursor), the picture's lock of
+ * display.c and the pipes' lock of event.c under it. The input handler takes only the last one: it runs on
  * the app's thread that submits the input, mostly its main thread, which must not wait for a
  * present that holds iosdrv_mutex. */
 static const pp_wine_bridge_t *bridge;
@@ -203,14 +203,17 @@ static BOOL handle_mouse( const pp_wine_input_event_t *event )
 
     case PP_WINE_INPUT_MOUSE_POSITION:
     {
-        /* the server takes pixels of the monitor, which the 16-bit range of the events spans, as
-         * NtUserSendInput maps it for MOUSEEVENTF_ABSOLUTE */
-        SIZE size = iosdrv_monitor_size();
+        /* the server takes pixels of the monitor, and the 16-bit range of the events spans the
+         * layer, as NtUserSendInput maps it for MOUSEEVENTF_ABSOLUTE. A touch beside the picture
+         * goes to its edge: at the place itself is another window or the desktop, which would take
+         * the click, and a drag that leaves the picture still needs its moves and its release */
         int x = min( max( event->x, 0 ), PP_WINE_INPUT_POSITION_MAX );
         int y = min( max( event->y, 0 ), PP_WINE_INPUT_POSITION_MAX );
+        struct iosdrv_picture picture;
 
-        send_mouse( MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ((INT64)x * size.cx) >> 16,
-                    ((INT64)y * size.cy) >> 16, 0, NULL );
+        iosdrv_get_picture( &picture );
+        iosdrv_picture_to_monitor( &picture, x / 65536.0, y / 65536.0, &x, &y );
+        send_mouse( MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, x, y, 0, NULL );
         return TRUE;
     }
 
@@ -247,12 +250,41 @@ static void release_all(void)
     }
 }
 
+/* Whether the pointer can get to less than the monitor, where the server keeps it anyway */
+static BOOL picture_is_part( struct iosdrv_picture *picture )
+{
+    SIZE size = iosdrv_monitor_size();
+
+    iosdrv_get_picture( picture );
+    return picture->reach.left > 0 || picture->reach.top > 0 ||
+           picture->reach.right < size.cx || picture->reach.bottom < size.cy;
+}
+
+/* A motion can take the pointer out of a picture that is smaller than the monitor, where the player
+ * does not see it and a click goes to another window. It goes back to the edge, which is no motion of
+ * the device: raw input learns nothing of it. */
+static void keep_in_picture(void)
+{
+    struct iosdrv_picture picture;
+    POINT pt;
+    int x, y;
+
+    if (!picture_is_part( &picture ) || !NtUserGetCursorPos( &pt )) return;
+    x = pt.x;
+    y = pt.y;
+    iosdrv_picture_clamp( &picture, &x, &y );
+    if (x != pt.x || y != pt.y)
+        send_mouse( MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE_NOCOALESCE, x, y, 0, NULL );
+}
+
 /* win32u keeps a motion until something else of the mouse follows. It goes out before a key, so
  * that the program gets both in their order, and at the end of a drain, before another thread's
  * drain could add to it. */
 static void flush_motion( BOOL *moved )
 {
-    if (*moved) send_mouse( MOUSEEVENTF_MOVE_NOCOALESCE, 0, 0, 0, NULL );
+    if (!*moved) return;
+    send_mouse( MOUSEEVENTF_MOVE_NOCOALESCE, 0, 0, 0, NULL );
+    keep_in_picture();
     *moved = FALSE;
 }
 
@@ -264,6 +296,7 @@ static BOOL drain_input(void)
 {
     pp_wine_input_event_t events[64];
     BOOL moved = FALSE, mouse = FALSE;
+    struct iosdrv_picture picture;
     uint32_t count, lost, i;
 
     for (;;)
@@ -286,6 +319,8 @@ static BOOL drain_input(void)
                 break;
             case PP_WINE_INPUT_MOUSE_BUTTON:
             case PP_WINE_INPUT_MOUSE_WHEEL:
+                /* a click counts where the pointer is once it is back in the picture */
+                if (moved && picture_is_part( &picture )) flush_motion( &moved );
                 handle_mouse( &events[i] );
                 mouse = TRUE;
                 break;
