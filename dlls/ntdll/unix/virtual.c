@@ -10,7 +10,7 @@
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
- * Changed for Paneport on 2026-12-23: says in the host's log when the JIT code pool hands out a range for generated code, and finds no room for an aligned view in a reserved area that holds no aligned address.
+ * Changed for Paneport on 2026-12-23: says in the host's log when the JIT code pool hands out a range for generated code, finds no room for an aligned view in a reserved area that holds no aligned address, and gives a process a copy of its own of an image's shared section that does not lie on host pages.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3278,6 +3278,22 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
 
 
 /***********************************************************************
+ *           can_share_file_range
+ *
+ * Check if a range of a view can be a shared mapping of a file. The system maps whole host pages, so
+ * the range and the offset have to start at one, and only the last page of the view may be shorter.
+ */
+static BOOL can_share_file_range( const struct file_view *view, size_t start, size_t size, off_t offset )
+{
+    const char *addr = (const char *)view->base + start;
+
+    if (((UINT_PTR)addr | offset) & host_page_mask) return FALSE;
+    if (!(size & host_page_mask)) return TRUE;
+    return addr + size >= (const char *)view->base + view->size;
+}
+
+
+/***********************************************************************
  *           get_committed_size
  *
  * Get the size of the committed range with equal masked vprot bytes starting at base.
@@ -4227,19 +4243,29 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
         {
+            BOOL shared = can_share_file_range( view, sec[i].VirtualAddress, map_size, pos );
+
             TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
                             sec[i].Characteristics );
+            /* Programs align their sections to 4 KiB, and a host page may be larger. A section that
+             * has a host page in common with another one cannot be a shared mapping. Refusing the
+             * image would keep the program from starting, so this process gets a copy of the section:
+             * a program that looks there for other instances of itself finds none. */
+            if (!shared)
+                FIXME_(module)( "%s shared section %.8s does not lie on host pages, so other processes do not see its data\n",
+                                debugstr_us(nt_name), sec[i].Name );
             if (map_file_into_view( view, shared_fd, sec[i].VirtualAddress, map_size, pos,
-                                    VPROT_COMMITTED | VPROT_READ | VPROT_WRITE, FALSE ) != STATUS_SUCCESS)
+                                    VPROT_COMMITTED | VPROT_READ | (shared ? VPROT_WRITE : VPROT_WRITECOPY),
+                                    FALSE ) != STATUS_SUCCESS)
             {
                 ERR_(module)( "Could not map %s shared section %.8s\n", debugstr_us(nt_name), sec[i].Name );
                 goto done;
             }
 
             /* check if the import directory falls inside this section */
-            if (imports && imports->VirtualAddress >= sec[i].VirtualAddress &&
+            if (shared && imports && imports->VirtualAddress >= sec[i].VirtualAddress &&
                 imports->VirtualAddress < sec[i].VirtualAddress + map_size)
             {
                 UINT_PTR base = imports->VirtualAddress & ~host_page_mask;
