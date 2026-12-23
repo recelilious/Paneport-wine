@@ -260,8 +260,8 @@ void iosdrv_activate_later(void)
 /* Whether the display changed since the last call, for the one thread that handles the change. The
  * activation is the change of focus that no thread has posted yet: 1 to give it, 0 to take it and -1
  * for none. The unfinished size is the monitor's old one when a thread that was ended had not told
- * all windows of its change, or 0. A thread whose process has ended leaves all of it to the threads
- * of the others. */
+ * all windows of its change, or 0. The process has it from here on, to hand it on if this thread is
+ * ended too. A thread whose process has ended leaves all of it to the threads of the others. */
 BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation, SIZE *unfinished )
 {
     BOOL ret = FALSE;
@@ -273,6 +273,7 @@ BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation
         ret = display_changed;
         display_changed = FALSE;
         *unfinished = unfinished_size;
+        if (unfinished_size.cx) process->old_size = unfinished_size;
         unfinished_size.cx = 0;
         if (activation_changed) *activation = active_wanted;
         activation_changed = FALSE;

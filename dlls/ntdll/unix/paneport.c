@@ -188,22 +188,26 @@ void paneport_code_range_log( size_t size, unsigned int threads, const struct wi
  * delivers its log line. The thread stops being a guest thread first, so that the dispatcher
  * does not hand the abort to Wine's own handler, which would make it an exception of the guest.
  *
- * When the JIT code pool had a call refused, the text ends with a short note that names the
- * newest one, since the crash record keeps only the end of the last line that was logged as an
- * error, and the pool's own line comes before this one. The note goes before the line's end:
- * the host's log splits at the end of a line, and a note after it would be a line of its own,
- * and the record's text. The loader's text ends with one.
+ * The text ends with a short note that names the thread's process by its number, and when the JIT
+ * code pool had a call refused, with one that names the newest of these, since the crash record
+ * keeps only the end of the last line that was logged as an error, and the pool's own line comes
+ * before this one. The notes go before the line's end: the host's log splits at the end of a
+ * line, and a note after it would be a line of its own, and the record's text. The loader's text
+ * ends with one.
  */
 void paneport_fatal( const char *text )
 {
-    char failure[48], line[1100];
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+    char process[24] = "", failure[48], line[1100];
     size_t length = strlen( text ), tail;
 
+    if (data && data->process->pid)
+        snprintf( process, sizeof(process), "; process %04x", (int)data->process->pid );
     virtual_get_jit_pool_failure( failure, sizeof(failure) );
-    if (failure[0])
+    if (process[0] || failure[0])
     {
         for (tail = length; tail && text[tail - 1] == '\n'; tail--) /* nothing */;
-        snprintf( line, sizeof(line), "%.*s%s%s", (int)tail, text, failure, text + tail );
+        snprintf( line, sizeof(line), "%.*s%s%s%s", (int)tail, text, process, failure, text + tail );
         text = line;
     }
     fprintf( stderr, "wine: %s\n", text );
@@ -997,7 +1001,7 @@ static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int ro
             thread_resume( tid );
             if (round + 1 == rounds)
             {
-                if (rounds < PANEPORT_BOUNDARY_ROUNDS) return 1;  /* the reaper comes back later */
+                if (rounds < PANEPORT_BOUNDARY_ROUNDS) return 1;  /* the caller comes back later */
                 InterlockedIncrement( &paneport_boundary_timeouts );
                 paneport_log( PP_WINE_LOG_WARNING, "thread control: thread %04x never reached its user "
                               "boundary, and its interruption stays pending", tid );
@@ -1115,10 +1119,12 @@ void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULO
  */
 static int server_interrupt_thread( unsigned int tid, int sig )
 {
+    /* the server repeats a SIGUSR1 until the thread has answered it, and does other things meanwhile */
+    const unsigned int rounds = sig == SIGUSR1 ? 1 : PANEPORT_BOUNDARY_ROUNDS;
     int ret;
 
     pthread_mutex_lock( &interrupt_mutex );
-    ret = paneport_interrupt_thread( tid, sig, PANEPORT_BOUNDARY_ROUNDS, FALSE );
+    ret = paneport_interrupt_thread( tid, sig, rounds, FALSE );
     pthread_mutex_unlock( &interrupt_mutex );
     return ret;
 }

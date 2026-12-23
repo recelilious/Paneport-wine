@@ -4,7 +4,7 @@
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, never sends SIGKILL, reports the end of each process to the host, and terminates processes for the host.
  * Changed for Paneport on 2026-12-22: names a process that the host ends by the number that ntdll gave it, since the process may not have learned its id yet, and ends the server at once when it is told to stop and no process runs.
- * Changed for Paneport on 2026-12-23: moves the address that a 32-bit program gives for another process's memory into that process's window.
+ * Changed for Paneport on 2026-12-23: moves the address that a 32-bit program gives for another process's memory into that process's window, and gives up the processes without a thread when the programs end before the Dock host.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -543,6 +543,8 @@ restart:
         terminate_process( process, NULL, 1 );
         goto restart;
     }
+    /* one that the Dock host has just made is not in the list yet: it gets no thread any more */
+    drop_unstarted_processes();
 }
 
 /* callback for server shutdown */

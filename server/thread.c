@@ -3,7 +3,7 @@
  *
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: leaves the priority of a Unix thread alone once its thread is gone, and in single-process mode keeps the class of service that the host or ntdll gave it and looks up no thread by the id of a Unix process, which all of them share.
- * Changed for Paneport on 2026-12-23: moves the addresses that a 32-bit program gives for another process's memory into that process's window.
+ * Changed for Paneport on 2026-12-23: moves the addresses that a 32-bit program gives for another process's memory into that process's window, and in single-process mode repeats the interruption of a thread until the thread has answered it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -417,6 +417,7 @@ static inline void init_thread_structure( struct thread *thread )
     thread->unix_pid        = -1;  /* not known yet */
     thread->unix_tid        = -1;  /* not known yet */
     thread->context         = NULL;
+    thread->interrupt_timeout = NULL;
     thread->teb             = 0;
     thread->entry_point     = 0;
     thread->system_regs     = 0;
@@ -629,6 +630,8 @@ static void cleanup_thread( struct thread *thread )
     int i;
 
     cleanup_thread_completion( thread );
+    if (thread->interrupt_timeout) remove_timeout_user( thread->interrupt_timeout );
+    thread->interrupt_timeout = NULL;
     if (thread->context)
     {
         thread->context->status = STATUS_ACCESS_DENIED;
@@ -1003,13 +1006,26 @@ static void set_thread_info( struct thread *thread,
     }
 }
 
+static void repeat_interruption( void *private );
+
+/* have a thread run its system APCs or hand its registers over. A signal stays pending until the
+ * thread takes it, but what single-process mode has in its place can come before the thread enters
+ * a wait in the kernel, which then goes on. So it is repeated until the thread has answered. */
+static int interrupt_thread( struct thread *thread )
+{
+    if (!send_thread_signal( thread, SIGUSR1 )) return 0;
+    if (paneport_mode && !thread->interrupt_timeout)
+        thread->interrupt_timeout = add_timeout_user( -TICKS_PER_SEC / 10, repeat_interruption, thread );
+    return 1;
+}
+
 /* stop a thread (at the Unix level) */
 void stop_thread( struct thread *thread )
 {
     if (thread->context) return;  /* already suspended, no need for a signal */
     if (!(thread->context = create_thread_context( thread ))) return;
     /* can't stop a thread while initialisation is in progress */
-    if (is_process_init_done(thread->process)) send_thread_signal( thread, SIGUSR1 );
+    if (is_process_init_done(thread->process)) interrupt_thread( thread );
 }
 
 /* suspend a thread */
@@ -1482,6 +1498,20 @@ static inline int is_in_apc_wait( struct thread *thread )
     return (is_thread_suspended( thread ) || (thread->wait && (thread->wait->flags & SELECT_INTERRUPTIBLE)));
 }
 
+/* callback for the repetition of an interruption; it ends with the answer, which an emulator gives
+ * before the registers when it has the thread stop at a point of its own */
+static void repeat_interruption( void *private )
+{
+    struct thread *thread = private;
+    struct context *context = thread->context;
+
+    thread->interrupt_timeout = NULL;
+    if ((context && context->status == STATUS_PENDING && !context->cooperative &&
+         is_process_init_done( thread->process )) ||
+        (!list_empty( &thread->system_apc ) && !is_in_apc_wait( thread )))
+        interrupt_thread( thread );
+}
+
 /* queue an existing APC to a given thread */
 static int queue_apc( struct process *process, struct thread *thread, struct thread_apc *apc )
 {
@@ -1509,7 +1539,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
             /* then use the first one that accepts a signal */
             LIST_FOR_EACH_ENTRY( candidate, &process->thread_list, struct thread, proc_entry )
             {
-                if (send_thread_signal( candidate, SIGUSR1 ))
+                if (interrupt_thread( candidate ))
                 {
                     thread = candidate;
                     break;
@@ -1526,7 +1556,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
         /* send signal for system APCs if needed */
         if (queue == &thread->system_apc && list_empty( queue ) && !is_in_apc_wait( thread ))
         {
-            if (!send_thread_signal( thread, SIGUSR1 )) return 0;
+            if (!interrupt_thread( thread )) return 0;
         }
         /* cancel a possible previous APC with the same owner */
         if (apc->owner) thread_cancel_apc( thread, apc->owner, apc->call.type );

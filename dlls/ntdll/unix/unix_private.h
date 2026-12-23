@@ -183,6 +183,9 @@ struct ntdll_process
     pthread_mutex_t fd_mutex;           /* of the cache; NtClose holds it across a server call */
     union fd_cache_entry *fd_cache[FD_CACHE_ENTRIES];
 
+    /* socket.c, protected by fd_mutex */
+    struct list  background_sends;      /* the sends that have a descriptor of their own */
+
     /* thread.c */
     LONG         nb_threads;
     void        *prev_thread_data;      /* of the last thread that ended, which the next one frees */
@@ -646,6 +649,7 @@ extern NTSTATUS paneport_harness_call( void *info, ULONG size );
 /* the parts of a process's record that go with it, once its last thread has left */
 extern void file_reap_process( struct ntdll_process *process );
 extern void sync_reap_process( struct ntdll_process *process );
+extern void socket_reap_process( struct ntdll_process *process );
 extern BOOL server_drop_process_fds( struct ntdll_process *process );
 extern void server_reap_process( struct ntdll_process *process );
 
