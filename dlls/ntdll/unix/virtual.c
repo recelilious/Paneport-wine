@@ -2919,6 +2919,7 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
 
 
 static BOOL is_other_window( const void *addr );
+static BOOL is_closed_range( const char *start, const char *end );
 
 /***********************************************************************
  *           mprotect_exec
@@ -3385,7 +3386,7 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
     char *start, *end = (char *)base + ROUND_SIZE( 0, size, host_page_mask );
 
     if ((UINT_PTR)base & host_page_mask) return STATUS_CONFLICTING_ADDRESSES;
-    if (is_other_window( base )) return STATUS_CONFLICTING_ADDRESSES;
+    if (is_other_window( base ) || is_closed_range( base, end )) return STATUS_CONFLICTING_ADDRESSES;
 
     start_area = find_mem_area( base );
     for (start = base, area = start_area; start < end; start = mem_area_base( ++area ))
@@ -4436,6 +4437,29 @@ static BOOL is_other_window( const void *addr )
     char *start = NULL, *end = NULL;
 
     return clip_to_windows( (char *)addr, &start, &end );
+}
+
+
+/***********************************************************************
+ *           is_closed_range
+ *
+ * Whether some of these addresses are kept for a main image that no process has mapped yet. Their
+ * area says so too, but for the place of a view that another process kept there past the end of the
+ * range's last owner and has freed since.
+ * virtual_mutex must be held by caller.
+ */
+static BOOL is_closed_range( const char *start, const char *end )
+{
+    unsigned int i;
+
+    for (i = 0; i < session_range_count; i++)
+    {
+        const struct session_range *range = &session_ranges[i];
+
+        if (range->held && !range->owner && start < (char *)range->base + range->size &&
+            end > (char *)range->base) return TRUE;
+    }
+    return FALSE;
 }
 
 
