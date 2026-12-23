@@ -591,7 +591,8 @@ extern struct paneport_save_area *paneport_take_area( struct thread_data *data, 
 extern void paneport_defer( struct thread_data *data );
 extern LONG paneport_take_pending( struct thread_data *data, BOOL *deferred );
 extern BOOL paneport_take_kill( struct thread_data *data );
-extern void paneport_interrupt_again( struct thread_data *data, BOOL ended );
+extern BOOL paneport_is_killed( const struct thread_data *data );
+extern void paneport_interrupt_again( struct thread_data *data );
 extern BOOL paneport_enter_slowpath( struct thread_data *data );
 extern BOOL paneport_take_slowpath( struct thread_data *data );
 extern BOOL paneport_fault_at_entry( struct thread_data *data, ULONG64 pc );

@@ -1128,32 +1128,51 @@ static int server_interrupt_thread( unsigned int tid, int sig )
     pthread_mutex_lock( &interrupt_mutex );
     ret = paneport_interrupt_thread( tid, sig, rounds, FALSE );
     pthread_mutex_unlock( &interrupt_mutex );
+    /* the reaper repeats a SIGQUIT until the thread has left */
+    if (ret && sig == SIGQUIT) paneport_wake_reaper();
     return ret;
+}
+
+
+/***********************************************************************
+ *           paneport_is_killed
+ *
+ * Whether the server has ended a thread, for the reaper, which is another thread and leaves the
+ * thread's own marks alone. The caller keeps the thread from leaving meanwhile.
+ */
+BOOL paneport_is_killed( const struct thread_data *data )
+{
+#ifdef __APPLE__
+    const struct paneport_thread *thread = data->paneport;
+
+    return thread && ReadAcquire( &thread->killed );
+#else
+    return data->killed;
+#endif
 }
 
 
 /***********************************************************************
  *           paneport_interrupt_again
  *
- * Interrupts once more a thread that the server has ended and that has not left: its first
- * interruption may have stayed pending, or have come where the thread could not be told from one
- * that runs a call, or in a wait that goes on through a safe abort. This one cuts whatever the thread
- * waits for. Unless its whole process has ended, only a thread that was told so has. On the reaper's
- * thread; the caller keeps the thread from leaving meanwhile.
+ * Interrupts once more a thread that the server has ended, by itself or with its process, and that
+ * has not left: its first interruption may have stayed pending, or have come where the thread could
+ * not be told from one that runs a call, or in a wait that goes on through a safe abort. This one cuts
+ * whatever the thread waits for. On the reaper's thread; the caller keeps the thread from leaving
+ * meanwhile.
  */
-void paneport_interrupt_again( struct thread_data *data, BOOL ended )
+void paneport_interrupt_again( struct thread_data *data )
 {
 #ifdef __APPLE__
     struct paneport_thread *thread = data->paneport;
     LONG tid;
 
     if (!thread || !(tid = ReadAcquire( &thread->tid ))) return;
-    if (!ended && !ReadAcquire( &thread->killed )) return;
     pthread_mutex_lock( &interrupt_mutex );
     paneport_interrupt_thread( tid, SIGQUIT, 1, TRUE );
     pthread_mutex_unlock( &interrupt_mutex );
 #else
-    if (data->pthread_id && (ended || data->killed)) pthread_kill( data->pthread_id, SIGQUIT );
+    if (data->pthread_id) pthread_kill( data->pthread_id, SIGQUIT );
 #endif
 }
 

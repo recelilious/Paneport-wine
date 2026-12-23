@@ -372,8 +372,9 @@ static void log_remaining_threads( struct ntdll_process *process, ULONG64 waited
 static int reaper_pipe[2] = { -1, -1 };  /* a byte in it wakes the reaper */
 static LONG server_gone;                 /* the server's thread has left its main loop */
 
-/* How often the reaper looks at a process that is ending, when it says which threads of one remain,
- * and how long it waits for what remains once the server is gone, in milliseconds. */
+/* How often the reaper looks at a process that is ending, or at a thread that was ended by itself,
+ * when it says which threads of an ended process remain, and how long it waits for what remains once
+ * the server is gone, in milliseconds. */
 #define REAPER_TICK      250
 #define REAPER_PATIENCE  5000
 #define REAPER_LAST_WAIT 2000
@@ -1208,24 +1209,33 @@ static void log_process_memory( const struct ntdll_process *process )
 /***********************************************************************
  *           interrupt_threads
  *
- * Interrupts the threads that a process has ended, or all of them once the process itself has, again
- * on each tick until they have left. A process that ends itself goes on in the thread that asked
- * for it, which nobody has ended.
+ * Interrupts the threads of a process that the server has ended, or all of them once the process
+ * itself has, again on each tick until they have left. A process that runs on has some after a
+ * TerminateThread, and one that ends itself goes on in the thread that asked for it, which nobody
+ * has ended. Returns FALSE when no such thread is left.
  */
-static void interrupt_threads( struct ntdll_process *process, BOOL ended )
+static BOOL interrupt_threads( struct ntdll_process *process, BOOL ended )
 {
     ULONG64 now = get_milliseconds();
     struct thread_data *data;
+    BOOL due, found = FALSE;
 
+    /* the server has interrupted them just now */
     if (!process->interrupt_time) process->interrupt_time = now;
-    if (now - process->interrupt_time < REAPER_TICK) return;
-    process->interrupt_time = now;
+    due = now - process->interrupt_time >= REAPER_TICK;
+    if (due) process->interrupt_time = now;
 
     /* a thread needs the mutex for its first step out, so none leaves meanwhile */
     mutex_lock( &process->threads_mutex );
     LIST_FOR_EACH_ENTRY( data, &process->threads, struct thread_data, thread_entry )
-        if (!data->left) paneport_interrupt_again( data, ended );
+    {
+        if (data->left || (!ended && !paneport_is_killed( data ))) continue;
+        if (due) paneport_interrupt_again( data );
+        found = TRUE;
+    }
     mutex_unlock( &process->threads_mutex );
+    if (!found) process->interrupt_time = 0;
+    return found;
 }
 
 
@@ -1233,7 +1243,7 @@ static void interrupt_threads( struct ntdll_process *process, BOOL ended )
  *           reap_process
  *
  * Takes the end of a process as far as it goes now. Returns TRUE when there is more to do later,
- * and FALSE for a process that runs on or of which nothing is left.
+ * and FALSE for a process that runs on, with no thread that was ended, or of which nothing is left.
  */
 static BOOL reap_process( struct process_slot *slot, BOOL last )
 {
@@ -1242,7 +1252,7 @@ static BOOL reap_process( struct process_slot *slot, BOOL last )
     BOOL left = !ReadAcquire( &process->live_threads );
 
     join_threads( process, left );
-    if (!ended && !ReadAcquire( &process->exiting )) return FALSE;
+    if (!ended && !ReadAcquire( &process->exiting )) return interrupt_threads( process, FALSE );
 
     if (ended && !process->end_seen)
     {
