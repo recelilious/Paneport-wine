@@ -1987,7 +1987,8 @@ static void create_computer_name( WCHAR name[MAX_COMPUTERNAME_LENGTH + 1] )
     init_unicode_string( &str, valueW );
     status = NtQueryValueKey( key, &str, KeyValuePartialInformation, info, sizeof(buffer), &len );
     NtClose( key );
-    if (status || info->Type != REG_SZ) return;
+    /* a longer name comes cut, with an error */
+    if ((status && status != STATUS_BUFFER_OVERFLOW) || info->Type != REG_SZ) return;
 
     len = min( info->DataLength / sizeof(WCHAR), MAX_COMPUTERNAME_LENGTH );
     memcpy( name, info->Data, len * sizeof(WCHAR) );
