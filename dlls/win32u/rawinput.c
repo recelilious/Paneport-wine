@@ -4,6 +4,7 @@
  * Copyright 2012 Henri Verbeet
  * Copyright 2018 Zebediah Figura for CodeWeavers
  * Changed for Paneport on 2026-12-22: keeps the raw input devices of each Windows process apart, frees them at its end, and counts the lock.
+ * Changed for Paneport on 2026-12-23: the device list names the gamepads of the host's bridge.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -39,6 +40,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(rawinput);
 
 #define WINE_MOUSE_HANDLE       ((HANDLE)1)
 #define WINE_KEYBOARD_HANDLE    ((HANDLE)2)
+#define WINE_GAMEPAD_HANDLE     ((HANDLE)0x10)  /* and up, one for each slot of Paneport's host */
 
 #ifdef _WIN64
 typedef RAWINPUTHEADER RAWINPUTHEADER64;
@@ -65,6 +67,8 @@ struct device
 #define registered_devices      (get_win32u_process()->rawinput.registered)
 #define registered_device_count (get_win32u_process()->rawinput.registered_count)
 #define rawinput_mutex          (get_win32u_process()->rawinput.lock)
+
+static struct device *find_device_from_handle( HANDLE handle, BOOL refresh );
 
 static struct device *add_device( HKEY key, DWORD type )
 {
@@ -281,6 +285,43 @@ static void enumerate_devices( DWORD type, const WCHAR *class )
     NtClose( class_key );
 }
 
+/* Paneport's single-process mode has no HID devices. A gamepad in a slot of the host is listed all
+ * the same, with its name and its usage, as programs look for "IG_" in these names to leave out of
+ * DirectInput what XInput serves already. It has no descriptor and sends no raw input. */
+static void update_paneport_gamepads(void)
+{
+    struct ntuser_paneport_gamepad pad;
+    struct device *device;
+    HANDLE handle;
+    UINT slot;
+
+    for (slot = 0; slot < PANEPORT_GAMEPAD_SLOTS; slot++)
+    {
+        if (!NtUserCallTwoParam( slot, (ULONG_PTR)&pad, NtUserCallTwoParam_GetPaneportGamepad )) return;
+
+        handle = UlongToHandle( HandleToUlong( WINE_GAMEPAD_HANDLE ) + slot );
+        if (!!(device = find_device_from_handle( handle, FALSE )) == !!pad.connected) continue;
+
+        if (device)
+        {
+            list_remove( &device->entry );
+            free( device );
+        }
+        else if ((device = calloc( 1, sizeof(*device) )))
+        {
+            device->handle = handle;
+            get_paneport_gamepad_path( slot, device->path );
+            device->info.cbSize = sizeof(device->info);
+            device->info.dwType = RIM_TYPEHID;
+            device->info.hid.dwVendorId = PANEPORT_GAMEPAD_VENDOR_ID;
+            device->info.hid.dwProductId = PANEPORT_GAMEPAD_PRODUCT_ID;
+            device->info.hid.usUsagePage = HID_USAGE_PAGE_GENERIC;
+            device->info.hid.usUsage = HID_USAGE_GENERIC_GAMEPAD;
+            list_add_tail( &get_win32u_process()->rawinput.devices, &device->entry );
+        }
+    }
+}
+
 static void rawinput_update_device_list( BOOL force )
 {
     unsigned int *last_check = &get_win32u_process()->rawinput.last_check;
@@ -289,13 +330,17 @@ static void rawinput_update_device_list( BOOL force )
 
     TRACE( "\n" );
 
-    if (ticks - *last_check <= 2000 && !force) return;
+    if (ticks - *last_check <= 2000 && !force)
+    {
+        update_paneport_gamepads();
+        return;
+    }
     *last_check = ticks;
 
     LIST_FOR_EACH_ENTRY_SAFE( device, next, &get_win32u_process()->rawinput.devices, struct device, entry )
     {
         list_remove( &device->entry );
-        NtClose( device->file );
+        if (device->file) NtClose( device->file );
         free( device->data );
         free( device );
     }
@@ -303,6 +348,7 @@ static void rawinput_update_device_list( BOOL force )
     enumerate_devices( RIM_TYPEMOUSE, guid_devinterface_mouseW );
     enumerate_devices( RIM_TYPEKEYBOARD, guid_devinterface_keyboardW );
     enumerate_devices( RIM_TYPEHID, guid_devinterface_hidW );
+    update_paneport_gamepads();
 }
 
 /* free the lists of a process that has ended, whose file handles are closed already */

@@ -158,6 +158,7 @@ DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *process, enum
         __atomic_store_n( &state->ended, TRUE, __ATOMIC_RELEASE );
         iosdrv_end_cursor( state );
         iosdrv_end_display( state );
+        iosdrv_update_overlay();
     }
     if (step == UNIX_PROCESS_REAP_ENDED)
     {

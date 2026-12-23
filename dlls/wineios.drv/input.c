@@ -37,8 +37,8 @@ WINE_DECLARE_DEBUG_CHANNEL(key);
 /* The host's queue of keys and mouse events (input.md section 3). Its handler wakes the threads
  * that have a window, and the first of them drains the queue and sends what it took to the server.
  *
- * Locks: input_mutex is taken first, and iosdrv_mutex (through the cursor and the monitor's size)
- * and the pipes' lock of event.c under it. The input handler takes only the last one: it runs on
+ * Locks: input_mutex is taken first, and iosdrv_mutex (through the cursor), the picture's lock of
+ * display.c and the pipes' lock of event.c under it. The input handler takes only the last one: it runs on
  * the app's thread that submits the input, mostly its main thread, which must not wait for a
  * present that holds iosdrv_mutex. */
 static const pp_wine_bridge_t *bridge;
@@ -51,10 +51,17 @@ static pp_wine_input_event_t events[64];
 static UINT events_pos, events_count;
 static BOOL events_lost;     /* the host dropped events, and what is held down has yet to be released */
 static BOOL cursor_late;     /* the cursor's layer has yet to follow the mouse */
+static BOOL picture_late;    /* a button came up, and the picture has yet to follow the windows above */
 
 /* held down now, as the server knows it: the driver releases them when events were lost */
 static BYTE keys_down[256];  /* by usage on HID page 7 */
-static BYTE buttons_down;    /* by button 1 to 5, in bits 0 to 4 */
+static BYTE buttons_down;    /* by button 1 to 5, in bits 0 to 4; also read without the mutex */
+
+/* The picture keeps its scale meanwhile (display.c). */
+BOOL iosdrv_button_held(void)
+{
+    return __atomic_load_n( &buttons_down, __ATOMIC_SEQ_CST ) != 0;
+}
 
 
 /* The keys of HID usage page 7 on a US keyboard. A scan code of Wine's form: the low byte is the
@@ -196,9 +203,14 @@ static BOOL handle_mouse_button( const pp_wine_input_event_t *event )
     if (!down) flags <<= 1;
     if (button >= 4) data = button == 4 ? XBUTTON1 : XBUTTON2;
 
+    /* before the program learns of it, and can move a window */
+    if (down) __atomic_or_fetch( &buttons_down, 1 << (button - 1), __ATOMIC_SEQ_CST );
     if (!send_mouse( flags, 0, 0, data, NULL )) return FALSE;
-    if (down) buttons_down |= 1 << (button - 1);
-    else buttons_down &= ~(1 << (button - 1));
+    if (!down)
+    {
+        __atomic_and_fetch( &buttons_down, ~(1 << (button - 1)), __ATOMIC_SEQ_CST );
+        picture_late = TRUE;
+    }
     return TRUE;
 }
 
@@ -221,15 +233,18 @@ static BOOL handle_mouse( const pp_wine_input_event_t *event, BOOL *moved )
 
     case PP_WINE_INPUT_MOUSE_POSITION:
     {
-        /* the server takes pixels of the monitor, which the 16-bit range of the events spans, as
-         * NtUserSendInput maps it for MOUSEEVENTF_ABSOLUTE */
-        SIZE size = iosdrv_monitor_size();
+        /* the server takes pixels of the monitor, and the 16-bit range of the events spans the
+         * layer, as NtUserSendInput maps it for MOUSEEVENTF_ABSOLUTE. A touch beside the picture
+         * goes to its edge: at the place itself is another window or the desktop, which would take
+         * the click, and a drag that leaves the picture still needs its moves and its release */
         int x = min( max( event->x, 0 ), PP_WINE_INPUT_POSITION_MAX );
         int y = min( max( event->y, 0 ), PP_WINE_INPUT_POSITION_MAX );
+        struct iosdrv_picture picture;
 
         *moved = TRUE;
-        return send_mouse( MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ((INT64)x * size.cx) >> 16,
-                           ((INT64)y * size.cy) >> 16, 0, NULL );
+        iosdrv_get_picture( &picture );
+        iosdrv_picture_to_monitor( &picture, x / 65536.0, y / 65536.0, &x, &y );
+        return send_mouse( MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, x, y, 0, NULL );
     }
 
     case PP_WINE_INPUT_MOUSE_BUTTON:
@@ -264,26 +279,66 @@ static BOOL release_all(void)
     return TRUE;
 }
 
+/* Whether the swapchain's window is less than the monitor, where the server keeps the pointer anyway */
+static BOOL picture_is_part( struct iosdrv_picture *picture )
+{
+    SIZE size = iosdrv_monitor_size();
+
+    iosdrv_get_picture( picture );
+    return picture->window.left > 0 || picture->window.top > 0 ||
+           picture->window.right < size.cx || picture->window.bottom < size.cy;
+}
+
+/* A motion can take the pointer out of a picture that is smaller than the monitor, where the player
+ * does not see it. It goes back to the edge, which is no motion of the device: raw input learns
+ * nothing of it. Between the window and one above it the pointer can stay, on its way from one to the
+ * other, but a click there would go to another window, so it takes the pointer to the nearer one. */
+static void keep_in_picture( BOOL click )
+{
+    struct iosdrv_picture picture;
+    POINT pt;
+    int x, y;
+
+    if (!picture_is_part( &picture ) || !NtUserGetCursorPos( &pt )) return;
+    x = pt.x;
+    y = pt.y;
+    if (click) iosdrv_picture_clamp( &picture, &x, &y );
+    else iosdrv_picture_clamp_motion( &picture, &x, &y );
+    if (x != pt.x || y != pt.y)
+        send_mouse( MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE_NOCOALESCE, x, y, 0, NULL );
+}
+
 /* win32u keeps a motion until something else of the mouse follows. It goes out before a key, so
  * that the program gets both in their order, and at the end of a drain, before another thread's
  * drain could add to it. */
 static void flush_motion( BOOL *moved )
 {
-    if (*moved) send_mouse( MOUSEEVENTF_MOVE_NOCOALESCE, 0, 0, 0, NULL );
+    if (!*moved) return;
+    send_mouse( MOUSEEVENTF_MOVE_NOCOALESCE, 0, 0, 0, NULL );
+    keep_in_picture( FALSE );
     *moved = FALSE;
 }
 
 static BOOL handle_event( const pp_wine_input_event_t *event, BOOL *moved )
 {
+    struct iosdrv_picture picture;
+
     switch (event->kind)
     {
     case PP_WINE_INPUT_KEY:
         flush_motion( moved );
         return handle_key( event );
-    case PP_WINE_INPUT_MOUSE_MOVE:
-    case PP_WINE_INPUT_MOUSE_POSITION:
     case PP_WINE_INPUT_MOUSE_BUTTON:
     case PP_WINE_INPUT_MOUSE_WHEEL:
+        /* a click counts where the pointer is once it is back in the picture */
+        if (picture_is_part( &picture ))
+        {
+            flush_motion( moved );
+            keep_in_picture( TRUE );
+        }
+        /* fall through */
+    case PP_WINE_INPUT_MOUSE_MOVE:
+    case PP_WINE_INPUT_MOUSE_POSITION:
         cursor_late = TRUE;
         return handle_mouse( event, moved );
     }
@@ -353,7 +408,7 @@ static BOOL drain_input(void)
  */
 void iosdrv_process_input( struct iosdrv_process *process )
 {
-    BOOL mouse = FALSE, killed = FALSE;
+    BOOL mouse = FALSE, released = FALSE, killed = FALSE;
     sigset_t old_set;
 
     if (!bridge || iosdrv_process_ended( process )) return;
@@ -368,7 +423,8 @@ void iosdrv_process_input( struct iosdrv_process *process )
         if (!killed)
         {
             mouse |= cursor_late;
-            cursor_late = FALSE;
+            released |= picture_late;
+            cursor_late = picture_late = FALSE;
         }
         unix_mutex_unlock( &input_mutex );
     } while (!killed && __atomic_load_n( &drain_wanted, __ATOMIC_SEQ_CST ));
@@ -376,6 +432,12 @@ void iosdrv_process_input( struct iosdrv_process *process )
     __wine_unix_lock_leave();
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 
+    if (released)
+    {
+        iosdrv_lock();
+        iosdrv_update_picture();
+        iosdrv_unlock();
+    }
     if (mouse) iosdrv_update_cursor_position( TRUE );
 }
 

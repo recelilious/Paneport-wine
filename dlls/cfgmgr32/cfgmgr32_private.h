@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2023 Mohamad Al-Jaf
  * Copyright (C) 2025 Vibhav Pant
+ * Changed for Paneport on 2026-12-23: the lists name the gamepads of the host's bridge.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -64,6 +65,8 @@ struct property
 };
 
 extern LSTATUS init_property( struct property *prop, const DEVPROPKEY *key, DEVPROPTYPE *type, void *buffer, DWORD *size, BOOL binary );
+
+extern void update_paneport_gamepads(void);
 
 struct device_interface
 {

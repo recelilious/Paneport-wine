@@ -32,6 +32,8 @@
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include "picture.h"
+
 /* The cursor is a CALayer in the layer that the host attached, above the game's image, so that it
  * does not depend on the game's frame rate and no present of a swapchain touches it. The program
  * never learns of it. Like layer_ios.m, this file includes no Windows header, and iosdrv_mutex
@@ -48,18 +50,20 @@ void iosdrv_cursor_set_image( void *image, int hot_x, int hot_y, unsigned int wi
 void iosdrv_cursor_move( int x, int y );
 void iosdrv_cursor_reveal(void);
 void iosdrv_cursor_refresh(void);
-void iosdrv_cursor_set_mode( unsigned int width, unsigned int height );
+void iosdrv_cursor_set_picture( const struct iosdrv_picture *mapping );
 void iosdrv_cursor_set_layer( void *layer );
 int iosdrv_cursor_take(void);
 void iosdrv_cursor_apply(void);
 void iosdrv_layer_post(void);
+CGRect iosdrv_layer_place( void *parent, const struct iosdrv_picture *picture, double x, double y,
+                           double width, double height );
 
 static CALayer *parent;        /* the layer that the host attached, or nil; the host keeps it */
 static CGImageRef image;       /* nil hides the cursor */
 static int hot_x, hot_y;       /* in the image's pixels */
 static unsigned int image_width, image_height;
 static int pos_x, pos_y;       /* the cursor's place on the mode's pixels, where the server has it */
-static unsigned int mode_width, mode_height;
+static struct iosdrv_picture picture;
 static BOOL revealed;          /* a game that is played with a gamepad or keys shows no cursor */
 static BOOL shown;             /* cursor_layer is not hidden, once the main thread did what it took */
 static BOOL dirty;             /* the main thread has not taken the newest of the above yet */
@@ -78,7 +82,7 @@ static struct
     int          hot_x, hot_y;
     unsigned int image_width, image_height;
     int          pos_x, pos_y;
-    unsigned int mode_width, mode_height;
+    struct iosdrv_picture picture;
     BOOL         show;
     BOOL         new_picture;
 } taken;
@@ -160,8 +164,7 @@ int iosdrv_cursor_take(void)
     taken.image_height = image_height;
     taken.pos_x = pos_x;
     taken.pos_y = pos_y;
-    taken.mode_width = mode_width;
-    taken.mode_height = mode_height;
+    taken.picture = picture;
     taken.show = parent && image && revealed;
     taken.new_picture = new_picture || !shown;
     new_picture = NO;
@@ -185,17 +188,9 @@ void iosdrv_cursor_apply(void)
     if (taken.show)
     {
         CGSize size = taken.parent.bounds.size;
-        /* the layer shows the mode's pixels scaled to its own size, and so does the cursor */
-        CGFloat scale_x = (taken.mode_width && size.width > 0) ? size.width / taken.mode_width : 1;
-        CGFloat scale_y = (taken.mode_height && size.height > 0) ? size.height / taken.mode_height : 1;
-        CGFloat width = taken.image_width * scale_x, height = taken.image_height * scale_y;
-        CGFloat left = (taken.pos_x - taken.hot_x) * scale_x, top = (taken.pos_y - taken.hot_y) * scale_y;
-        /* UIKit's layers have their origin at the top left, AppKit's at the bottom left */
-#if TARGET_OS_IPHONE
-        BOOL y_down = !taken.parent.geometryFlipped;
-#else
-        BOOL y_down = taken.parent.geometryFlipped;
-#endif
+        /* the layer shows the mode's pixels scaled, and so does the cursor */
+        CGRect place = iosdrv_layer_place( taken.parent, &taken.picture, taken.pos_x - taken.hot_x,
+                                           taken.pos_y - taken.hot_y, taken.image_width, taken.image_height );
 
         if (!cursor_layer)
         {
@@ -216,11 +211,11 @@ void iosdrv_cursor_apply(void)
         {
             cursor_layer.contents = (id)taken.image;
             cursor_layer.contentsScale = taken.parent.contentsScale;
-            cursor_layer.bounds = CGRectMake( 0, 0, width, height );
+            cursor_layer.bounds = CGRectMake( 0, 0, place.size.width, place.size.height );
             cursor_layer.hidden = NO;
             shown_size = size;
         }
-        cursor_layer.position = CGPointMake( left, y_down ? top : size.height - top - height );
+        cursor_layer.position = place.origin;
     }
     else cursor_layer.hidden = YES;
 
@@ -307,10 +302,9 @@ void iosdrv_cursor_refresh(void)
 }
 
 
-/* The mode's size changed, and with it the scale from its pixels to the layer's */
-void iosdrv_cursor_set_mode( unsigned int width, unsigned int height )
+/* What the layer shows of the monitor changed, and with it the scale from its pixels to the layer's */
+void iosdrv_cursor_set_picture( const struct iosdrv_picture *mapping )
 {
-    mode_width = width;
-    mode_height = height;
+    picture = *mapping;
     update_layer( YES );
 }

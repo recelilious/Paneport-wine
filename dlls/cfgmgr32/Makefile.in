@@ -1,8 +1,10 @@
+# Changed for Paneport on 2026-12-23: builds bridge.c.
 MODULE    = cfgmgr32.dll
 IMPORTLIB = cfgmgr32
 IMPORTS   = advapi32 rpcrt4 sechost
 
 SOURCES = \
+	bridge.c \
 	cfgmgr32.c \
 	devobject.c \
 	notification.c

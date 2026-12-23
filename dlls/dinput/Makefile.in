@@ -1,6 +1,7 @@
+# Changed for Paneport on 2026-12-23: builds joystick_bridge.c and imports win32u.
 MODULE    = dinput.dll
 IMPORTLIB = dinput
-IMPORTS   = dinput cfgmgr32 dxguid uuid comctl32 ole32 user32 advapi32 hid
+IMPORTS   = dinput cfgmgr32 dxguid uuid comctl32 ole32 user32 win32u advapi32 hid
 EXTRADEFS = -DDIRECTINPUT_VERSION=0x0700
 
 VER_FILEDESCRIPTION_STR = "Wine DirectInput"
@@ -15,6 +16,7 @@ SOURCES = \
 	dinput.rc \
 	dinput_classes.idl \
 	dinput_main.c \
+	joystick_bridge.c \
 	joystick_hid.c \
 	keyboard.c \
 	mouse.c

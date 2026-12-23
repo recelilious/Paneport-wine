@@ -41,6 +41,7 @@
 #include <objc/runtime.h>
 
 #include "iosdrv_metal.h"
+#include "picture.h"
 #include "wine/unix_process.h"
 
 /* iosdrv_mutex guards everything here. This file includes no Windows header, whose names clash
@@ -55,6 +56,7 @@ int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
 struct iosdrv_process *iosdrv_get_process(void);
 int iosdrv_process_ended( const struct iosdrv_process *process );
 void iosdrv_compose(void);
+void iosdrv_update_overlay(void);
 void *iosdrv_layer_get(void);
 void iosdrv_layer_wait(void);
 unsigned int iosdrv_layer_request( unsigned int request, void *view, void *device, unsigned long pixel_format,
@@ -62,6 +64,11 @@ unsigned int iosdrv_layer_request( unsigned int request, void *view, void *devic
 int iosdrv_layer_has( unsigned int request );
 int iosdrv_window_visible( void *hwnd );
 void *iosdrv_toplevel_window( void *hwnd );
+int iosdrv_client_rect( void *hwnd, struct iosdrv_rect *rect );
+void iosdrv_update_picture(void);
+void iosdrv_get_canvas( double width, double height, struct iosdrv_canvas *canvas );
+void *iosdrv_view_toplevel( struct iosdrv_rect *window );
+void iosdrv_update_views( void *hwnd );
 int iosdrv_view_has_layer(void);
 int iosdrv_view_owns_layer( const void *view );
 void iosdrv_wait_presents(void);
@@ -77,9 +84,13 @@ struct view
     struct view   *older;
     struct iosdrv_process *process;  /* the swapchain's, which need not be the window's */
     void          *hwnd;          /* its top-level window */
+    void          *window;        /* the swapchain's own, which can be a child of that */
+    struct iosdrv_rect rect;      /* the client area of window on the monitor, empty while not known */
+    unsigned int   rect_serial;   /* of the look at the window that gave rect */
     id<MTLDevice>  device;
     MTLPixelFormat pixel_format;
-    CGSize         size;
+    CGSize         size;          /* of the image */
+    struct iosdrv_canvas canvas;  /* the drawables for it */
     CGColorSpaceRef colorspace;   /* NULL for sRGB */
     unsigned int   request;       /* what it last asked of the layer, 0 when its properties changed since */
 };
@@ -126,6 +137,17 @@ static struct view *layer_owner(void)
 int iosdrv_view_has_layer(void)
 {
     return layer_owner() != NULL;
+}
+
+/* The top-level window of the swapchain that has the layer, or NULL, and where the swapchain's own
+ * window lies. */
+void *iosdrv_view_toplevel( struct iosdrv_rect *window )
+{
+    struct view *view = layer_owner();
+
+    if (!view) return NULL;
+    *window = view->rect;
+    return view->hwnd;
 }
 
 /* The view may be gone, so it is only compared. */
@@ -277,20 +299,71 @@ int iosdrv_presents_pending(void)
 }
 
 
-static void *create_view( void *hwnd )
+/***********************************************************************
+ *           iosdrv_update_views
+ *
+ * A window moved or changed its size, and with it the windows inside it: looks where those of the
+ * swapchains lie now. The places come from win32u, so the lock is not held meanwhile, and a thread
+ * that looked earlier must not overwrite what a later one found. A window that is minimized keeps
+ * the place that it had. Without the lock, on a thread of Wine.
+ */
+void iosdrv_update_views( void *hwnd )
+{
+    static unsigned int last_serial;
+    void *windows[16], *toplevel = NULL;
+    unsigned int i, serial, count = 0;
+    struct iosdrv_rect rect;
+    struct view *view;
+    int any;
+
+    iosdrv_lock();
+    any = views != NULL;
+    iosdrv_unlock();
+    if (!any || !(toplevel = iosdrv_toplevel_window( hwnd ))) return;
+
+    iosdrv_lock();
+    serial = ++last_serial;
+    for (view = views; view && count < sizeof(windows) / sizeof(windows[0]); view = view->older)
+        if (view->hwnd == toplevel) windows[count++] = view->window;
+    iosdrv_unlock();
+
+    for (i = 0; i < count; i++)
+    {
+        if (!iosdrv_client_rect( windows[i], &rect )) continue;
+        iosdrv_lock();
+        for (view = views; view; view = view->older)
+        {
+            if (view->window != windows[i] || (int)(serial - view->rect_serial) <= 0) continue;
+            view->rect = rect;
+            view->rect_serial = serial;
+        }
+        iosdrv_update_picture();
+        iosdrv_unlock();
+    }
+}
+
+
+static void *create_view( void *window )
 {
     struct iosdrv_process *process = iosdrv_get_process();
     struct view *view;
+    void *hwnd;
 
-    if (!process || !(hwnd = iosdrv_toplevel_window( hwnd ))) return NULL;
+    if (!process || !(hwnd = iosdrv_toplevel_window( window ))) return NULL;
     if (!(view = calloc( 1, sizeof(*view) ))) return NULL;
     view->process = process;
     view->hwnd = hwnd;
+    view->window = window;
     view->pixel_format = MTLPixelFormatBGRA8Unorm;
 
     iosdrv_lock();
     view->older = views;
     views = view;
+    iosdrv_update_picture();
+    iosdrv_unlock();
+    iosdrv_update_views( window );
+    iosdrv_lock();
+    if (iosdrv_view_has_layer()) iosdrv_update_overlay();  /* a window can lie above it already */
     iosdrv_unlock();
     return view;
 }
@@ -374,6 +447,21 @@ static void set_colorspace( void *handle, void *colorspace )
 }
 
 
+/* Whether the view is the one that presents now. If so, view->canvas is what its drawables must be,
+ * and a change of their size makes the view ask the layer again. Where the picture lies in them can
+ * change without that. */
+static int view_presents( struct view *view )
+{
+    struct iosdrv_canvas canvas;
+
+    if (!iosdrv_layer_get() || !view->device || layer_owner() != view) return 0;
+    iosdrv_get_canvas( view->size.width, view->size.height, &canvas );
+    if (canvas.width != view->canvas.width || canvas.height != view->canvas.height) view->request = 0;
+    view->canvas = canvas;
+    return 1;
+}
+
+
 /***********************************************************************
  *           next_drawable
  *
@@ -385,6 +473,9 @@ static void set_colorspace( void *handle, void *colorspace )
  * layer does not have waits here until the GPU is done with the layer, as the main thread never
  * waits, asks for them and gets no drawable until the layer has them.
  *
+ * The size of the drawables follows the window too: a window that covers only a part of the monitor
+ * gets drawables with room beside its image (picture.c), and picture says where the image goes.
+ *
  * Under a frame rate cap the thread waits for its turn before it has a drawable, and with its
  * signals open: a program that ends in that wait, where it spends most of its time, then leaves no
  * drawable behind for which a detach would wait. Only a view that would get a drawable takes a
@@ -395,7 +486,7 @@ static void set_colorspace( void *handle, void *colorspace )
  * The thread gives the drawable back in that case, which costs a thread that is only suspended one
  * frame.
  */
-static void *next_drawable( void *handle )
+static void *next_drawable( void *handle, struct iosdrv_metal_picture *picture )
 {
     struct view *view = handle;
     id<CAMetalDrawable> drawable = nil;
@@ -406,7 +497,7 @@ static void *next_drawable( void *handle )
     int turn;
 
     iosdrv_lock();
-    turn = iosdrv_layer_get() && view->device && layer_owner() == view && iosdrv_layer_has( view->request );
+    turn = view_presents( view ) && iosdrv_layer_has( view->request );
     iosdrv_unlock();
     if (turn) iosdrv_wait_for_present();
 
@@ -417,15 +508,15 @@ static void *next_drawable( void *handle )
     if (unix_once( &presenter_once, create_presenter_key )) pthread_setspecific( presenter_key, &presenter_key );
     iosdrv_lock();
     layer = iosdrv_layer_get();
-    if (!layer || !view->device || layer_owner() != view) layer = nil;
+    if (!view_presents( view )) layer = nil;
     else if (!iosdrv_layer_has( view->request ))
     {
         /* the wait gives the lock up, and another thread of the view may ask meanwhile */
         iosdrv_wait_presents();
         iosdrv_layer_wait();
-        if (iosdrv_layer_get() && view->device && layer_owner() == view && !iosdrv_layer_has( view->request ))
+        if (view_presents( view ) && !iosdrv_layer_has( view->request ))
             view->request = iosdrv_layer_request( view->request, view, view->device, view->pixel_format,
-                                                  view->colorspace, view->size.width, view->size.height );
+                                                  view->colorspace, view->canvas.width, view->canvas.height );
         layer = nil;
     }
     if (layer && !(present = calloc( 1, sizeof(*present) ))) layer = nil;
@@ -437,6 +528,14 @@ static void *next_drawable( void *handle )
         present->thread = pthread_self();
         present->next = presents;
         presents = present;
+        picture->x = view->canvas.x;
+        picture->y = view->canvas.y;
+        picture->width = view->canvas.picture_width;
+        picture->height = view->canvas.picture_height;
+        /* only an image that the drawable has pixel for pixel: a window that nearly has the screen's
+         * shape can fill a drawable of another size than its image */
+        picture->whole = picture->width == view->canvas.width && picture->height == view->canvas.height &&
+                         view->canvas.width == view->size.width && view->canvas.height == view->size.height;
     }
     iosdrv_unlock();
 

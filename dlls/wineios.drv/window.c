@@ -38,7 +38,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 /* A top-level window. The driver keeps a copy of the pixels of its surface, and composes the
  * copies of the visible windows, from the bottom to the top, into the image of the whole monitor
  * that it presents. That is slow and enough: a game presents into the layer itself, through a
- * view of metal_ios.m, and what GDI draws is a launcher or a message box. */
+ * view of metal_ios.m, and what GDI draws is a launcher or a message box. While a game has the
+ * layer, only the windows above its own show, in a layer of their own (overlay_ios.m). */
 struct window
 {
     struct list entry;    /* in the list of windows, the topmost first */
@@ -46,10 +47,10 @@ struct window
     HWND        hwnd;
     RECT        rect;     /* where the surface lies on the monitor */
     BOOL        visible;
-    BOOL        blend;    /* the pixels hold premultiplied alpha */
+    BYTE        alpha;    /* of the whole window, over that of its pixels */
     SIZE        size;     /* of the pixels, which can be more than the window's: win32u rounds it up */
     POINT       origin;   /* of the pixels, relative to the window */
-    DWORD      *pixels;
+    DWORD      *pixels;   /* with premultiplied alpha, and 0 where the window has a hole */
 };
 
 /* guarded by iosdrv_mutex */
@@ -83,12 +84,57 @@ static DWORD blend_pixel( DWORD dst, DWORD src )
     DWORD inverse = 255 - (src >> 24), ret = 0;
     UINT shift;
 
-    for (shift = 0; shift < 24; shift += 8)
+    for (shift = 0; shift < 32; shift += 8)
     {
         DWORD value = ((src >> shift) & 0xff) + (((dst >> shift) & 0xff) * inverse + 127) / 255;
         ret |= min( value, 255 ) << shift;
     }
     return ret;
+}
+
+
+static DWORD scale_pixel( DWORD pixel, BYTE alpha )
+{
+    DWORD ret = 0;
+    UINT shift;
+
+    for (shift = 0; shift < 32; shift += 8) ret |= ((((pixel >> shift) & 0xff) * alpha + 127) / 255) << shift;
+    return ret;
+}
+
+/* The part of the area of the monitor that the window has pixels for. Lock held. */
+static BOOL painted_rect( const struct window *window, const RECT *area, RECT *rect )
+{
+    int x0 = window->rect.left + window->origin.x, y0 = window->rect.top + window->origin.y;
+
+    if (!window->visible || !window->pixels || !window->alpha || window->process->ended) return FALSE;
+    rect->left = max( max( window->rect.left, x0 ), area->left );
+    rect->top = max( max( window->rect.top, y0 ), area->top );
+    rect->right = min( min( window->rect.right, x0 + window->size.cx ), area->right );
+    rect->bottom = min( min( window->rect.bottom, y0 + window->size.cy ), area->bottom );
+    return rect->left < rect->right && rect->top < rect->bottom;
+}
+
+/* Paints the window over an image of the area of the monitor, with premultiplied alpha. Lock held. */
+static void paint_window( DWORD *bits, const RECT *area, const struct window *window )
+{
+    int x0 = window->rect.left + window->origin.x, y0 = window->rect.top + window->origin.y, x, y;
+    RECT rect;
+
+    if (!painted_rect( window, area, &rect )) return;
+    for (y = rect.top; y < rect.bottom; y++)
+    {
+        const DWORD *src = window->pixels + (size_t)(y - y0) * window->size.cx;
+        DWORD *dst = bits + (size_t)(y - area->top) * (area->right - area->left);
+
+        for (x = rect.left; x < rect.right; x++)
+        {
+            DWORD pixel = src[x - x0];
+
+            if (window->alpha != 255) pixel = scale_pixel( pixel, window->alpha );
+            dst[x - area->left] = (pixel >> 24) == 255 ? pixel : blend_pixel( dst[x - area->left], pixel );
+        }
+    }
 }
 
 
@@ -104,16 +150,104 @@ HWND iosdrv_toplevel_window( HWND hwnd )
 }
 
 
+/* The place of a window's client area on the monitor. FALSE when it has none, as while the window is
+ * minimized. */
+BOOL iosdrv_client_rect( HWND hwnd, struct iosdrv_rect *rect )
+{
+    UINT dpi = NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI );
+    RECT client;
+
+    if (NtUserGetWindowLongW( NtUserGetAncestor( hwnd, GA_ROOT ), GWL_STYLE ) & WS_MINIMIZE) return FALSE;
+    if (!NtUserGetClientRect( hwnd, &client, dpi ) || IsRectEmpty( &client )) return FALSE;
+    NtUserMapWindowPoints( hwnd, 0, (POINT *)&client, 2, dpi );
+    /* a window that is laid out from the right has its left edge there */
+    rect->left = min( client.left, client.right );
+    rect->top = client.top;
+    rect->right = max( client.left, client.right );
+    rect->bottom = client.bottom;
+    return TRUE;
+}
+
+
+/* The rectangle around what the windows above a top-level window show. Lock held. */
+BOOL iosdrv_windows_above( HWND hwnd, struct iosdrv_rect *bounds )
+{
+    struct window *window, *own = find_window( hwnd );
+    RECT area = {0}, rect;
+    BOOL found = FALSE;
+    SIZE size;
+
+    if (!own) return FALSE;
+    iosdrv_get_mode_size( &size );
+    area.right = size.cx;
+    area.bottom = size.cy;
+
+    LIST_FOR_EACH_ENTRY( window, &windows, struct window, entry )
+    {
+        if (window == own) break;  /* not by its handle, which a window of an ended process can share */
+        if (!painted_rect( window, &area, &rect )) continue;
+        bounds->left = found ? min( bounds->left, rect.left ) : rect.left;
+        bounds->top = found ? min( bounds->top, rect.top ) : rect.top;
+        bounds->right = found ? max( bounds->right, rect.right ) : rect.right;
+        bounds->bottom = found ? max( bounds->bottom, rect.bottom ) : rect.bottom;
+        found = TRUE;
+    }
+    return found;
+}
+
+/* Shows the windows above that of the swapchain that has the layer, or none without one. Lock held. */
+static void show_windows_above( HWND hwnd )
+{
+    struct iosdrv_rect bounds = {0};
+    struct window *window, *own = find_window( hwnd );
+    void *image = NULL;
+    BOOL above = FALSE;
+    DWORD *bits;
+    RECT area;
+
+    if (hwnd && iosdrv_windows_above( hwnd, &bounds ))
+    {
+        SetRect( &area, bounds.left, bounds.top, bounds.right, bounds.bottom );
+        if ((bits = calloc( (size_t)(area.right - area.left) * (area.bottom - area.top), sizeof(*bits) )))
+        {
+            LIST_FOR_EACH_ENTRY_REV( window, &windows, struct window, entry )
+            {
+                if (above) paint_window( bits, &area, window );
+                else above = window == own;
+            }
+            image = iosdrv_cursor_image_create( bits, area.right - area.left, area.bottom - area.top );
+            free( bits );
+        }
+    }
+    iosdrv_overlay_set( image, &bounds );
+}
+
+/* Has the picture and the windows above it follow the windows and the views. Also at the end of a
+ * process, whose windows then leave the screen though no other thread may have a window. It waits for
+ * the picture's lock alone, which a thread holds with its signals blocked and for a copy. Lock held. */
+void iosdrv_update_overlay(void)
+{
+    struct iosdrv_rect rect;
+
+    iosdrv_update_picture();
+    show_windows_above( iosdrv_view_toplevel( &rect ));
+}
+
+
 /***********************************************************************
  *           iosdrv_compose
  *
- * Presents the windows.
+ * Presents the windows, or shows those above a swapchain's while one has the layer. Every change of
+ * the windows that the driver knows comes here, so the picture follows them here too.
  */
 void iosdrv_compose(void)
 {
     struct window *window;
+    RECT area = {0};
     SIZE size;
-    int x, y;
+    int x;
+
+    iosdrv_update_overlay();
 
     /* a swapchain has the layer, or had it until now */
     if (!iosdrv_layer_get() || iosdrv_view_has_layer()) return;
@@ -130,27 +264,9 @@ void iosdrv_compose(void)
     }
     for (x = 0; x < size.cx * size.cy; x++) screen[x] = 0xff000000;
 
-    LIST_FOR_EACH_ENTRY_REV( window, &windows, struct window, entry )
-    {
-        int x0 = window->rect.left + window->origin.x, y0 = window->rect.top + window->origin.y;
-        int left = max( max( window->rect.left, x0 ), 0 ), top = max( max( window->rect.top, y0 ), 0 );
-        int right = min( min( window->rect.right, x0 + window->size.cx ), size.cx );
-        int bottom = min( min( window->rect.bottom, y0 + window->size.cy ), size.cy );
-
-        if (!window->visible || !window->pixels || window->process->ended) continue;
-
-        for (y = top; y < bottom; y++)
-        {
-            const DWORD *src = window->pixels + (size_t)(y - y0) * window->size.cx;
-            DWORD *dst = screen + (size_t)y * size.cx;
-
-            for (x = left; x < right; x++)
-            {
-                DWORD pixel = src[x - x0];
-                dst[x] = 0xff000000 | (window->blend ? blend_pixel( dst[x], pixel ) : pixel);
-            }
-        }
-    }
+    area.right = size.cx;
+    area.bottom = size.cy;
+    LIST_FOR_EACH_ENTRY_REV( window, &windows, struct window, entry ) paint_window( screen, &area, window );
 
     if (!iosdrv_layer_present( screen, size.cx, size.cy, size.cx * sizeof(*screen) ))
         WARN( "the layer gave no drawable\n" );
@@ -168,7 +284,8 @@ static BOOL iosdrv_surface_flush( struct window_surface *surface, const RECT *re
                                   const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
                                   const BITMAPINFO *shape_info, const void *shape_bits )
 {
-    int y, width = color_info->bmiHeader.biWidth, height = abs( color_info->bmiHeader.biHeight );
+    int x, y, width = color_info->bmiHeader.biWidth, height = abs( color_info->bmiHeader.biHeight );
+    int shape_stride = shape_bits ? shape_info->bmiHeader.biSizeImage / abs( shape_info->bmiHeader.biHeight ) : 0;
     const DWORD *bits = color_bits;
     struct window *window;
 
@@ -184,15 +301,28 @@ static BOOL iosdrv_surface_flush( struct window_surface *surface, const RECT *re
         }
         if (window->pixels)
         {
-            int left = max( dirty->left, 0 ), right = min( dirty->right, width );
+            /* a hole that closes shows pixels that are not dirty */
+            int left = shape_changed ? 0 : max( dirty->left, 0 );
+            int right = shape_changed ? width : min( dirty->right, width );
+            int top = shape_changed ? 0 : max( dirty->top, 0 );
+            int bottom = shape_changed ? height : min( dirty->bottom, height );
 
-            for (y = max( dirty->top, 0 ); y < min( dirty->bottom, height ) && left < right; y++)
-                memcpy( window->pixels + (size_t)y * width + left, bits + (size_t)y * width + left,
-                        (right - left) * sizeof(*bits) );
+            for (y = top; y < bottom; y++)
+            {
+                const BYTE *shape = shape_bits ? (const BYTE *)shape_bits + (size_t)y * shape_stride : NULL;
+                const DWORD *src = bits + (size_t)y * width;
+                DWORD *dst = window->pixels + (size_t)y * width;
+
+                for (x = left; x < right; x++)
+                {
+                    if (shape && !(shape[x / 8] & (0x80 >> (x % 8)))) dst[x] = 0;
+                    else dst[x] = surface->alpha_mask ? src[x] : src[x] | 0xff000000;
+                }
+            }
         }
         window->origin.x = surface->rect.left;
         window->origin.y = surface->rect.top;
-        window->blend = !!surface->alpha_mask;
+        window->alpha = surface->alpha_bits >> 24;
         if (window->visible) iosdrv_compose();
     }
     iosdrv_unlock();
@@ -625,6 +755,8 @@ void iosdrv_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
     HWND above_hwnd = hwnd;
 
     TRACE( "hwnd %p, rects %s, flags %08x, surface %p\n", hwnd, debugstr_window_rects( new_rects ), swp_flags, surface );
+
+    iosdrv_update_views( hwnd );  /* also for a child, which can be a swapchain's window */
 
     iosdrv_lock();
     window = find_window( hwnd );

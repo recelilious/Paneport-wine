@@ -36,6 +36,8 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include "picture.h"
+
 /* iosdrv_mutex guards everything here. This file includes no Windows header, whose names clash
  * with Apple's, so the declarations are those of iosdrv.h.
  *
@@ -67,6 +69,11 @@ int iosdrv_view_owns_layer( const void *view );
 void iosdrv_cursor_set_layer( void *layer );
 int iosdrv_cursor_take(void);
 void iosdrv_cursor_apply(void);
+void iosdrv_overlay_set_layer( void *layer );
+int iosdrv_overlay_take(void);
+void iosdrv_overlay_apply(void);
+CGRect iosdrv_layer_place( void *parent, const struct iosdrv_picture *picture, double x, double y,
+                           double width, double height );
 
 /* What a presenter needs of the layer. A request names it, so that the presenter can tell later
  * whether the layer has it: the newest view that the swapchains have, or the image of the windows. */
@@ -184,10 +191,10 @@ void iosdrv_layer_post(void)
  *           apply_job
  *
  * Brings the layers up to date with what the other threads noted, on the process's main thread: the
- * cursor's layer, and the properties that a presenter asked for. Its commit lays out the app's
- * views, which may call the host's display functions and so the display handler, or run the main
- * queue. So the job holds no lock while it commits, never waits for the lock, and comes back later
- * when it finds itself inside its own transaction.
+ * cursor's layer, that of the windows above a swapchain's, and the properties that a presenter asked
+ * for. Its commit lays out the app's views, which may call the host's display functions and so the
+ * display handler, or run the main queue. So the job holds no lock while it commits, never waits for
+ * the lock, and comes back later when it finds itself inside its own transaction.
  *
  * The properties are set only once the GPU is done with the layer: the presenters wait for that
  * before they ask, so the job comes back later in the rare case that it is not. A request that is
@@ -196,7 +203,7 @@ void iosdrv_layer_post(void)
 static void apply_job( void *context )
 {
     BOOL again = NO;
-    int cursor;
+    int cursor, overlay;
 
     if (committing || !iosdrv_trylock())
     {
@@ -211,6 +218,7 @@ static void apply_job( void *context )
         if (taken.request) finish_properties();
 
         cursor = iosdrv_cursor_take();
+        overlay = iosdrv_overlay_take();
         if (wanted.request)
         {
             if (!properties_current( &wanted )) release_properties( &wanted );
@@ -226,7 +234,7 @@ static void apply_job( void *context )
             }
         }
 
-        if (cursor || taken.request)
+        if (cursor || overlay || taken.request)
         {
             iosdrv_unlock();
 
@@ -234,6 +242,7 @@ static void apply_job( void *context )
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             if (cursor) iosdrv_cursor_apply();
+            if (overlay) iosdrv_overlay_apply();
             if (taken.request) set_properties( taken_layer, &taken );
             [CATransaction commit];
             committing = NO;
@@ -303,8 +312,10 @@ void iosdrv_layer_set( void *new_layer )
     if (new_layer == layer) return;
     @autoreleasepool
     {
-        /* the cursor is a sublayer of the layer that the host takes back, so it leaves first */
+        /* the cursor and the windows above a swapchain's are sublayers of the layer that the host
+         * takes back, so they leave first */
         iosdrv_cursor_set_layer( NULL );
+        iosdrv_overlay_set_layer( NULL );
         /* no thread takes the old layer while the wait for the swapchain gives the lock up */
         layer = nil;
         state++;
@@ -318,7 +329,32 @@ void iosdrv_layer_set( void *new_layer )
         [old_layer release];
         layer = [(CAMetalLayer *)new_layer retain];
         iosdrv_cursor_set_layer( layer );
+        iosdrv_overlay_set_layer( layer );
     }
+}
+
+/***********************************************************************
+ *           iosdrv_layer_place
+ *
+ * Where a rectangle of the monitor lies in the coordinates of the layer's sublayers. On the main
+ * thread, without the lock.
+ */
+CGRect iosdrv_layer_place( void *parent, const struct iosdrv_picture *picture, double x, double y,
+                           double width, double height )
+{
+    CALayer *target = parent;
+    CGSize size = target.bounds.size;
+    struct iosdrv_area area = iosdrv_picture_to_layer( picture, x, y, width, height );
+    /* UIKit's layers have their origin at the top left, AppKit's at the bottom left */
+#if TARGET_OS_IPHONE
+    BOOL y_down = !target.geometryFlipped;
+#else
+    BOOL y_down = target.geometryFlipped;
+#endif
+
+    if (!y_down) area.y = 1 - area.y - area.height;
+    return CGRectMake( area.x * size.width, area.y * size.height, area.width * size.width,
+                       area.height * size.height );
 }
 
 /* Waits until the GPU is done with the last image of the windows. */

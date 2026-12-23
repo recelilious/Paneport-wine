@@ -26,4 +26,6 @@ SOURCES = \
 	iosdrv_main.c \
 	layer_ios.m \
 	metal_ios.m \
+	overlay_ios.m \
+	picture.c \
 	window.c
