@@ -132,11 +132,10 @@ void wow64_window_drop( struct ntdll_process *process )
  *           wow64_window_translate
  *
  * Turns a base and limits that are addresses of the 32-bit process into host addresses. limit_low
- * and limit_high of 0 mean no limit, limit_high is inclusive or not as the caller has it, and
- * lowest is the lowest address of the process that a request without a base may get. Returns
- * whether the request is for memory in the window.
+ * and limit_high of 0 mean no limit, and limit_high is inclusive or not as the caller has it.
+ * Returns whether the request is for memory in the window.
  */
-BOOL wow64_window_translate( void **base, ULONG_PTR *limit_low, ULONG_PTR *limit_high, ULONG_PTR lowest )
+BOOL wow64_window_translate( void **base, ULONG_PTR *limit_low, ULONG_PTR *limit_high )
 {
 #ifdef _WIN64
     const ULONG_PTR window = user_space_wow_base;
@@ -158,7 +157,7 @@ BOOL wow64_window_translate( void **base, ULONG_PTR *limit_low, ULONG_PTR *limit
         *limit_high += window;
     }
     if (*limit_high <= window || *limit_high > window + limit_4g) return FALSE;
-    if (*limit_low < window + lowest) *limit_low = window + lowest;
+    if (*limit_low < window) *limit_low = window;
     return TRUE;
 #else
     return FALSE;

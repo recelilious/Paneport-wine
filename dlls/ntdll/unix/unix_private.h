@@ -209,6 +209,8 @@ struct ntdll_process
     /* unix_process.c, in single-process mode: its start and its end */
     int          std_fds[3];            /* the launch's standard handles until they are wrapped */
     char        *program_path;          /* the launch's program, as a Windows path */
+    char        *working_path;          /* the folder that it starts in, as a Windows path with a final
+                                         * backslash, or NULL for the program's folder */
     struct thread_data *start_data;     /* of its first thread, until that has its thread data */
     LONG         live_threads;          /* its threads that have not entered pthread_exit_wrapper */
     pthread_mutex_t threads_mutex;
@@ -676,7 +678,7 @@ extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_
 extern ULONG_PTR virtual_take_window( ULONG_PTR size, ULONG_PTR guard );
 extern NTSTATUS wow64_window_reserve(void);
 extern void wow64_window_drop( struct ntdll_process *process );
-extern BOOL wow64_window_translate( void **base, ULONG_PTR *limit_low, ULONG_PTR *limit_high, ULONG_PTR lowest );
+extern BOOL wow64_window_translate( void **base, ULONG_PTR *limit_low, ULONG_PTR *limit_high );
 extern void wow64_window_map_shared_data(void);
 extern void virtual_map_user_shared_data(void);
 extern void virtual_init_user_shared_data(void);

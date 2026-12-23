@@ -45,8 +45,9 @@ extern "C" {
 #endif
 
 /* The version of these declarations: 2 added the query of a process, 3 the session's
- * addresses, 4 the folders of a session, 5 sessions of 32-bit programs. */
-#define WINE_PANEPORT_ENTRY_VERSION 5
+ * addresses, 4 the folders of a session, 5 sessions of 32-bit programs, 6 the working folder of
+ * a launch. */
+#define WINE_PANEPORT_ENTRY_VERSION 6
 
 /* The architecture of a session's programs. A session of 32-bit programs also runs 64-bit ones:
  * the image decides, and the session's first program names the architecture. */
@@ -112,7 +113,9 @@ struct wine_paneport_session
 /* A launch of a Windows program as a process of the session. */
 struct wine_paneport_launch
 {
-    uint32_t    struct_size;    /* sizeof(struct wine_paneport_launch) */
+    uint32_t    struct_size;    /* sizeof(struct wine_paneport_launch); a host of version 5 or
+                                   older passes WINE_PANEPORT_LAUNCH_SIZE_V5, and its programs
+                                   start in their own folders */
     int32_t     stdin_fd;       /* the program's standard input, or -1 for /dev/null */
     int32_t     stdout_fd;      /* its standard output, or -1 for /dev/null */
     int32_t     stderr_fd;      /* its standard error, or -1 for /dev/null */
@@ -122,7 +125,14 @@ struct wine_paneport_launch
     const char *program;        /* relative to program_folder, or a Windows path */
     const char *arguments;      /* strings, each NUL-terminated, ending with an empty string;
                                    or NULL */
+    const char *working_folder; /* the folder that the program starts in: relative to
+                                   program_folder, "." for program_folder itself, no "." or ".."
+                                   in a longer path, and at most 255 WCHARs; or NULL for the
+                                   folder that holds the program. NULL without a program_folder */
 };
+
+/* The size of a launch without the member of version 6. */
+#define WINE_PANEPORT_LAUNCH_SIZE_V5 offsetof(struct wine_paneport_launch, working_folder)
 
 /* The names under which ntdll's Unix library exports the entry points. */
 #define WINE_PANEPORT_SESSION_START     "__wine_paneport_session_start"

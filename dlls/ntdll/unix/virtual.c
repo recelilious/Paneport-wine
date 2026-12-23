@@ -10,7 +10,7 @@
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
  * Changed for Paneport on 2026-12-22: keeps the state of a process in its record, points each thread's data and TEB at it, gives each view of memory the process that owns it, so that a program reaches its own memory and what all processes share, frees the memory of a process of single-process mode that has ended, keeps the range that the host reserved around 0x140000000 for the main images that prefer it, and counts the waits for the lock of the memory.
- * Changed for Paneport on 2026-12-22 and 2026-12-23: reserves a window of 4 GiB of addresses for a 32-bit process and maps the memory of the process there, translates the limits and image bases that are addresses of the process, gives no page of the window execute permission, serves the ARM64EC code allocations of a 32-bit process on ARM64, and ends the code watches of the page in a window that another process writes to.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: reserves a window of 4 GiB of addresses for a 32-bit process and maps the memory of the process there, translates the limits and image bases that are addresses of the process, gives no page of the window execute permission, compares the zero bits of a view with its address in the process, keeps the other memory of such a process above 4 GiB on a host that has memory below, serves the ARM64EC code allocations of a 32-bit process on ARM64, and ends the code watches of the page in a window that another process writes to.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
  *
  * This library is free software; you can redistribute it and/or
@@ -3202,7 +3202,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
     void *ptr;
     int unix_prot = get_unix_prot( vprot );
     NTSTATUS status;
-    BOOL window = wow64_window_translate( &base, &limit_low, &limit_high, (ULONG_PTR)address_space_start );
+    BOOL window = wow64_window_translate( &base, &limit_low, &limit_high );
 
     if (!align_mask) align_mask = granularity_mask;
     assert( align_mask >= granularity_mask );
@@ -3247,11 +3247,15 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
     }
     else
     {
-        void *start = address_space_start;
+        void *start = (char *)address_space_start + (window ? user_space_wow_base : 0);
         void *end = min( user_space_limit, host_addr_space_limit );
         size_t host_size = ROUND_SIZE( 0, size, host_page_mask );
         size_t view_size = host_size + align_mask + 1;
 
+#if defined(_WIN64) && !defined(__APPLE__)
+        /* where the host has memory below 4 GiB, keep off it: such an address means one in the window */
+        if (user_space_wow_base && start < (void *)limit_4g) start = (void *)limit_4g;
+#endif
         if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
 
@@ -8619,6 +8623,7 @@ NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_p
     unsigned int res;
     SIZE_T mask = granularity_mask;
     LARGE_INTEGER offset;
+    UINT_PTR addr = (UINT_PTR)*addr_ptr;
 
     offset.QuadPart = offset_ptr ? offset_ptr->QuadPart : 0;
 
@@ -8629,10 +8634,12 @@ NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_p
     if (zero_bits > 21 && zero_bits < 32)
         return STATUS_INVALID_PARAMETER_4;
 
-    /* If both addr_ptr and zero_bits are passed, they have match */
-    if (zero_bits && zero_bits < 32 && ((UINT_PTR)*addr_ptr >> (32 - zero_bits)))
+    /* If both addr_ptr and zero_bits are passed, they have match. The zero bits are those of the
+     * address in the 32-bit process, not of the host address in its window. */
+    if (is_wow64_window_ptr( *addr_ptr )) addr -= user_space_wow_base;
+    if (zero_bits && zero_bits < 32 && (addr >> (32 - zero_bits)))
         return STATUS_INVALID_PARAMETER_4;
-    if (zero_bits >= 32 && ((UINT_PTR)*addr_ptr & ~zero_bits))
+    if (zero_bits >= 32 && (addr & ~zero_bits))
         return STATUS_INVALID_PARAMETER_4;
 
     if (!is_win64 && !is_wow64())
