@@ -6,6 +6,7 @@
  * Changed for Paneport on 2026-11-23: in single-process mode, takes faults from the host's signal dispatcher and delivers thread control through SIGUSR2.
  * Changed for Paneport on 2026-11-27 and 2026-12-04: keeps the TEB in the thread's TSD and takes it from there instead of x18, checks the TSD's layout, and in single-process mode sets the syscall frame only for the SIGUSR2 of the system call return's slowpath, which raises it until it does, ends the app for a fault signal that came off the signal stack, and lets a fault signal that came at thread control's trampoline go to the faulting instruction again.
  * Changed for Paneport on 2026-12-22: in single-process mode, installs its handlers once for all processes, and keeps how many locks lie below the guest code of a callback.
+ * Changed for Paneport on 2026-12-23: in single-process mode, lets a thread that is ended before it has a syscall frame go on to the dispatcher, which ends it.
  * Changed for Paneport on 2026-12-23: carries Wine's commit fede0b891ad5 by Jacek Caban, which leaves 16 bytes below the stack pointer alone.
  *
  * This library is free software; you can redistribute it and/or
@@ -1469,7 +1470,9 @@ static BOOL is_user_context( struct thread_data *data, ucontext_t *sigcontext )
     extern const ULONG_PTR __wine_unix_call_dispatcher_user_stack;
     ULONG_PTR pc = PC_sig(sigcontext);
 
-    if (!data->teb || is_inside_signal_stack( data, (void *)SP_sig(sigcontext) )) return FALSE;
+    /* a new thread runs no code of the program before it has its first frame */
+    if (!get_syscall_frame( data )) return FALSE;
+    if (is_inside_signal_stack( data, (void *)SP_sig(sigcontext) )) return FALSE;
     if (!is_inside_syscall( data, SP_sig(sigcontext) )) return TRUE;
     return ((pc >= call_user_mode_callback_tested_ptr && pc <= call_user_mode_callback_user_stack_ptr) ||
             (pc >= __wine_syscall_dispatcher_tested_ptr && pc <= __wine_syscall_dispatcher_user_stack) ||
