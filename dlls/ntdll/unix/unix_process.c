@@ -40,6 +40,11 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#elif defined(__linux__)
+#include <malloc.h>
+#endif
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -2248,6 +2253,15 @@ NTSTATUS paneport_harness_call( void *info, ULONG size )
         call->descriptors = 0;
         while (dir && readdir( dir )) call->descriptors++;
         if (dir) closedir( dir );
+        /* without the free memory that the allocator keeps, which grows with the number of threads */
+#ifdef __APPLE__
+        malloc_zone_pressure_relief( NULL, 0 );
+#elif defined(__GLIBC__)
+        /* fixed limits: glibc raises them after a large block, and each arena then keeps that much */
+        mallopt( M_MMAP_THRESHOLD, 128 * 1024 );
+        mallopt( M_TRIM_THRESHOLD, 128 * 1024 );
+        malloc_trim( 0 );
+#endif
         fill_vm_counters( &counters, -1 );
         call->memory = counters.PagefileUsage / 1024;
     }
