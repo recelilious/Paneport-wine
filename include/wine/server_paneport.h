@@ -34,13 +34,14 @@
  * The last process is the last one with the role _TITLE, or a launched Dock host that ends before
  * any such process ran. The processes that are left then are terminated, a Dock host that has made
  * itself a system process (ProcessWineMakeProcessSystem) at last: the event that it got for that is
- * set, and it has 5 seconds to end by itself. A stop treats it in the same way.
+ * set, and it has the time to end by itself that the initialization names. A stop treats it in the
+ * same way.
  */
 
 #ifndef __WINE_WINE_SERVER_PANEPORT_H
 #define __WINE_WINE_SERVER_PANEPORT_H
 
-/* What a process is to the session. */
+/* What a process is to the session, as the PP_WINE_ROLE_ values of paneport/wine_bridge.h say. */
 #define WINE_PANEPORT_ROLE_TITLE     0  /* the server runs on for it */
 #define WINE_PANEPORT_ROLE_DOCK_HOST 1  /* it starts the title */
 #define WINE_PANEPORT_ROLE_HELPER    2  /* the title does not need it */
@@ -54,6 +55,7 @@ struct wine_paneport_server_args
                                    O_DIRECTORY; the server keeps it */
     const char  *nls_dir;       /* the folder that holds the NLS files */
     int          debug_level;   /* the server's debug level, as its -d option sets it */
+    unsigned int sign_off_ms;   /* how long a Dock host may run on when the session ends */
 
     /* Interrupts a thread of a client process as the server's SIGUSR1 (suspension, context,
      * system APCs) or SIGQUIT (termination) would, without sending a signal. tid is the thread's

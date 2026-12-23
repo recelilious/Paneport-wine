@@ -36,6 +36,7 @@ extern char *paneport_get_nls_dir(void);
 extern int paneport_interrupt_thread( unsigned int tid, int sig );
 extern void paneport_process_ended( struct process *process );
 extern void paneport_close_listener(void);
+extern timeout_t paneport_sign_off_timeout(void);
 extern void paneport_end_server(void);
 #ifdef __GNUC__
 extern void paneport_log( int level, const char *format, ... ) __attribute__((format(printf,2,3)));

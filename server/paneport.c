@@ -232,6 +232,12 @@ void paneport_close_listener(void)
     pthread_mutex_unlock( &control_mutex );
 }
 
+/* how long a Dock host may run on when the session ends */
+timeout_t paneport_sign_off_timeout(void)
+{
+    return (timeout_t)server_args.sign_off_ms * -(TICKS_PER_SEC / 1000);
+}
+
 /* end the server once the registry is saved: the main loop ends and the server's thread returns */
 void paneport_end_server(void)
 {

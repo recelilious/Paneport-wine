@@ -588,17 +588,42 @@ static BOOL is_listed_program( const char *list, const char *program )
 
 
 /***********************************************************************
+ *           is_refused_wine_program
+ *
+ * Whether a program is one of Wine's own, in the Windows folder, that no session has a use for. A
+ * program that crashes starts the debugger, whose window nobody could close on a phone, and ends
+ * at once when there is none.
+ */
+static BOOL is_refused_wine_program( const UNICODE_STRING *nt_name )
+{
+    static const WCHAR winedbgW[] = {'\\','w','i','n','e','d','b','g','.','e','x','e'};
+    static const unsigned int folder_len = 15;  /* of \??\C:\windows\, with which system_dir begins */
+    unsigned int len = nt_name->Length / sizeof(WCHAR);
+
+    return len >= folder_len + ARRAY_SIZE(winedbgW) - 1 &&
+           !wcsnicmp( nt_name->Buffer, system_dir, folder_len ) &&
+           !wcsnicmp( nt_name->Buffer + len - ARRAY_SIZE(winedbgW), winedbgW, ARRAY_SIZE(winedbgW) );
+}
+
+
+/***********************************************************************
  *           paneport_check_program
  *
- * What the session's configuration says of a program that a process is about to start: whether it
- * may, and what the program is to the session.
+ * What the session says of a program that a process is about to start, given by its resolved names:
+ * whether it may, and what the program is to the session.
  */
-NTSTATUS paneport_check_program( const char *unix_name, unsigned int *role )
+NTSTATUS paneport_check_program( const UNICODE_STRING *nt_name, const char *unix_name, unsigned int *role )
 {
     char *folder, *program;
     size_t len;
 
     *role = WINE_PANEPORT_ROLE_TITLE;
+    if (is_refused_wine_program( nt_name ))
+    {
+        paneport_log( PP_WINE_LOG_INFO, "process %04x may not start winedbg.exe",
+                      (unsigned int)get_process()->pid );
+        return STATUS_ACCESS_DENIED;
+    }
     if (!(folder = get_program_folder())) return STATUS_SUCCESS;
     if ((program = realpath( unix_name, NULL )) && (len = strlen( folder )) &&
         !strncmp( program, folder, len ) && program[len] == '/')
@@ -1468,6 +1493,10 @@ NTSTATUS paneport_new_process( unsigned int role, struct ntdll_process **ret, un
 }
 
 
+C_ASSERT( WINE_PANEPORT_ROLE_TITLE == PP_WINE_ROLE_TITLE );
+C_ASSERT( WINE_PANEPORT_ROLE_DOCK_HOST == PP_WINE_ROLE_DOCK_HOST );
+C_ASSERT( WINE_PANEPORT_ROLE_HELPER == PP_WINE_ROLE_HELPER );
+
 /***********************************************************************
  *           paneport_register_process
  *
@@ -1480,7 +1509,7 @@ NTSTATUS paneport_register_process( struct ntdll_process *process )
     uint64_t handle = 0;
     int32_t status;
 
-    if ((status = __wine_paneport_get_bridge()->register_process( parent, &handle )) || !handle)
+    if ((status = __wine_paneport_get_bridge()->register_process( parent, process->role, &handle )) || !handle)
     {
         paneport_log( PP_WINE_LOG_WARNING, "the host takes no new process (%d)", status );
         return STATUS_INSUFFICIENT_RESOURCES;

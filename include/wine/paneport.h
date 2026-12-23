@@ -127,6 +127,13 @@ struct wine_paneport_session
 #define WINE_PANEPORT_PROGRAM_TITLE     0
 #define WINE_PANEPORT_PROGRAM_DOCK_HOST 1
 
+/*
+ * How long a Dock host may run on once the session begins to end, in milliseconds. A Dock host that
+ * asked for it, with ProcessWineMakeProcessSystem, gets an event that is set then, and signs off
+ * in that time. It is terminated when the time is over.
+ */
+#define WINE_PANEPORT_SIGN_OFF_MS 5000
+
 /* A launch of a Windows program as a process of the session. */
 struct wine_paneport_launch
 {
@@ -178,9 +185,11 @@ typedef int32_t (*wine_paneport_session_start_t)( const pp_wine_bridge_t *bridge
                                                   const struct wine_paneport_session *session );
 
 /*
- * Stops the session on the host's main thread: terminates its processes, tells the wineserver
- * to save the registry and end its loop, and returns once that is under way. The host then
- * joins the threads that it created for the session.
+ * Begins the end of a session that has started, on any thread of the host, and returns at once.
+ * From then on no program starts, and every process is terminated but a Dock host that asked for
+ * the time to sign off, WINE_PANEPORT_SIGN_OFF_MS. After the last one the wineserver saves the
+ * registry and ends its loop. The host then joins the threads that it created for the session.
+ * A second call changes nothing, nor does it shorten that time.
  */
 typedef int32_t (*wine_paneport_session_stop_t)( void );
 

@@ -799,7 +799,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     }
     if (paneport_mode)
     {
-        if ((status = paneport_check_program( unix_name, &role ))) goto done;
+        if ((status = paneport_check_program( attr.ObjectName, unix_name, &role ))) goto done;
         paneport_wait_for_reaper();
         if (!(argv = build_argv( &params->CommandLine, 1 )))
         {

@@ -547,7 +547,7 @@ static void server_shutdown_timeout( void *arg )
         if (paneport_mode)
         {
             /* the Dock host may sign off; nothing else that runs still has something to do */
-            timeout_t timeout = has_waiting_dock_host() ? 5 * -TICKS_PER_SEC : 0;
+            timeout_t timeout = has_waiting_dock_host() ? paneport_sign_off_timeout() : 0;
 
             shutdown_timeout = add_timeout_user( timeout, server_shutdown_timeout, NULL );
             close_master_socket( timeout + 2 * -TICKS_PER_SEC );

@@ -2196,6 +2196,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
     args.server_dir_fd    = server_fd;
     args.nls_dir          = nls_dir;
     args.debug_level      = 0;
+    args.sign_off_ms      = WINE_PANEPORT_SIGN_OFF_MS;
     args.interrupt_thread = server_interrupt_thread;
     args.log              = server_log;
     args.process_ended    = paneport_process_ended;
