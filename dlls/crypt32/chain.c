@@ -1,6 +1,7 @@
 /*
  * Copyright 2006 Juan Lang
  * Changed for Paneport on 2026-12-22: asks the host about a chain whose root the root store does not hold.
+ * Changed for Paneport on 2026-12-23: takes the exclusive roots from a config without dwExclusiveFlags, too.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -126,7 +127,8 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
     if (root) {
         root = CertDuplicateStore(root);
     } else {
-        if(config->cbSize >= sizeof(CERT_CHAIN_ENGINE_CONFIG) && config->hExclusiveRoot)
+        /* dwExclusiveFlags came later than hExclusiveRoot, so a config may end before it. */
+        if(config->cbSize >= FIELD_OFFSET(CERT_CHAIN_ENGINE_CONFIG, dwExclusiveFlags) && config->hExclusiveRoot)
             root = CertDuplicateStore(config->hExclusiveRoot);
         else if (config->hRestrictedRoot)
             root = CertDuplicateStore(config->hRestrictedRoot);
@@ -270,10 +272,13 @@ BOOL WINAPI CertCreateCertificateChainEngine(PCERT_CHAIN_ENGINE_CONFIG pConfig,
         return FALSE;
     }
 
-    if (pConfig->cbSize == sizeof(CERT_CHAIN_ENGINE_CONFIG))
+    if (pConfig->cbSize >= FIELD_OFFSET(CERT_CHAIN_ENGINE_CONFIG, dwExclusiveFlags))
     {
         TRACE("hExclusiveRoot %p\n", pConfig->hExclusiveRoot);
         TRACE("hExclusiveTrustedPeople %p\n", pConfig->hExclusiveTrustedPeople);
+    }
+    if (pConfig->cbSize == sizeof(CERT_CHAIN_ENGINE_CONFIG))
+    {
         TRACE("dwExclusiveFlags %lx\n", pConfig->dwExclusiveFlags);
         if (pConfig->dwExclusiveFlags)
             FIXME("dwExclusiveFlags %lx not supported\n", pConfig->dwExclusiveFlags);
