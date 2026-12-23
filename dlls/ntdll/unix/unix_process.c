@@ -1971,3 +1971,90 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_query( uint64_t process,
     state->exit_code = current == WINE_PANEPORT_PROCESS_EXITED ? exit_code : 0;
     return PP_WINE_OK;
 }
+
+
+#ifdef ProcessPaneportHarnessCall
+
+/* What a program of Paneport's test harness asks of ProcessPaneportHarnessCall, and what it learns.
+ * The programs have a copy of this structure (tests/win32/programs/proc_states.c there). */
+struct harness_call
+{
+    ULONG         flags;         /* HARNESS_ below, done in their order */
+    ULONG         callback;      /* the entry of the PEB's KernelCallbackTable to call */
+    ULONG         lock_ms;       /* how long to try for the lock */
+    ULONG         work_ms;       /* how long to work at most */
+    volatile LONG release;       /* ends the work, set by whoever sees the structure */
+    volatile LONG state;         /* returned: 1 while the call works, 2 after that */
+    ULONG         status;        /* returned: what the callback returned */
+    ULONG         turned_back;   /* returned: callbacks under the lock that ended with their thread */
+    ULONG         processes;     /* returned: processes that have ended and are not gone yet */
+    ULONG         threads;       /* returned: threads of the process that nobody has joined */
+};
+
+#define HARNESS_LOCK      1  /* hold the lock from here to the end */
+#define HARNESS_CALLBACK  2  /* call back into guest code, with the address of the structure */
+#define HARNESS_SLEEP     4  /* work in sleeps of the host, not in a loop on the clock */
+
+static pthread_mutex_t harness_mutex = PTHREAD_MUTEX_INITIALIZER;  /* held for no other purpose */
+static LONG harness_turned_back;
+
+
+/***********************************************************************
+ *           paneport_harness_call
+ *
+ * For the tests of the end of a process only: holds a lock, calls back into guest code and works
+ * without a safe point, as functions of the Unix side do, but where and for as long as a test
+ * wants it. It guards nothing, and a build for iOS does not have it.
+ */
+NTSTATUS paneport_harness_call( void *info, ULONG size )
+{
+    struct ntdll_process *process = get_process();
+    struct harness_call *call = info;
+    ULONG flags, ret_len, processes = 0, threads = 0;
+    struct process_slot *slot;
+    struct thread_data *data;
+    void *ret_ptr;
+    ULONG64 end;
+
+    if (size != sizeof(*call)) return STATUS_INFO_LENGTH_MISMATCH;
+    flags = call->flags;
+    if (flags & HARNESS_LOCK)
+    {
+        end = get_milliseconds() + call->lock_ms;
+        while (!unix_mutex_trylock( &harness_mutex ))
+        {
+            if (get_milliseconds() >= end) return STATUS_TIMEOUT;
+            usleep( 1000 );
+        }
+    }
+    if (flags & HARNESS_CALLBACK)
+    {
+        call->status = KeUserModeCallback( call->callback, &info, sizeof(info), &ret_ptr, &ret_len );
+        if ((flags & HARNESS_LOCK) && call->status == STATUS_THREAD_IS_TERMINATING)
+            InterlockedIncrement( &harness_turned_back );
+    }
+    if (call->work_ms)
+    {
+        end = get_milliseconds() + call->work_ms;
+        InterlockedExchange( &call->state, 1 );
+        while (!ReadAcquire( &call->release ) && get_milliseconds() < end)
+            if (flags & HARNESS_SLEEP) usleep( 10000 );  /* a signal ends one of them at most */
+        InterlockedExchange( &call->state, 2 );
+    }
+    /* a thread that was turned back leaves here */
+    if (flags & HARNESS_LOCK) unix_mutex_unlock( &harness_mutex );
+
+    mutex_lock( &process_slots_mutex );
+    for (slot = process_slots + 1; slot < process_slots + ARRAY_SIZE(process_slots); slot++)
+        if (slot->process && ReadAcquire( &slot->state ) == WINE_PANEPORT_PROCESS_EXITED) processes++;
+    mutex_unlock( &process_slots_mutex );
+    mutex_lock( &process->threads_mutex );
+    LIST_FOR_EACH_ENTRY( data, &process->threads, struct thread_data, thread_entry ) threads++;
+    mutex_unlock( &process->threads_mutex );
+    call->turned_back = ReadAcquire( &harness_turned_back );
+    call->processes = processes;
+    call->threads = threads;
+    return STATUS_SUCCESS;
+}
+
+#endif  /* ProcessPaneportHarnessCall */
