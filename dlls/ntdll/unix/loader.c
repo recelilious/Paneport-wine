@@ -9,6 +9,7 @@
  * Changed for Paneport on 2026-12-22: keeps the main image and the entry points of PE ntdll in the record of the process, and does the work of the first process's start that serves every process once.
  * Changed for Paneport on 2026-12-22: adds the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
  * Changed for Paneport on 2026-12-22: adds the Unix call of __wine_paneport_take_steam_token.
+ * Changed for Paneport on 2026-12-23: asks the session's rules whether the program that the host launched may run.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1514,7 +1515,13 @@ NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine )
 
     InitializeObjectAttributes( &attr, nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
     if (!get_nt_and_unix_names( &attr, &true_nt_name, &unix_name, FILE_OPEN, FALSE ))
-        status = open_dll_file( unix_name, &attr, &mapping );
+    {
+        /* the parent has asked for a child, but nobody for the program that the host launched */
+        if (paneport_mode && paneport_check_program( attr.ObjectName, unix_name, NULL, NULL ))
+            status = STATUS_ACCESS_DENIED;
+        else
+            status = open_dll_file( unix_name, &attr, &mapping );
+    }
 
     if (!status)
     {

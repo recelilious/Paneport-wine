@@ -4,6 +4,7 @@
  * Copyright 1996-1998 Marcus Meissner
  * Copyright 2018, 2020 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: keeps the execute flags, the error mode and the process cookie in the record of the process, and wakes the reaper when a process ends itself.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: starts a child as threads of the one Unix process in single-process mode, when the session's rules let it run.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -799,7 +800,8 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     }
     if (paneport_mode)
     {
-        if ((status = paneport_check_program( attr.ObjectName, unix_name, &role ))) goto done;
+        if ((status = paneport_check_program( attr.ObjectName, unix_name, &params->CommandLine, &role )))
+            goto done;
         paneport_wait_for_reaper();
         if (!(argv = build_argv( &params->CommandLine, 1 )))
         {

@@ -492,6 +492,58 @@ static char *program_folder;     /* the folder as a Windows path, or NULL when b
 static char *blocked_programs;   /* the programs that no process may start */
 static char *helper_programs;    /* those that run as helpers */
 
+/* The programs that Paneport's own rules name, by the name of the file alone, in lists of the same
+ * form as those of the configuration. */
+
+/* Steam's client, which no session runs */
+static const char steam_programs[] =
+    "steam.exe\0"
+    "steamwebhelper.exe\0";
+
+/* the programs that games start beside themselves to report a crash, by the names in the
+ * documentation of those who make them */
+static const char crash_reporters[] =
+    "crashpad_handler.exe\0"
+    "CrashReportClient.exe\0"
+    "UnityCrashHandler64.exe\0";
+
+/* the installers of runtimes, which run as helpers */
+static const char installers[] =
+    "";
+
+/* Wine's own programs in the Windows folder for which single-process mode has no use: the prefix's
+ * template, the session's start and the drivers do what they are there for. Nobody could close the
+ * window of the debugger on a phone, and a program that crashed ends without it. */
+static const char wine_programs[] =
+    "conhost.exe\0"
+    "plugplay.exe\0"
+    "rpcss.exe\0"
+    "services.exe\0"
+    "wineboot.exe\0"
+    "winedbg.exe\0"
+    "winedevice.exe\0"
+    "winemenubuilder.exe\0";
+
+/* the rules by which a program is refused, in their order */
+enum refusal
+{
+    REFUSED_STEAM,
+    REFUSED_ENTRY,
+    REFUSED_REPORTER,
+    REFUSED_WINE,
+    REFUSAL_COUNT
+};
+
+static const char * const refusal_reasons[REFUSAL_COUNT] =
+{
+    "a program of Steam's client",
+    "blocked by the title's entry",
+    "a crash reporter",
+    "of no use in single-process mode",
+};
+
+static LONG refusals[REFUSAL_COUNT];  /* how many programs each rule has refused */
+
 
 /***********************************************************************
  *           copy_program_list
@@ -588,59 +640,180 @@ static BOOL is_listed_program( const char *list, const char *program )
 
 
 /***********************************************************************
+ *           get_file_name
+ */
+static const char *get_file_name( const char *path )
+{
+    const char *name = strrchr( path, '/' );
+
+    return name ? name + 1 : path;
+}
+
+
+/***********************************************************************
+ *           is_listed_name
+ *
+ * Whether a list of our own, whose names are ASCII, holds the name of a file, without regard to
+ * case. It needs no process, unlike is_listed_program, so that the host's launch can ask.
+ */
+static BOOL is_listed_name( const char *list, const char *name )
+{
+    size_t i;
+
+    for ( ; *list; list += strlen( list ) + 1)
+    {
+        for (i = 0; list[i] && name[i]; i++)
+        {
+            unsigned char a = list[i], b = name[i];
+
+            if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+            if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+            if (a != b) break;
+        }
+        if (!list[i] && !name[i]) return TRUE;
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
+ *           has_option
+ *
+ * Whether a command line has an option, which begins with a slash and may go on with a value. It
+ * does not count in a longer word, such as a path.
+ */
+static BOOL has_option( const UNICODE_STRING *cmdline, const char *option )
+{
+    unsigned int i, j, len = cmdline ? cmdline->Length / sizeof(WCHAR) : 0;
+
+    for (i = 1; i < len; i++)
+    {
+        if (cmdline->Buffer[i - 1] != ' ' && cmdline->Buffer[i - 1] != '\t') continue;
+        for (j = 0; option[j] && i + j < len; j++)
+        {
+            WCHAR c = cmdline->Buffer[i + j];
+
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c != option[j]) break;
+        }
+        if (!option[j]) return TRUE;
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
  *           is_refused_wine_program
  *
- * Whether a program is one of Wine's own, in the Windows folder, that no session has a use for. A
- * program that crashes starts the debugger, whose window nobody could close on a phone, and ends
- * at once when there is none.
+ * Whether a program is one of Wine's own, in the Windows folder, that a session has no use for.
  */
-static BOOL is_refused_wine_program( const UNICODE_STRING *nt_name )
+static BOOL is_refused_wine_program( const UNICODE_STRING *nt_name, const char *name,
+                                     const UNICODE_STRING *cmdline )
 {
-    static const WCHAR winedbgW[] = {'\\','w','i','n','e','d','b','g','.','e','x','e'};
     static const unsigned int folder_len = 15;  /* of \??\C:\windows\, with which system_dir begins */
-    unsigned int len = nt_name->Length / sizeof(WCHAR);
 
-    return len >= folder_len + ARRAY_SIZE(winedbgW) - 1 &&
-           !wcsnicmp( nt_name->Buffer, system_dir, folder_len ) &&
-           !wcsnicmp( nt_name->Buffer + len - ARRAY_SIZE(winedbgW), winedbgW, ARRAY_SIZE(winedbgW) );
+    if (nt_name->Length < folder_len * sizeof(WCHAR) ||
+        wcsnicmp( nt_name->Buffer, system_dir, folder_len )) return FALSE;
+    if (is_listed_name( wine_programs, name )) return TRUE;
+    /* the desktop's window and a file that is no program: the drivers and the program itself have
+     * to do with those here */
+    if (is_listed_name( "explorer.exe\0", name )) return has_option( cmdline, "/desktop" );
+    if (is_listed_name( "start.exe\0", name )) return has_option( cmdline, "/exec" );
+    return FALSE;
 }
 
 
 /***********************************************************************
  *           paneport_check_program
  *
- * What the session says of a program that a process is about to start, given by its resolved names:
- * whether it may, and what the program is to the session.
+ * What the session says of a program that a process is about to start, or that the host launched,
+ * given by its resolved names: whether it may run, and what it is to the session. The first rule
+ * that names the program decides.
  */
-NTSTATUS paneport_check_program( const UNICODE_STRING *nt_name, const char *unix_name, unsigned int *role )
+NTSTATUS paneport_check_program( const UNICODE_STRING *nt_name, const char *unix_name,
+                                 const UNICODE_STRING *cmdline, unsigned int *role )
 {
-    char *folder, *program;
+    char *folder = get_program_folder(), *program = realpath( unix_name, NULL );
+    const char *real_name = get_file_name( program ? program : unix_name );
+    const char *name = get_file_name( unix_name ), *in_folder = NULL;
+    enum refusal refusal = REFUSAL_COUNT;
     size_t len;
 
-    *role = WINE_PANEPORT_ROLE_TITLE;
-    if (is_refused_wine_program( nt_name ))
+    if (folder && program && (len = strlen( folder )) && !strncmp( program, folder, len ) &&
+        program[len] == '/') in_folder = program + len + 1;
+
+    /* a link counts under its own name and under that of the file */
+    if (is_listed_name( steam_programs, name ) || is_listed_name( steam_programs, real_name ))
+        refusal = REFUSED_STEAM;
+    else if (in_folder && is_listed_program( blocked_programs, in_folder ))
+        refusal = REFUSED_ENTRY;
+    else if (is_listed_name( crash_reporters, real_name ))
+        refusal = REFUSED_REPORTER;
+    else if (is_refused_wine_program( nt_name, name, cmdline ))
+        refusal = REFUSED_WINE;
+    else if (role)
     {
-        paneport_log( PP_WINE_LOG_INFO, "process %04x may not start winedbg.exe",
-                      (unsigned int)get_process()->pid );
-        return STATUS_ACCESS_DENIED;
+        if ((in_folder && is_listed_program( helper_programs, in_folder )) ||
+            is_listed_name( installers, real_name )) *role = WINE_PANEPORT_ROLE_HELPER;
+        else *role = WINE_PANEPORT_ROLE_TITLE;
     }
-    if (!(folder = get_program_folder())) return STATUS_SUCCESS;
-    if ((program = realpath( unix_name, NULL )) && (len = strlen( folder )) &&
-        !strncmp( program, folder, len ) && program[len] == '/')
+
+    if (refusal != REFUSAL_COUNT)
     {
-        if (is_listed_program( blocked_programs, program + len + 1 ))
-        {
-            paneport_log( PP_WINE_LOG_INFO, "process %04x may not start %s, which the title's entry blocks",
-                          (unsigned int)get_process()->pid, program + len + 1 );
-            free( program );
-            free( folder );
-            return STATUS_ACCESS_DENIED;
-        }
-        if (is_listed_program( helper_programs, program + len + 1 )) *role = WINE_PANEPORT_ROLE_HELPER;
+        InterlockedIncrement( &refusals[refusal] );
+        /* the name of the file alone: a path would tell the host's log of the user's folders */
+        paneport_log( PP_WINE_LOG_INFO, "process %04x may not start %s: %s",
+                      (unsigned int)get_process()->pid, real_name, refusal_reasons[refusal] );
     }
     free( program );
     free( folder );
-    return STATUS_SUCCESS;
+    return refusal != REFUSAL_COUNT ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
+ *           paneport_log_refusals
+ *
+ * Says in the host's log how many programs each rule has refused since the session's start.
+ */
+void paneport_log_refusals(void)
+{
+    LONG count[REFUSAL_COUNT], all = 0;
+    unsigned int i;
+
+    for (i = 0; i < REFUSAL_COUNT; i++) all += count[i] = ReadAcquire( &refusals[i] );
+    if (all) paneport_log( PP_WINE_LOG_INFO, "refused programs: steam %d entry %d crash_reporter %d wine %d",
+                           (int)count[REFUSED_STEAM], (int)count[REFUSED_ENTRY],
+                           (int)count[REFUSED_REPORTER], (int)count[REFUSED_WINE] );
+}
+
+
+/***********************************************************************
+ *           is_refused_launch
+ *
+ * Whether the host's launch names a program that no session runs, by the name in the launch or by
+ * that of the file behind a link. It needs no process, so that none is made. The launched program's
+ * first thread checks the resolved name again, by all rules.
+ */
+static BOOL is_refused_launch( const struct wine_paneport_launch *launch )
+{
+    char *path = NULL, *program = NULL, *p;
+    BOOL ret;
+
+    if (launch->program_folder && asprintf( &path, "%s/%s", launch->program_folder, launch->program ) == -1)
+        path = NULL;
+    if (path) program = realpath( path, NULL );
+    free( path );
+    ret = program && is_listed_name( steam_programs, get_file_name( program ));
+    free( program );
+
+    if (!ret && (path = strdup( launch->program )))
+    {
+        for (p = path; *p; p++) if (*p == '\\') *p = '/';
+        ret = is_listed_name( steam_programs, get_file_name( path ));
+        free( path );
+    }
+    return ret;
 }
 
 
@@ -1618,6 +1791,12 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
         if (launch->kind == WINE_PANEPORT_PROGRAM_DOCK_HOST) role = WINE_PANEPORT_ROLE_DOCK_HOST;
     }
     if (!paneport_has_server()) return PP_WINE_E_SYSTEM;
+    if (is_refused_launch( launch ))
+    {
+        InterlockedIncrement( &refusals[REFUSED_STEAM] );
+        paneport_log( PP_WINE_LOG_ERROR, "the launch names a program of Steam's client, which no session runs" );
+        return PP_WINE_E_UNSUPPORTED;
+    }
 
     if (!(process = alloc_process( launch->process, role ))) return get_launch_error();
     if ((process->std_fds[0] = duplicate_std_fd( launch->stdin_fd, O_RDONLY )) == -1 ||
