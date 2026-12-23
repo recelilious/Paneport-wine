@@ -138,7 +138,7 @@ static void finish_present( unsigned int number )
         if (present->number != number) continue;
         *link = present->next;
         free( present );
-        if (!presents) pthread_cond_broadcast( &presents_done );
+        pthread_cond_broadcast( &presents_done );  /* only drawables of ended threads may be left */
         return;
     }
 }
@@ -233,6 +233,7 @@ void iosdrv_wait_presents(void)
             presents = present->next;
             free( present );
         }
+        pthread_cond_broadcast( &presents_done );  /* another thread may wait as well */
     }
 }
 
