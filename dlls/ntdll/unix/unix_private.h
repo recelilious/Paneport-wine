@@ -12,6 +12,7 @@
  * Changed for Paneport on 2026-12-18: counts the flushes of the instruction cache that NtFlushInstructionCache made and the bytes that they covered.
  * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
  * Changed for Paneport on 2026-12-22 and 2026-12-23: declares the record of a Windows process, which holds what upstream keeps in globals for the one process, points each thread's data and TEB at it, counts the locks that a thread holds, declares the start and the end of the processes of single-process mode, and declares the room that the JIT code pool keeps for the generated code of each.
+ * Changed for Paneport on 2026-12-22: declares the window of a 32-bit process of wow64_window.c, and includes wine/wow64window.h.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch, and paneport_set_thread_class.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_paneport_take_steam_token.
  * Changed for Paneport on 2026-12-23: declares the call of the test harness's programs, which no build for iOS has.
@@ -41,6 +42,7 @@
 #endif
 #include "unixlib.h"
 #include "wine/unixlib.h"
+#include "wine/wow64window.h"
 #include "wine/server.h"
 #include "wine/list.h"
 #include "wine/debug.h"
@@ -201,6 +203,8 @@ struct ntdll_process
     /* virtual.c, protected by virtual_mutex */
     void        *space_start;           /* the lowest address that it allocates memory at */
     ULONG_PTR    wow_limit;             /* the end of a 32-bit program's addresses, 0 for others */
+    ULONG_PTR    wow_base;              /* the host address of its window, 0 without one (wow64_window.c) */
+    ULONG64      wow_reservation;       /* the window's handle in the host's table, in single-process mode */
     BOOL         force_exec;            /* whether to force PROT_EXEC on all PROT_READ mmaps */
     BOOL         write_exceptions;      /* raise exception on writes to executable memory */
     void        *teb_memory;            /* the block that the next TEB comes from */
@@ -226,6 +230,8 @@ struct ntdll_process
                                          * it started and that is no helper, or 0 */
     int          std_fds[3];            /* the launch's standard handles until they are wrapped */
     char        *program_path;          /* the launch's program, as a Windows path */
+    char        *working_path;          /* the folder that it starts in, as a Windows path with a final
+                                         * backslash, or NULL for the program's folder */
     struct thread_data *start_data;     /* of its first thread, until that has its thread data */
     LONG         live_threads;          /* its threads that have not entered pthread_exit_wrapper */
     pthread_mutex_t threads_mutex;
@@ -372,6 +378,7 @@ static inline struct ntdll_process *get_process(void)
 #define fd_cache_mutex                  (get_process()->fd_mutex)
 #define inproc_device_fd                (get_process()->inproc_fd)
 #define user_space_wow_limit            (get_process()->wow_limit)
+#define user_space_wow_base             (get_process()->wow_base)
 
 static inline BOOL is_wow64(void)
 {
@@ -383,6 +390,18 @@ static inline BOOL is_arm64ec(void)
 {
     return (current_machine == IMAGE_FILE_MACHINE_ARM64 &&
             main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
+}
+
+/* whether an address lies in the window of the current process (wow64_window.c) */
+static inline BOOL is_wow64_window_ptr( const void *ptr )
+{
+#ifdef _WIN64
+    const ULONG_PTR window = user_space_wow_base;
+
+    return window && (ULONG_PTR)ptr - window < limit_4g;
+#else
+    return FALSE;
+#endif
 }
 
 /* thread private data, stored in NtCurrentTeb()->GdiTebBatch */
@@ -556,6 +575,9 @@ extern void paneport_log_counters(void);
 extern BOOL paneport_has_server(void);
 extern BOOL paneport_connect_server( int fd, unsigned int client, unsigned int role );
 extern BOOL paneport_terminate_process( unsigned int client, unsigned int exit_code );
+extern void paneport_window_log( BOOL error, const char *format, ... ) __attribute__((format(printf,2,3)));
+extern BOOL paneport_add_guest_reservation( ULONG_PTR base, ULONG_PTR size, ULONG64 *handle );
+extern void paneport_remove_guest_reservation( ULONG64 handle );
 extern void paneport_init_thread( struct thread_data *data, int unix_tid );
 extern void paneport_exit_thread( struct thread_data *data );
 extern void paneport_set_thread_class( int base_priority );
@@ -755,6 +777,11 @@ extern BOOL virtual_reap_process( struct ntdll_process *process, unsigned int ma
 extern NTSTATUS virtual_clear_tls_index( ULONG index );
 extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
                                             SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page );
+extern ULONG_PTR virtual_take_window( ULONG_PTR size, ULONG_PTR guard );
+extern NTSTATUS wow64_window_reserve(void);
+extern void wow64_window_drop( struct ntdll_process *process );
+extern BOOL wow64_window_translate( void **base, ULONG_PTR *limit_low, ULONG_PTR *limit_high );
+extern void wow64_window_map_shared_data(void);
 extern void virtual_map_user_shared_data(void);
 extern void virtual_init_user_shared_data(void);
 extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );

@@ -1,5 +1,8 @@
 /*
  * Copyright 2019 Hans Leidekker for CodeWeavers
+ * Changed for Paneport on 2026-12-22: leaves out the Mac's trust settings in the iOS build, which has no such interface.
+ * Changed for Paneport on 2026-12-22: asks the host whether it trusts a chain.
+ * Changed for Paneport on 2026-12-23: gives every process of a session all certificates of the host.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -30,6 +33,7 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <Security/Security.h>
 #endif
 #ifdef SONAME_LIBGNUTLS
@@ -44,6 +48,7 @@
 #include "bcrypt.h"
 #include "crypt32_private.h"
 #include "wine/debug.h"
+#include "wine/unix_process.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(crypt);
 
@@ -705,7 +710,47 @@ struct root_cert
     BYTE        data[1];
 };
 
-static struct list root_cert_list = LIST_INIT(root_cert_list);
+/* What a process has here, in its record (wine/unix_process.h). Each process reads the host's
+ * certificates for itself, and rootstore.c lets one thread of the session do so at a time. */
+struct crypt32_process
+{
+    struct list root_certs;         /* those that the process has not taken yet */
+    BOOL        root_certs_loaded;
+};
+
+static struct crypt32_process *get_crypt32_process(void)
+{
+    return get_unix_process()->libs[UNIX_PROCESS_CRYPT32];
+}
+
+#define root_cert_list (get_crypt32_process()->root_certs)
+
+DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *process )
+{
+    struct crypt32_process *state;
+
+    if (!(state = calloc( 1, sizeof(*state) ))) return STATUS_NO_MEMORY;
+    list_init( &state->root_certs );
+    process->libs[UNIX_PROCESS_CRYPT32] = state;
+    return STATUS_SUCCESS;
+}
+
+/***********************************************************************
+ *           __wine_unix_process_reap
+ *
+ * A process that ended while it read the certificates leaves the rest of them.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *process, enum unix_process_reap step )
+{
+    struct crypt32_process *state = process->libs[UNIX_PROCESS_CRYPT32];
+    struct root_cert *cert, *next;
+
+    if (!state || step != UNIX_PROCESS_REAP_FREE) return 1;
+    LIST_FOR_EACH_ENTRY_SAFE( cert, next, &state->root_certs, struct root_cert, entry ) free( cert );
+    process->libs[UNIX_PROCESS_CRYPT32] = NULL;
+    free( state );
+    return 1;
+}
 
 static BYTE *add_cert( SIZE_T size )
 {
@@ -958,7 +1003,7 @@ static void load_root_certs(void)
 {
     unsigned int i;
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     const SecTrustSettingsDomain domains[] = {
         kSecTrustSettingsDomainSystem,
         kSecTrustSettingsDomainAdmin,
@@ -989,6 +1034,9 @@ static void load_root_certs(void)
             CFRelease(certs);
         }
     }
+#elif defined(__APPLE__)
+    /* iOS gives an app no list of the certificates that it trusts, and the files below are those of
+     * other systems, so the root store holds only the certificates of rootstore.c and of the registry. */
 #endif
 
     for (i = 0; i < ARRAY_SIZE(CRYPT_knownLocations) && list_empty(&root_cert_list); i++)
@@ -998,12 +1046,12 @@ static void load_root_certs(void)
 static NTSTATUS enum_root_certs( void *args )
 {
     struct enum_root_certs_params *params = args;
-    static BOOL loaded;
+    struct crypt32_process *process = get_crypt32_process();
     struct list *ptr;
     struct root_cert *cert;
 
-    if (!loaded) load_root_certs();
-    loaded = TRUE;
+    if (!process->root_certs_loaded) load_root_certs();
+    process->root_certs_loaded = TRUE;
 
     if (!(ptr = list_head( &root_cert_list ))) return STATUS_NO_MORE_ENTRIES;
     cert = LIST_ENTRY( ptr, struct root_cert, entry );
@@ -1017,6 +1065,70 @@ static NTSTATUS enum_root_certs( void *args )
     return STATUS_SUCCESS;
 }
 
+/* Asks the host whether it trusts a chain and returns the root that it ends in. The network stays out of it. */
+static NTSTATUS find_host_root( void *args )
+{
+#ifdef __APPLE__
+    /* from 1601, where a FILETIME begins, to 2001, where a CFAbsoluteTime does */
+    static const double secs_1601_to_2001 = 146097.0 * 86400;
+    const struct find_host_root_params *params = args;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    CFMutableArrayRef certs;
+    CFArrayRef chain = NULL;
+    CFDataRef data = NULL;
+    CFDateRef date = NULL;
+    SecPolicyRef policy = NULL;
+    SecTrustRef trust = NULL;
+    const BYTE *ptr = params->certs;
+    DWORD i;
+
+    if (!(certs = CFArrayCreateMutable( NULL, 0, &kCFTypeArrayCallBacks ))) return STATUS_NO_MEMORY;
+    for (i = 0; i < params->count; ptr += params->sizes[i++])
+    {
+        CFDataRef der = CFDataCreate( NULL, ptr, params->sizes[i] );
+        SecCertificateRef cert = der ? SecCertificateCreateWithData( NULL, der ) : NULL;
+
+        if (cert) CFArrayAppendValue( certs, cert );
+        if (cert) CFRelease( cert );
+        if (der) CFRelease( der );
+        if (!cert)
+        {
+            TRACE( "the host cannot read certificate %u\n", (unsigned int)i );
+            goto done;
+        }
+    }
+
+    if (!(policy = SecPolicyCreateBasicX509())) goto done;
+    if (SecTrustCreateWithCertificates( certs, policy, &trust )) goto done;
+    if (SecTrustSetNetworkFetchAllowed( trust, false )) goto done;
+    if (!(date = CFDateCreate( NULL, params->time / 10000000.0 - secs_1601_to_2001 ))) goto done;
+    if (SecTrustSetVerifyDate( trust, date )) goto done;
+    if (!SecTrustEvaluateWithError( trust, NULL )) goto done;
+
+    if (!(chain = SecTrustCopyCertificateChain( trust )) || !CFArrayGetCount( chain )) goto done;
+    if (!(data = SecCertificateCopyData( (SecCertificateRef)CFArrayGetValueAtIndex( chain, CFArrayGetCount( chain ) - 1 ))))
+        goto done;
+    *params->needed = CFDataGetLength( data );
+    if (*params->needed > params->size) status = STATUS_BUFFER_TOO_SMALL;
+    else
+    {
+        memcpy( params->root, CFDataGetBytePtr( data ), *params->needed );
+        status = STATUS_SUCCESS;
+    }
+
+done:
+    if (data) CFRelease( data );
+    if (chain) CFRelease( chain );
+    if (date) CFRelease( date );
+    if (trust) CFRelease( trust );
+    if (policy) CFRelease( policy );
+    CFRelease( certs );
+    return status;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     process_attach,
@@ -1027,6 +1139,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     close_cert_store,
     enum_root_certs,
     export_cert_store,
+    find_host_root,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
@@ -1150,6 +1263,33 @@ static NTSTATUS wow64_export_cert_store( void *args )
     return export_cert_store( &params );
 }
 
+static NTSTATUS wow64_find_host_root( void *args )
+{
+    struct
+    {
+        ULONGLONG time;
+        PTR32     certs;
+        PTR32     sizes;
+        DWORD     count;
+        PTR32     root;
+        DWORD     size;
+        PTR32     needed;
+    } const *params32 = args;
+
+    struct find_host_root_params params =
+    {
+        params32->time,
+        ULongToPtr( params32->certs ),
+        ULongToPtr( params32->sizes ),
+        params32->count,
+        ULongToPtr( params32->root ),
+        params32->size,
+        ULongToPtr( params32->needed )
+    };
+
+    return find_host_root( &params );
+}
+
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 {
     process_attach,
@@ -1160,6 +1300,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     close_cert_store,
     wow64_enum_root_certs,
     wow64_export_cert_store,
+    wow64_find_host_root,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );

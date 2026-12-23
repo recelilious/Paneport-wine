@@ -4,6 +4,7 @@
  * Copyright 2003, 2006, 2011 Juan Lang
  * Copyright 2007 TransGaming Technologies Inc.
  * Copyright 2021 Huw Davies
+ * Changed for Paneport on 2026-12-22: skips interfaces without an address, and frees the scopes of the addresses.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -238,7 +239,7 @@ struct ipv6_addr_scope *get_ipv6_addr_scope_table( unsigned int *size )
             struct sockaddr_in6 *sin6;
             struct ipv6_addr_scope *entry;
 
-            if (cur->ifa_addr->sa_family != AF_INET6) continue;
+            if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET6) continue;
 
             if (++num > table_size)
             {
@@ -386,6 +387,7 @@ static NTSTATUS tcp_conns_enumerate_all( UINT filter, struct nsi_tcp_conn_key *k
     }
 
     free( connections );
+    free( addr_scopes );
     return STATUS_SUCCESS;
 }
 

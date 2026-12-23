@@ -2,6 +2,7 @@
  * WoW64 file functions
  *
  * Copyright 2021 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: converts the pointers in the segments of NtReadFileScatter and NtWriteFileGather.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -686,6 +687,21 @@ NTSTATUS WINAPI wow64_NtReadFile( UINT *args )
 }
 
 
+/* The segments have the same layout in 32 and 64 bits, one for each page, but their 64-bit fields
+ * hold pointers of the 32-bit process. Those are host pointers already when it has no window. */
+static FILE_SEGMENT_ELEMENT *segments_32to64( FILE_SEGMENT_ELEMENT *segments32, ULONG len )
+{
+    const ULONG count = len / 0x1000 + !!(len % 0x1000);
+    FILE_SEGMENT_ELEMENT *segments;
+    ULONG i;
+
+    if (!wow64_window_base() || !segments32) return segments32;
+    segments = Wow64AllocateTemp( count * sizeof(*segments) );
+    for (i = 0; i < count; i++) segments[i].Buffer = ULongToPtr( segments32[i].Alignment );
+    return segments;
+}
+
+
 /**********************************************************************
  *           wow64_NtReadFileScatter
  */
@@ -705,7 +721,8 @@ NTSTATUS WINAPI wow64_NtReadFileScatter( UINT *args )
     NTSTATUS status;
 
     status = NtReadFileScatter( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
-                                iosb_32to64( &io, io32 ), segments, len, offset, key );
+                                iosb_32to64( &io, io32 ), segments_32to64( segments, len ),
+                                len, offset, key );
     put_iosb( io32, &io );
     return status;
 }
@@ -951,7 +968,8 @@ NTSTATUS WINAPI wow64_NtWriteFileGather( UINT *args )
     NTSTATUS status;
 
     status = NtWriteFileGather( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
-                                iosb_32to64( &io, io32 ), segments, len, offset, key );
+                                iosb_32to64( &io, io32 ), segments_32to64( segments, len ),
+                                len, offset, key );
     put_iosb( io32, &io );
     return status;
 }

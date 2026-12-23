@@ -4,6 +4,7 @@
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, never sends SIGKILL, reports the end of each process to the host, and terminates processes for the host.
  * Changed for Paneport on 2026-12-22: names a process that the host ends by the number that ntdll gave it, since the process may not have learned its id yet, and ends the server at once when it is told to stop and no process runs.
+ * Changed for Paneport on 2026-12-23: moves the address that a 32-bit program gives for another process's memory into that process's window.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1194,6 +1195,32 @@ void enum_processes( int (*cb)(struct process*, void*), void *user )
     }
 }
 
+/* get the host address of address 0 of a 32-bit process that has a window (wine/wow64window.h), in
+ * which its 64-bit PEB lies too, or 0 for a process whose addresses are the host's */
+static client_ptr_t get_process_window( struct process *process )
+{
+    return is_wow64_process( process ) ? process->peb & ~(client_ptr_t)0xffffffff : 0;
+}
+
+/* get an address or a limit in another process as the program of the current thread gave it. That of
+ * a 32-bit program comes here as an address of its own window, like every pointer that it passes.
+ * Only for a 64-bit target in a Unix process of its own it stays, since that may have memory there. */
+client_ptr_t get_program_address( struct process *process, client_ptr_t addr )
+{
+    client_ptr_t window = get_process_window( current->process );
+
+    if (!window || (addr & ~(client_ptr_t)0xffffffff) != window) return addr;
+    if (!paneport_mode && !get_process_window( process )) return addr;
+    return addr - window;
+}
+
+/* get the host address of an address in another process that the program of the current thread gave */
+client_ptr_t get_process_address( struct process *process, client_ptr_t addr )
+{
+    addr = get_program_address( process, addr );
+    return addr && addr <= 0xffffffff ? get_process_window( process ) + addr : addr;
+}
+
 /* set the debugged flag in the process PEB */
 int set_process_debug_flag( struct process *process, int flag )
 {
@@ -1847,7 +1874,7 @@ DECL_HANDLER(read_process_memory)
         char *buffer = mem_alloc( len );
         if (buffer)
         {
-            if (read_process_memory( process, req->addr, len, buffer ))
+            if (read_process_memory( process, get_process_address( process, req->addr ), len, buffer ))
                 set_reply_data_ptr( buffer, len );
             else
                 free( buffer );
@@ -1865,7 +1892,8 @@ DECL_HANDLER(write_process_memory)
     {
         data_size_t len = get_req_data_size();
         reply->written = 0;
-        if (len) write_process_memory( process, req->addr, len, get_req_data(), &reply->written );
+        if (len) write_process_memory( process, get_process_address( process, req->addr ), len,
+                                       get_req_data(), &reply->written );
         release_object( process );
     }
 }

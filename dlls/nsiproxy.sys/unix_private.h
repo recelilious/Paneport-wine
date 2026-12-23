@@ -2,6 +2,7 @@
  * nsiproxy.sys unixlib private header
  *
  * Copyright 2021 Huw Davies
+ * Changed for Paneport on 2026-12-23: the name of an interface is copied to the caller, since an entry can go away.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -57,7 +58,7 @@ static inline NTSTATUS nsi_enumerate_all( UINT unk, UINT unk2, const NPI_MODULEI
     return status;
 }
 
-BOOL convert_luid_to_unix_name( const NET_LUID *luid, const char **unix_name );
+BOOL convert_luid_to_unix_name( const NET_LUID *luid, char *unix_name, UINT size );
 BOOL convert_unix_name_to_luid( const char *unix_name, NET_LUID *luid );
 
 static inline BOOL convert_luid_to_index( const NET_LUID *luid, UINT *index )

@@ -3,6 +3,7 @@
  *
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: leaves the priority of a Unix thread alone once its thread is gone, and in single-process mode keeps the class of service that the host or ntdll gave it and looks up no thread by the id of a Unix process, which all of them share.
+ * Changed for Paneport on 2026-12-23: moves the addresses that a 32-bit program gives for another process's memory into that process's window.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2137,6 +2138,60 @@ invalid_param:
     set_error( STATUS_INVALID_PARAMETER );
 }
 
+/* give a call on the memory of another process the addresses of that process. A limit stays as the
+ * program gave it, because the memory manager of a 32-bit process takes it so. The start address
+ * and the argument of a new thread stay too: a 32-bit process only uses the low half of them. */
+static void set_call_addresses( struct process *process, union apc_call *call )
+{
+    client_ptr_t *addr, *limit_low = NULL, *limit_high = NULL;
+
+    switch (call->type)
+    {
+    case APC_VIRTUAL_ALLOC:
+        addr = &call->virtual_alloc.addr;
+        break;
+    case APC_VIRTUAL_ALLOC_EX:
+        addr = &call->virtual_alloc_ex.addr;
+        limit_low = &call->virtual_alloc_ex.limit_low;
+        limit_high = &call->virtual_alloc_ex.limit_high;
+        break;
+    case APC_VIRTUAL_FREE:
+        addr = &call->virtual_free.addr;
+        break;
+    case APC_VIRTUAL_QUERY:
+        addr = &call->virtual_query.addr;
+        break;
+    case APC_VIRTUAL_PROTECT:
+        addr = &call->virtual_protect.addr;
+        break;
+    case APC_VIRTUAL_FLUSH:
+        addr = &call->virtual_flush.addr;
+        break;
+    case APC_VIRTUAL_LOCK:
+        addr = &call->virtual_lock.addr;
+        break;
+    case APC_VIRTUAL_UNLOCK:
+        addr = &call->virtual_unlock.addr;
+        break;
+    case APC_MAP_VIEW:
+        addr = &call->map_view.addr;
+        break;
+    case APC_MAP_VIEW_EX:
+        addr = &call->map_view_ex.addr;
+        limit_low = &call->map_view_ex.limit_low;
+        limit_high = &call->map_view_ex.limit_high;
+        break;
+    case APC_UNMAP_VIEW:
+        addr = &call->unmap_view.addr;
+        break;
+    default:
+        return;
+    }
+    *addr = get_process_address( process, *addr );
+    if (limit_low) *limit_low = get_program_address( process, *limit_low );
+    if (limit_high) *limit_high = get_program_address( process, *limit_high );
+}
+
 /* queue an APC for a thread or process */
 DECL_HANDLER(queue_apc)
 {
@@ -2240,6 +2295,7 @@ DECL_HANDLER(queue_apc)
             obj_handle_t handle = alloc_handle( current->process, apc, SYNCHRONIZE, 0 );
             if (handle)
             {
+                set_call_addresses( process, &apc->call );
                 if (queue_apc( process, NULL, apc ))
                 {
                     apc->caller = (struct thread *)grab_object( current );

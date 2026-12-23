@@ -8,6 +8,7 @@
  * Copyright 1998 Ulrich Weigand
  * Copyright 1999 Ove Kåven
  * Copyright 2011, 2012, 2013 Ken Thomases for CodeWeavers Inc.
+ * Changed for Paneport on 2026-12-22: widens a keyboard layout as a handle, which is not an address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -501,7 +502,7 @@ static void update_layout_list(void)
 
             CFStringRef type = CFDictionaryGetValue(dict, macdrv_input_source_type_key);
             LANGID lang = get_lcid(CFDictionaryGetValue(dict, macdrv_input_source_lang_key));
-            HKL lang_hkl = UlongToPtr(MAKELONG(lang, lang));
+            HKL lang_hkl = UlongToHandle(MAKELONG(lang, lang));
             UINT index = 0;
 
             LIST_FOR_EACH_ENTRY_REV(layout, &layout_list, struct layout, entry)

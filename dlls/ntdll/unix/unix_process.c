@@ -472,6 +472,7 @@ static void free_process( struct ntdll_process *process )
     virtual_retire_process( process );  /* it may never have started */
     free( process->start_data );
     free( process->program_path );
+    free( process->working_path );
     free( process->argv );
     free( process->wargv );
     mutex_lock( &process_slots_mutex );
@@ -1440,22 +1441,23 @@ void paneport_start_failed( struct thread_data *start )
 /***********************************************************************
  *           paneport_initial_directory
  *
- * The process's first current folder, as an NT path with a final backslash: its program's
- * folder, as a launcher would choose it.
+ * The process's first current folder, as an NT path with a final backslash: the one that the
+ * launch names, or its program's folder, as a launcher would choose it.
  */
 WCHAR *paneport_initial_directory(void)
 {
-    const char *end, *program_path = get_process()->program_path;
+    const struct ntdll_process *process = get_process();
+    const char *end, *path = process->working_path ? process->working_path : process->program_path;
     WCHAR *ret;
     size_t len;
     DWORD count;
 
-    if (!program_path || !(end = strrchr( program_path, '\\' ))) return NULL;
-    len = end - program_path + 1;
+    if (!path || !(end = strrchr( path, '\\' ))) return NULL;
+    len = end - path + 1;
     if (!(ret = malloc( (len + 5) * sizeof(WCHAR) ))) return NULL;
     ascii_to_unicode( ret, "\\??\\", 4 );
     /* a character of more than one byte gives one WCHAR, or two, but never more than its bytes */
-    count = ntdll_umbstowcs( program_path, len, ret + 4, len );
+    count = ntdll_umbstowcs( path, len, ret + 4, len );
     ret[count + 4] = 0;
     return ret;
 }
@@ -1540,6 +1542,70 @@ static char *make_program_path( const struct ntdll_process *process, const struc
     if (!set_program_drive( process, launch->program_folder )) return NULL;
     if (!(ret = malloc( strlen( launch->program ) + 4 ))) return NULL;
     sprintf( ret, "%c:\\%s", PANEPORT_PROGRAM_DRIVE - 'a' + 'A', launch->program );
+    for (p = ret; *p; p++) if (*p == '/') *p = '\\';
+    return ret;
+}
+
+
+/***********************************************************************
+ *           get_working_folder
+ *
+ * The folder of a launch that the program starts in, or NULL when the launch names none or comes
+ * from a host that does not know the member.
+ */
+static const char *get_working_folder( const struct wine_paneport_launch *launch )
+{
+    if (launch->struct_size < WINE_PANEPORT_LAUNCH_SIZE_V6) return NULL;
+    return launch->working_folder;
+}
+
+
+/***********************************************************************
+ *           check_working_folder
+ *
+ * Whether a program can start in the folder: it lies below the drive of the launch, by names that
+ * need no resolving, and it fits into the current folder of Windows, MAX_PATH WCHARs with the
+ * drive, the final backslash and the final null.
+ */
+static BOOL check_working_folder( const char *folder )
+{
+    const char *p, *name = folder;
+    size_t count = 0;
+
+    if (!strcmp( folder, "." )) return TRUE;
+    for (p = folder; ; p++)
+    {
+        if (!*p || *p == '/' || *p == '\\')
+        {
+            if (p == name || (p == name + 1 && name[0] == '.') ||
+                (p == name + 2 && name[0] == '.' && name[1] == '.'))
+                return FALSE;
+            if (!*p) break;
+            name = p + 1;
+        }
+        if (*p == ':') return FALSE;
+        /* a character of UTF-8 starts with one byte that is no continuation, and one of four
+         * bytes takes two WCHARs */
+        if ((*p & 0xc0) != 0x80) count += (*p & 0xf8) == 0xf0 ? 2 : 1;
+    }
+    return count <= MAX_PATH - 5;
+}
+
+
+/***********************************************************************
+ *           make_working_path
+ *
+ * The folder that the program starts in as a Windows path with a final backslash.
+ */
+static char *make_working_path( const char *folder )
+{
+    char *ret, *p;
+
+    if (!(ret = malloc( strlen( folder ) + 5 ))) return NULL;
+    sprintf( ret, "%c:\\", PANEPORT_PROGRAM_DRIVE - 'a' + 'A' );
+    if (!strcmp( folder, "." )) return ret;
+    strcat( ret, folder );
+    strcat( ret, "\\" );
     for (p = ret; *p; p++) if (*p == '/') *p = '\\';
     return ret;
 }
@@ -1851,8 +1917,9 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
     unsigned int role = WINE_PANEPORT_ROLE_TITLE;
     struct ntdll_process *process;
     struct thread_data *data;
+    const char *folder;
 
-    if (!launch || launch->struct_size < WINE_PANEPORT_LAUNCH_SIZE_V1 || !launch->process ||
+    if (!launch || launch->struct_size < WINE_PANEPORT_LAUNCH_SIZE_V5 || !launch->process ||
         !launch->program || !launch->program[0] ||
         (launch->program_folder && launch->program_folder[0] != '/'))
         return PP_WINE_E_INVALID_ARGUMENT;
@@ -1861,6 +1928,9 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
         if (launch->kind > WINE_PANEPORT_PROGRAM_DOCK_HOST) return PP_WINE_E_INVALID_ARGUMENT;
         if (launch->kind == WINE_PANEPORT_PROGRAM_DOCK_HOST) role = WINE_PANEPORT_ROLE_DOCK_HOST;
     }
+    if ((folder = get_working_folder( launch )) &&
+        (!launch->program_folder || !check_working_folder( folder )))
+        return PP_WINE_E_INVALID_ARGUMENT;
     if (!paneport_has_server()) return PP_WINE_E_SYSTEM;
     if (is_refused_launch( launch ))
     {
@@ -1874,6 +1944,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
         (process->std_fds[1] = duplicate_std_fd( launch->stdout_fd, O_WRONLY )) == -1 ||
         (process->std_fds[2] = duplicate_std_fd( launch->stderr_fd, O_WRONLY )) == -1 ||
         !(process->program_path = make_program_path( process, launch )) ||
+        (folder && !(process->working_path = make_working_path( folder ))) ||
         !(process->argv = make_argv( process->program_path, launch->arguments, &process->argc )) ||
         !(data = alloc_start_data( process )) ||
         !admit_process( process ) ||

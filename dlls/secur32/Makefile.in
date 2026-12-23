@@ -1,8 +1,10 @@
+# Changed for Paneport on 2026-12-22: builds the Secure Transport back end.
 MODULE    = secur32.dll
 IMPORTLIB = secur32
 UNIXLIB   = secur32.so
 IMPORTS   = advapi32
 DELAYIMPORTS = crypt32 ncrypt rpcrt4
+UNIX_LIBS    = $(SECURITY_LIBS)
 UNIX_CFLAGS  = $(GNUTLS_CFLAGS)
 
 SOURCES = \
@@ -11,6 +13,7 @@ SOURCES = \
 	negotiate.c \
 	schannel.c \
 	schannel_gnutls.c \
+	schannel_macosx.c \
 	secur32.c \
 	thunks.c \
 	wrapper.c

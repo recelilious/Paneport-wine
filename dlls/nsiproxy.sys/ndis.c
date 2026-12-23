@@ -3,6 +3,8 @@
  *
  * Copyright 2003, 2006, 2011 Juan Lang
  * Copyright 2021 Huw Davies
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: builds without the routing headers that the iPhoneOS SDK lacks, frees the interface messages at their start, and forgets the interfaces that went away.
+ * Changed for Paneport on 2026-12-23: counts the lock of the interfaces, which the processes of a session share.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -85,7 +87,9 @@
 #include "wine/list.h"
 #include "wine/debug.h"
 #include "wine/unixlib.h"
+#include "wine/unix_process.h"
 
+#include "route_ios.h"
 #include "unix_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(nsi);
@@ -307,6 +311,24 @@ static struct if_entry *add_entry( UINT index, char *name )
     return entry;
 }
 
+/* Take out the interfaces that went away. A new one can get the index or the name of an old one. */
+static void remove_old_entries( const struct if_nameindex *indices )
+{
+    struct if_entry *entry, *next;
+    const struct if_nameindex *current;
+
+    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &if_list, struct if_entry, entry )
+    {
+        for (current = indices; current->if_index; current++)
+            if (current->if_index == entry->if_index && !strcmp( current->if_name, entry->if_unix_name )) break;
+        if (current->if_index) continue;
+
+        list_remove( &entry->entry );
+        free( entry->if_name );
+        free( entry );
+    }
+}
+
 static unsigned int update_if_table( void )
 {
     struct if_nameindex *indices, *entry;
@@ -318,6 +340,8 @@ static unsigned int update_if_table( void )
         ERR( "if_nameindex failed, errno %d.\n", errno );
         return 0;
     }
+
+    remove_old_entries( indices );
 
     for (entry = indices; entry->if_index; entry++)
     {
@@ -424,7 +448,7 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
     {
         int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_IFLIST, entry->if_index };
         size_t needed;
-        char *buf = NULL, *end;
+        char *buf = NULL, *next, *end;
         struct if_msghdr *ifm;
         struct if_data ifdata;
 
@@ -432,9 +456,9 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
         buf = malloc( needed );
         if (!buf) goto done;
         if (sysctl( mib, ARRAY_SIZE(mib), buf, &needed, NULL, 0 ) == -1) goto done;
-        for (end = buf + needed; buf < end; buf += ifm->ifm_msglen)
+        for (next = buf, end = buf + needed; next < end; next += ifm->ifm_msglen)
         {
-            ifm = (struct if_msghdr *) buf;
+            ifm = (struct if_msghdr *)next;
             if (ifm->ifm_type == RTM_IFINFO)
             {
                 ifdata = ifm->ifm_data;
@@ -506,7 +530,7 @@ static NTSTATUS ifinfo_enumerate_all( void *key_data, UINT key_size, void *rw_da
     TRACE( "%p %d %p %d %p %d %p %d %p\n", key_data, key_size, rw_data, rw_size,
            dynamic_data, dynamic_size, static_data, static_size, count );
 
-    pthread_mutex_lock( &if_list_lock );
+    unix_mutex_lock( &if_list_lock );
 
     update_if_table();
 
@@ -523,7 +547,7 @@ static NTSTATUS ifinfo_enumerate_all( void *key_data, UINT key_size, void *rw_da
         num++;
     }
 
-    pthread_mutex_unlock( &if_list_lock );
+    unix_mutex_unlock( &if_list_lock );
 
     if (!want_data || num <= *count) *count = num;
     else status = STATUS_BUFFER_OVERFLOW;
@@ -541,7 +565,7 @@ static NTSTATUS ifinfo_get_all_parameters( const void *key, UINT key_size, void 
     TRACE( "%p %d %p %d %p %d %p %d\n", key, key_size, rw_data, rw_size,
            dynamic_data, dynamic_size, static_data, static_size );
 
-    pthread_mutex_lock( &if_list_lock );
+    unix_mutex_lock( &if_list_lock );
 
     if (!(entry = find_entry_from_luid( (const NET_LUID *)key )))
     {
@@ -554,7 +578,7 @@ static NTSTATUS ifinfo_get_all_parameters( const void *key, UINT key_size, void 
         status = STATUS_SUCCESS;
     }
 
-    pthread_mutex_unlock( &if_list_lock );
+    unix_mutex_unlock( &if_list_lock );
 
     return status;
 }
@@ -605,7 +629,7 @@ static NTSTATUS ifinfo_get_parameter( const void *key, UINT key_size, UINT param
 
     TRACE( "%p %d %d %p %d %d\n", key, key_size, param_type, data, data_size, data_offset );
 
-    pthread_mutex_lock( &if_list_lock );
+    unix_mutex_lock( &if_list_lock );
 
     if (!(entry = find_entry_from_luid( (const NET_LUID *)key )))
     {
@@ -625,7 +649,7 @@ static NTSTATUS ifinfo_get_parameter( const void *key, UINT key_size, UINT param
         }
     }
 
-    pthread_mutex_unlock( &if_list_lock );
+    unix_mutex_unlock( &if_list_lock );
 
     return status;
 }
@@ -641,7 +665,7 @@ static NTSTATUS index_luid_get_parameter( const void *key, UINT key_size, UINT p
     if (param_type != NSI_PARAM_TYPE_STATIC || data_size != sizeof(NET_LUID) || data_offset != 0)
         return STATUS_INVALID_PARAMETER;
 
-    pthread_mutex_lock( &if_list_lock );
+    unix_mutex_lock( &if_list_lock );
 
     if (!(entry = find_entry_from_index( *(UINT *)key )))
     {
@@ -653,7 +677,7 @@ static NTSTATUS index_luid_get_parameter( const void *key, UINT key_size, UINT p
         *(NET_LUID *)data = entry->if_luid;
         status = STATUS_SUCCESS;
     }
-    pthread_mutex_unlock( &if_list_lock );
+    unix_mutex_unlock( &if_list_lock );
     return status;
 }
 
@@ -663,7 +687,7 @@ BOOL convert_unix_name_to_luid( const char *unix_name, NET_LUID *luid )
     BOOL ret = FALSE;
     int updated = 0;
 
-    pthread_mutex_lock( &if_list_lock );
+    unix_mutex_lock( &if_list_lock );
 
     do
     {
@@ -679,18 +703,18 @@ BOOL convert_unix_name_to_luid( const char *unix_name, NET_LUID *luid )
     } while (!updated++ && update_if_table());
 
 done:
-    pthread_mutex_unlock( &if_list_lock );
+    unix_mutex_unlock( &if_list_lock );
 
     return ret;
 }
 
-BOOL convert_luid_to_unix_name( const NET_LUID *luid, const char **unix_name )
+BOOL convert_luid_to_unix_name( const NET_LUID *luid, char *unix_name, UINT size )
 {
     struct if_entry *entry;
     BOOL ret = FALSE;
     int updated = 0;
 
-    pthread_mutex_lock( &if_list_lock );
+    unix_mutex_lock( &if_list_lock );
 
     do
     {
@@ -698,7 +722,7 @@ BOOL convert_luid_to_unix_name( const NET_LUID *luid, const char **unix_name )
         {
             if (entry->if_luid.Value == luid->Value)
             {
-                *unix_name = entry->if_unix_name;
+                memcpy( unix_name, entry->if_unix_name, min( size, sizeof(entry->if_unix_name) ) );
                 ret = TRUE;
                 goto done;
             }
@@ -706,7 +730,7 @@ BOOL convert_luid_to_unix_name( const NET_LUID *luid, const char **unix_name )
     } while (!updated++ && update_if_table());
 
 done:
-    pthread_mutex_unlock( &if_list_lock );
+    unix_mutex_unlock( &if_list_lock );
 
     return ret;
 }
