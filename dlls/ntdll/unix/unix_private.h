@@ -239,7 +239,9 @@ struct ntdll_process
     struct thread_data *start_data;     /* of its first thread, until that has its thread data */
     LONG         live_threads;          /* its threads that have not entered pthread_exit_wrapper */
     pthread_mutex_t threads_mutex;
-    struct list  threads;               /* its threads that nobody has joined yet */
+    struct list  threads;               /* its threads that nobody has joined yet, or that still ran then */
+    LONG         late_ends;             /* how many threads the system had not ended yet at their join */
+    LONG         late_end_us;           /* how long their joins then waited, in microseconds */
     ULONG64      reaped[UNIX_PROCESS_REAP_FREE + 1]; /* the libraries that have done each step */
     BOOL         end_seen;              /* the reaper has seen the server's report of its end */
     ULONG64      end_time;              /* and when, in milliseconds */
@@ -296,6 +298,7 @@ struct thread_data
     struct held_lock locks[8];      /* Paneport: the first of them */
     int          guest_lock_depth;  /* Paneport: those below the guest code that runs, more than 0 in a callback only */
     unsigned int exit_port;         /* Paneport: Apple's right to the thread, for paneport_join_thread */
+    BOOL         joined;            /* Paneport: pthread_join has returned, but maybe before the thread's end */
     struct list  thread_entry;      /* Paneport: entry in the record's list of threads to join */
     BOOL         left;              /* Paneport: the thread entered pthread_exit_wrapper */
     BOOL         aborted;           /* Paneport: through abort_thread, so no thread of its own joins it */
@@ -585,7 +588,7 @@ extern BOOL paneport_add_guest_reservation( ULONG_PTR base, ULONG_PTR size, ULON
 extern void paneport_remove_guest_reservation( ULONG64 handle );
 extern void paneport_init_thread( struct thread_data *data, int unix_tid );
 extern void paneport_exit_thread( struct thread_data *data );
-extern void paneport_join_thread( struct thread_data *data );
+extern BOOL paneport_join_thread( struct thread_data *data, unsigned int patience );
 extern void paneport_set_thread_class( int base_priority );
 extern void paneport_log_first_thread(void);
 extern struct paneport_save_area *paneport_take_area( struct thread_data *data, ULONG64 *pc, ULONG64 *sp,
@@ -634,7 +637,7 @@ extern WCHAR *paneport_initial_directory(void);
 extern void paneport_process_started(void);
 extern void paneport_add_thread( struct thread_data *data );
 extern void paneport_remove_thread( struct thread_data *data );
-extern BOOL paneport_claim_thread( struct thread_data *data );
+extern void paneport_free_thread( struct thread_data *data );
 extern void paneport_thread_left( struct thread_data *data );
 extern BOOL paneport_wait_for_threads(void);
 extern void paneport_fault_in_call( struct thread_data *data, const EXCEPTION_RECORD *rec, sigset_t *mask );

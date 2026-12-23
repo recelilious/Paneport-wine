@@ -681,7 +681,7 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
     unsigned int i;
 #ifdef __APPLE__
     /* a send right of our own keeps the name from standing for another port while the thread holds
-     * its slot; paneport_exit_thread gives it back */
+     * its slot, and until the thread's end; paneport_join_thread gives it back */
     mach_port_t port = mach_thread_self();
 #endif
 
@@ -758,39 +758,49 @@ void paneport_exit_thread( struct thread_data *data )
 /***********************************************************************
  *           paneport_join_thread
  *
- * Joins a thread that has left, and returns once nothing uses its memory any more.
+ * Joins a thread that has left. Returns FALSE when the system has not ended it after so many
+ * microseconds more: the thread's memory must stay then, and the caller tries again later.
  *
- * A thread ends on the kernel stack in its thread data. For a join, POSIX gives back only the stack
- * that the thread was created with, and the first thread of a process has another one there. On
- * Apple's systems the join of such a thread may return while the thread still runs its last steps.
- * If its memory goes then, it faults, and the system finds no signal stack for the handler either and
- * ends the whole Unix process with SIGILL. The right to the thread turns into a dead name when the
- * system has ended the thread, which runs no code of the Unix process after that.
+ * A thread ends on the kernel stack in its thread data, where its signal stack lies too. On Apple's
+ * systems the join alone does not tell that the thread has run its last step there. If the memory goes
+ * before that, the thread faults, the system finds no signal stack for the handler either, and it ends
+ * the whole Unix process with SIGILL. The right to the thread turns into a dead name once the system
+ * has ended the thread, which may be a moment after the last step. Without the right nothing more can
+ * be learnt, and the join has to do.
  */
-void paneport_join_thread( struct thread_data *data )
+BOOL paneport_join_thread( struct thread_data *data, unsigned int patience )
 {
-    pthread_join( data->pthread_id, NULL );
+    BOOL first = !data->joined;
+
+    if (first) pthread_join( data->pthread_id, NULL );
+    data->joined = TRUE;
 #ifdef __APPLE__
     if (data->exit_port)
     {
-        const unsigned int round = 50, patience = 2000000;  /* in microseconds */
-        mach_port_type_t type;
+        struct ntdll_process *process = data->process;
+        struct timespec start, now;
+        mach_port_type_t type = 0;
         unsigned int waited = 0;
+        kern_return_t ret;
 
-        while (!mach_port_type( mach_task_self(), data->exit_port, &type ) &&
+        clock_gettime( CLOCK_MONOTONIC, &start );
+        while (!(ret = mach_port_type( mach_task_self(), data->exit_port, &type )) &&
                !(type & MACH_PORT_TYPE_DEAD_NAME) && waited < patience)
         {
-            usleep( round );
-            waited += round;
+            usleep( 50 );
+            clock_gettime( CLOCK_MONOTONIC, &now );
+            waited = (now.tv_sec - start.tv_sec) * 1000000 + (now.tv_nsec - start.tv_nsec) / 1000;
         }
-        if (waited)
-            paneport_log( waited < patience ? PP_WINE_LOG_INFO : PP_WINE_LOG_ERROR,
-                          "thread %04x still ran after its join, for %u us or more",
-                          (unsigned int)data->tid, waited );
-        mach_port_deallocate( mach_task_self(), data->exit_port );
+        if (first && (waited || !(type & MACH_PORT_TYPE_DEAD_NAME))) InterlockedIncrement( &process->late_ends );
+        InterlockedExchangeAdd( &process->late_end_us, waited );
+        if (ret) paneport_log( PP_WINE_LOG_ERROR, "the right to thread %04x went before its join: error %d",
+                               (unsigned int)data->tid, ret );
+        else if (!(type & MACH_PORT_TYPE_DEAD_NAME)) return FALSE;
+        else mach_port_deallocate( mach_task_self(), data->exit_port );
         data->exit_port = 0;
     }
 #endif
+    return TRUE;
 }
 
 
