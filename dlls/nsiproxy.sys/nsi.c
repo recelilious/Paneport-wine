@@ -2,7 +2,7 @@
  * nsiproxy.sys
  *
  * Copyright 2021 Huw Davies
- * Changed for Paneport on 2026-12-22: answers nsi.dll inside the process in single-process mode, and leaves out change notifications in the iOS build.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: answers nsi.dll inside the process in single-process mode, and leaves out change notifications in the iOS build.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -437,10 +437,9 @@ static NTSTATUS unix_nsi_in_process_init( void *args )
     return __wine_paneport_get_bridge() ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
 }
 
-static NTSTATUS unix_nsi_in_process_ioctl( void *args )
+static NTSTATUS in_process_ioctl( const struct nsiproxy_in_process_ioctl_params *params, const void *in,
+                                  void *user_out )
 {
-    const struct nsiproxy_in_process_ioctl_params *params = args;
-    const void *in = (const void *)(UINT_PTR)params->in;
     void *out;
     sigset_t blocked, old;
     NTSTATUS status;
@@ -477,9 +476,16 @@ static NTSTATUS unix_nsi_in_process_ioctl( void *args )
     pthread_sigmask( SIG_SETMASK, &old, NULL );
 
     if (status == STATUS_SUCCESS || status == STATUS_BUFFER_OVERFLOW)
-        memcpy( (void *)(UINT_PTR)params->out, out, params->out_size );
+        memcpy( user_out, out, params->out_size );
     free( out );
     return status;
+}
+
+static NTSTATUS unix_nsi_in_process_ioctl( void *args )
+{
+    const struct nsiproxy_in_process_ioctl_params *params = args;
+
+    return in_process_ioctl( params, (const void *)(UINT_PTR)params->in, (void *)(UINT_PTR)params->out );
 }
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
@@ -503,6 +509,14 @@ static NTSTATUS not_supported( void *args )
     return STATUS_NOT_SUPPORTED;
 }
 
+/* wow64.dll does not see the two pointers in the arguments of a 32-bit nsi.dll */
+static NTSTATUS wow64_nsi_in_process_ioctl( void *args )
+{
+    const struct nsiproxy_in_process_ioctl_params *params = args;
+
+    return in_process_ioctl( params, ULongToPtr( params->in ), ULongToPtr( params->out ) );
+}
+
 /* The driver has no 32-bit code; the last two calls are those of a 32-bit nsi.dll. */
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
 {
@@ -513,7 +527,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     not_supported,
     not_supported,
     unix_nsi_in_process_init,
-    unix_nsi_in_process_ioctl,
+    wow64_nsi_in_process_ioctl,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == ARRAYSIZE(__wine_unix_call_funcs) );

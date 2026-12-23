@@ -3,7 +3,7 @@
  *
  * Copyright 2003, 2006, 2011 Juan Lang
  * Copyright 2021 Huw Davies
- * Changed for Paneport on 2026-12-22: builds without the routing headers that the iPhoneOS SDK lacks, fills in every field of a route on Apple's systems, and shows an empty table where the host shows none.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: builds without the routing headers that the iPhoneOS SDK lacks, fills in every field of a route and lists the IPv6 interfaces on Apple's systems, and shows an empty table where the host shows none.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -816,6 +816,23 @@ static NTSTATUS ipv6_ipstats_get_all_parameters( const void *key, UINT key_size,
 #endif
 }
 
+/* The info in the IP interface table entry corresponds to the link local IPv6 address, while the
+ * reported info for the loopback is different on Windows. */
+static BOOL describes_ipv6_interface( const struct sockaddr *addr, const struct ipv6_addr_scope *scopes, UINT size )
+{
+    const IN6_ADDR *in6 = (const IN6_ADDR *)&((const struct sockaddr_in6 *)addr)->sin6_addr;
+#ifdef __linux__
+    UINT scope_id = find_ipv6_addr_scope( in6, scopes, size );
+
+    return scope_id == 0xffffffff || scope_id == 0x1000 /* loopback */ || scope_id == 0x2000 /* link_local */;
+#else
+    /* elsewhere the scope of an address does not tell its kind */
+    static const IN6_ADDR loopback = { .u.Byte[15] = 1 };
+
+    return (in6->u.Byte[0] == 0xfe && (in6->u.Byte[1] & 0xc0) == 0x80) || !memcmp( in6, &loopback, sizeof(loopback) );
+#endif
+}
+
 static NTSTATUS ip_interface_fill( UINT fam, const char *unix_name, void *key_data, UINT key_size,
                                    void *rw_data, UINT rw_size, void *dynamic_data, UINT dynamic_size,
                                    void *static_data, UINT static_size, UINT_PTR *count )
@@ -831,7 +848,7 @@ static NTSTATUS ip_interface_fill( UINT fam, const char *unix_name, void *key_da
     unsigned int addr_scopes_size = 0;
     struct nsi_ip_interface_rw *rw = rw_data;
     struct ifaddrs *addrs, *entry, *entry2;
-    UINT num = 0, scope_id = 0xffffffff;
+    UINT num = 0;
     NET_LUID luid;
 
     if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
@@ -843,15 +860,7 @@ static NTSTATUS ip_interface_fill( UINT fam, const char *unix_name, void *key_da
     {
         if (!entry->ifa_addr || entry->ifa_addr->sa_family != fam) continue;
         if (unix_name && strcmp( entry->ifa_name, unix_name )) continue;
-        if (fam == AF_INET6)
-        {
-            scope_id = find_ipv6_addr_scope( (IN6_ADDR*)&((struct sockaddr_in6 *)entry->ifa_addr)->sin6_addr, addr_scopes,
-                                             addr_scopes_size );
-            /* Info in the IP interface table entry corresponds to link local IPv6 address, while reported info for
-             * loopback is different on Windows. */
-            if (scope_id != 0xffffffff && scope_id != 0x1000 /* loopback */ && scope_id != 0x2000 /* link_local */)
-                continue;
-        }
+        if (fam == AF_INET6 && !describes_ipv6_interface( entry->ifa_addr, addr_scopes, addr_scopes_size )) continue;
         if (!unix_name)
         {
             /* getifaddrs may return multipe entries for the same interface having different IP addresses.
@@ -859,13 +868,8 @@ static NTSTATUS ip_interface_fill( UINT fam, const char *unix_name, void *key_da
             for (entry2 = addrs; entry2 && entry2 != entry; entry2 = entry2->ifa_next)
             {
                 if (!entry2->ifa_addr || entry2->ifa_addr->sa_family != fam) continue;
-                if (fam == AF_INET6)
-                {
-                    scope_id = find_ipv6_addr_scope( (IN6_ADDR*)&((struct sockaddr_in6 *)entry2->ifa_addr)->sin6_addr,
-                                                     addr_scopes, addr_scopes_size );
-                    if (scope_id != 0xffffffff && scope_id != 0x1000 /* loopback */
-                        && scope_id != 0x2000 /* link_local */) continue;
-                }
+                if (fam == AF_INET6 && !describes_ipv6_interface( entry2->ifa_addr, addr_scopes, addr_scopes_size ))
+                    continue;
                 if (!strcmp( entry2->ifa_name, entry->ifa_name ))
                     break;
             }
@@ -909,7 +913,7 @@ static NTSTATUS ip_interface_fill( UINT fam, const char *unix_name, void *key_da
             if (rw)
             {
                 site_prefix_len = 64;
-                if (fam == AF_INET6 && iface_static.type != MIB_IF_TYPE_LOOPBACK)
+                if (fam == AF_INET6 && iface_static.type != MIB_IF_TYPE_LOOPBACK && entry->ifa_netmask)
                 {
                     /* For some reason prefix length reported on ipv4 is 64 for ipv4 addresses on Windows and
                      * prefix len is 64 for loopback device. */
@@ -966,9 +970,9 @@ static NTSTATUS ipv4_interface_get_all_parameters( const void *key, UINT key_siz
                                                    void *dynamic_data, UINT dynamic_size, void *static_data, UINT static_size )
 {
     struct nsi_ip_interface_key *ip_key = (void *)key;
-    const char *unix_name;
+    char unix_name[IFNAMSIZ];
 
-    if (!convert_luid_to_unix_name( &ip_key->luid, &unix_name )) return STATUS_NOT_FOUND;
+    if (!convert_luid_to_unix_name( &ip_key->luid, unix_name, sizeof(unix_name) )) return STATUS_NOT_FOUND;
 
     return ip_interface_fill( AF_INET, unix_name, ip_key, key_size, rw_data, rw_size, dynamic_data, dynamic_size,
                               static_data, static_size, NULL );
@@ -986,9 +990,9 @@ static NTSTATUS ipv6_interface_get_all_parameters( const void *key, UINT key_siz
                                                    void *dynamic_data, UINT dynamic_size, void *static_data, UINT static_size )
 {
     struct nsi_ip_interface_key *ip_key = (void *)key;
-    const char *unix_name;
+    char unix_name[IFNAMSIZ];
 
-    if (!convert_luid_to_unix_name( &ip_key->luid, &unix_name )) return STATUS_NOT_FOUND;
+    if (!convert_luid_to_unix_name( &ip_key->luid, unix_name, sizeof(unix_name) )) return STATUS_NOT_FOUND;
 
     return ip_interface_fill( AF_INET6, unix_name, ip_key, key_size, rw_data, rw_size, dynamic_data, dynamic_size,
                               static_data, static_size, NULL );
@@ -1115,12 +1119,12 @@ static NTSTATUS ip_unicast_get_all_parameters( const void *key, UINT key_size, v
     const struct nsi_ipv6_unicast_key *key6 = key;
     const struct nsi_ipv4_unicast_key *key4 = key;
     struct ifaddrs *addrs, *entry;
-    const char *unix_name;
+    char unix_name[IFNAMSIZ];
 
     TRACE( "%p %d %p %d %p %d %p %d\n", key, key_size, rw_data, rw_size, dynamic_data, dynamic_size,
            static_data, static_size );
 
-    if (!convert_luid_to_unix_name( &key6->luid, &unix_name )) return STATUS_NOT_FOUND;
+    if (!convert_luid_to_unix_name( &key6->luid, unix_name, sizeof(unix_name) )) return STATUS_NOT_FOUND;
 
     if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
 
