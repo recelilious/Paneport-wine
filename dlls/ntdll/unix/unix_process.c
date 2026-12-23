@@ -659,7 +659,9 @@ static char *get_program_folder(void)
             ret = realpath( unix_name, NULL );
         free( nt_name.Buffer );
     }
-    if (!ret) paneport_log( PP_WINE_LOG_ERROR, "the folder of the title's files, %s, was not found", program_folder );
+    /* without the path, which would tell the host's log of the user's folders */
+    if (!ret) paneport_log( PP_WINE_LOG_ERROR, "the folder of the title's files was not found, so its entry "
+                            "names programs by the name of the file alone" );
     free( path );
     free( unix_name );
     free( true_name.Buffer );
@@ -670,13 +672,13 @@ static char *get_program_folder(void)
 /***********************************************************************
  *           is_listed_program
  *
- * Whether a list holds a program, given by its path below the folder with slashes. The names
- * differ from those in the list at most in the case of their letters.
+ * Whether a list holds a program, given by its path below the folder with slashes, or by the name
+ * of its file alone. The names differ from those in the list at most in the case of their letters.
  */
-static BOOL is_listed_program( const char *list, const char *program )
+static BOOL is_listed_program( const char *list, const char *program, BOOL name_only )
 {
     DWORD len = strlen( program ) + 1, list_len, i;
-    WCHAR *name, *listed;
+    WCHAR *name, *listed, *start;
     BOOL ret = FALSE;
 
     if (!list || !*list) return FALSE;
@@ -688,7 +690,8 @@ static BOOL is_listed_program( const char *list, const char *program )
         if (!(listed = malloc( list_len * sizeof(WCHAR) ))) break;
         ntdll_umbstowcs( list, list_len, listed, list_len );
         for (i = 0; listed[i]; i++) if (listed[i] == '\\') listed[i] = '/';
-        ret = !wcsicmp( name, listed );
+        start = name_only ? wcsrchr( listed, '/' ) : NULL;
+        ret = !wcsicmp( name, start ? start + 1 : listed );
         free( listed );
     }
     free( name );
@@ -812,15 +815,19 @@ NTSTATUS paneport_check_program( const UNICODE_STRING *nt_name, const char *unix
     const char *real_name = get_file_name( program ? program : unix_name );
     const char *name = get_file_name( unix_name ), *in_folder = NULL;
     enum refusal refusal = REFUSAL_COUNT;
+    BOOL name_only = program_folder && (!folder || !program);
     size_t len;
 
-    if (folder && program && (len = strlen( folder )) && !strncmp( program, folder, len ) &&
-        program[len] == '/') in_folder = program + len + 1;
+    /* Without the folder, any program of a listed name counts as the listed one: a program that the
+     * title's entry blocks must not run because the folder is wrong. */
+    if (name_only) in_folder = real_name;
+    else if (folder && (len = strlen( folder )) && !strncmp( program, folder, len ) &&
+             program[len] == '/') in_folder = program + len + 1;
 
     /* a link counts under its own name and under that of the file */
     if (is_listed_name( steam_programs, name ) || is_listed_name( steam_programs, real_name ))
         refusal = REFUSED_STEAM;
-    else if (in_folder && is_listed_program( blocked_programs, in_folder ))
+    else if (in_folder && is_listed_program( blocked_programs, in_folder, name_only ))
         refusal = REFUSED_ENTRY;
     else if (is_listed_name( crash_reporters, real_name ))
         refusal = REFUSED_REPORTER;
@@ -828,7 +835,7 @@ NTSTATUS paneport_check_program( const UNICODE_STRING *nt_name, const char *unix
         refusal = REFUSED_WINE;
     else if (role)
     {
-        if ((in_folder && is_listed_program( helper_programs, in_folder )) ||
+        if ((in_folder && is_listed_program( helper_programs, in_folder, name_only )) ||
             is_listed_name( installers, real_name )) *role = WINE_PANEPORT_ROLE_HELPER;
         else *role = WINE_PANEPORT_ROLE_TITLE;
     }
