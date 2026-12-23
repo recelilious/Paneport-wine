@@ -5,6 +5,7 @@
  * Copyright 1997, 1999 Alexandre Julliard
  * Copyright 1999, 2000 Juergen Schmied
  * Copyright 2003 Eric Pouech
+ * Changed for Paneport on 2026-12-23: in single-process mode, waits on an address for most of a long sleep, which the server can interrupt on Apple's systems too.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2416,6 +2417,43 @@ NTSTATUS WINAPI NtYieldExecution(void)
 }
 
 
+/***********************************************************************
+ *           sleep_for
+ *
+ * Sleeps for the time that is left, in microseconds, or for a part of it. Returns whether all of it
+ * is over.
+ *
+ * In single-process mode the server stops or ends a thread by aborting the call in which it waits.
+ * Apple's select goes on all the same, so that the thread left its ended process, or stood still
+ * for a program that suspended it, only once its sleep was over. A wait on an address does end, and
+ * nobody wakes this one. The last part of a long sleep stays in select, as a short sleep does:
+ * programs sleep as exactly as upstream then.
+ */
+static BOOL sleep_for( timeout_t left )
+{
+    static const timeout_t select_part = 100000, address_part = 3600 * (timeout_t)1000000;
+    timeout_t part = left;
+    struct timeval tv;
+
+#ifdef USE_FUTEX
+    if (paneport_mode && left > select_part)
+    {
+        timeout_t wait = min( left - select_part, address_part );
+        struct timespec ts = { .tv_sec = wait / 1000000, .tv_nsec = wait % 1000000 * 1000 };
+        LONG never = 0;
+
+        if (futex_wait( &never, 0, left == TIMEOUT_INFINITE ? NULL : &ts ) != -1 ||
+            errno == EINTR || errno == ETIMEDOUT) return FALSE;
+        /* the wait failed: the caller looks for the thread's end between short sleeps then */
+        part = select_part;
+    }
+#endif
+    tv.tv_sec  = part / 1000000;
+    tv.tv_usec = part % 1000000;
+    return select( 0, NULL, NULL, NULL, part == TIMEOUT_INFINITE ? NULL : &tv ) != -1 && part == left;
+}
+
+
 /******************************************************************
  *		NtDelayExecution (NTDLL.@)
  */
@@ -2435,7 +2473,7 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 
     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
     {
-        for (;;) select( 0, NULL, NULL, NULL, NULL );
+        for (;;) sleep_for( TIMEOUT_INFINITE );
     }
     else
     {
@@ -2455,13 +2493,10 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 
         for (;;)
         {
-            struct timeval tv;
             NtQuerySystemTime( &now );
             diff = (when - now.QuadPart + 9) / 10;
             if (diff <= 0) break;
-            tv.tv_sec  = diff / 1000000;
-            tv.tv_usec = diff % 1000000;
-            if (select( 0, NULL, NULL, NULL, &tv ) != -1) break;
+            if (sleep_for( diff )) break;
         }
     }
     return STATUS_SUCCESS;
