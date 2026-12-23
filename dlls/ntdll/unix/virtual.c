@@ -9,7 +9,8 @@
  * Changed for Paneport on 2026-12-04: in single-process mode, reports the physical memory that the host derives from the app's memory limit, and moves large commits of read-write memory to the host's memory tier.
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
- * Changed for Paneport on 2026-12-22: reserves a window of 4 GiB of addresses for a 32-bit process and maps the memory of the process there, translates the limits and image bases that are addresses of the process, gives no page of the window execute permission, compares the zero bits of a view with its address in the process, keeps the other memory of such a process above 4 GiB on a host that has memory below, and serves the ARM64EC code allocations of a 32-bit process on ARM64.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: keeps the state of a process in its record, points each thread's data and TEB at it, gives each view of memory the process that owns it, so that a program reaches its own memory and what all processes share, frees the memory of a process of single-process mode that has ended, keeps the range that the host reserved around 0x140000000 for the main images that can run nowhere else, counts the waits for the lock of the memory, and keeps room in the JIT code pool for the generated code of each process.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: reserves a window of 4 GiB of addresses for a 32-bit process and maps the memory of the process there, translates the limits and image bases that are addresses of the process, gives no page of the window execute permission, compares the zero bits of a view with its address in the process, keeps the other memory of such a process above 4 GiB on a host that has memory below, serves the ARM64EC code allocations of a 32-bit process on ARM64, and ends the code watches of the page in a window that another process writes to.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
  * Changed for Paneport on 2026-12-23: says in the host's log when the JIT code pool hands out a range for generated code, finds no room for an aligned view in a reserved area that holds no aligned address, and gives a process a copy of its own of an image's shared section that does not lie on host pages.
  * Changed for Paneport on 2026-12-23: carries Wine's commits dedead43f26e by Brendan Shanks and 45d4eab6918b by Alexandre Julliard, which correct the ends of a thread's stack and keep the workaround for Rosetta to x86-64.
@@ -144,6 +145,7 @@ struct file_view
     void         *base;          /* base address */
     size_t        size;          /* size in bytes */
     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
+    unsigned int  owner;         /* slot of the process that made it, 0 for one that all processes share */
 };
 
 /* per-page protection flags */
@@ -188,6 +190,8 @@ static const BYTE VIRTUAL_Win32Flags[16] =
 
 static struct wine_rb_tree views_tree;
 static pthread_mutex_t virtual_mutex;
+static ULONG64 virtual_mutex_locks;  /* how often single-process mode took it */
+static ULONG64 virtual_mutex_waits;  /* and how often another thread held it then; under itself */
 pthread_key_t thread_data_key = 0;
 
 static const UINT page_shift = 12;
@@ -204,7 +208,7 @@ static const UINT_PTR host_page_mask = 0xfff;
 
 /* Note: these are Windows limits, you cannot change them. */
 static void *dos_space_start     = (void *)0x10000;         /* start of available DOS space (between 0 and 64K) */
-static void *address_space_start = (void *)0x10000;
+#define address_space_start (get_process()->space_start)
 #ifdef _WIN64
 static void *address_space_limit = (void *)0x7fffffff0000;  /* top of the total available address space */
 static void *user_space_limit    = (void *)0x7fffffff0000;  /* top of the user address space */
@@ -217,9 +221,8 @@ static void *working_set_limit   = (void *)0x7fff0000;
 
 static void *host_addr_space_limit;  /* top of the host virtual address space */
 
-static struct file_view *arm64ec_view;
+static struct file_view *arm64ec_view;  /* one map for all processes, since they share the addresses */
 
-ULONG_PTR user_space_wow_limit = 0;
 #if defined(__APPLE__) && defined(__aarch64__)
 /* On Apple Silicon the kernel reserves the low 4GB (including the Windows
  * KUSER_SHARED_DATA address 0x7ffe0000) for the executable page zero, and
@@ -231,12 +234,12 @@ struct _KUSER_SHARED_DATA *user_shared_data __attribute__((visibility("default")
 struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
 #endif
 
-/* TEB allocation blocks */
-static void *teb_block;
-static void **next_free_teb;
-static int teb_block_pos;
-static size_t teb_block_size;
-static struct list teb_list = LIST_INIT( teb_list );
+/* TEB allocation blocks, of the current process */
+#define teb_block      (get_process()->teb_memory)
+#define next_free_teb  (get_process()->free_tebs)
+#define teb_block_pos  (get_process()->tebs_left)
+#define teb_block_size (get_process()->teb_size)
+#define teb_list       (get_process()->teb_threads)
 
 #define ROUND_ADDR(addr,mask) ((void *)((UINT_PTR)(addr) & ~(UINT_PTR)(mask)))
 #define ROUND_SIZE(addr,size,mask) (((SIZE_T)(size) + ((UINT_PTR)(addr) & (mask)) + (mask)) & ~(UINT_PTR)(mask))
@@ -263,8 +266,9 @@ static int uffd_fd, pagemap_fd;
 
 static struct file_view *view_block_start, *view_block_end, *next_free_view;
 static const size_t view_block_size = 0x100000;
-static BOOL force_exec_prot;  /* whether to force PROT_EXEC on all PROT_READ mmaps */
-static BOOL enable_write_exceptions;  /* raise exception on writes to executable memory */
+static struct wine_process_memory_stats owner_stats[PROCESS_SLOTS];  /* of each owner of views */
+#define force_exec_prot         (get_process()->force_exec)
+#define enable_write_exceptions (get_process()->write_exceptions)
 
 static UINT_PTR *mem_areas;
 static const UINT_PTR initial_mem_areas[] = { 0, ~(UINT_PTR)0 };
@@ -278,6 +282,63 @@ enum area_state
     AREA_BLOCKED,   /* reserved, but blocked for allocations */
     AREA_ALLOCATED, /* reserved and allocated to a view */
 };
+
+
+/***********************************************************************
+ *           init_virtual_mutex
+ *
+ * Makes virtual_mutex, once: with the rest of the memory manager, or before that when the host has
+ * a JIT code pool, whose memory is shared out before the first process starts.
+ */
+static void init_virtual_mutex(void)
+{
+    static BOOL done;
+    pthread_mutexattr_t attr;
+
+    if (done) return;
+    pthread_mutexattr_init( &attr );
+    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+    pthread_mutex_init( &virtual_mutex, &attr );
+    pthread_mutexattr_destroy( &attr );
+    done = TRUE;
+}
+
+
+/***********************************************************************
+ *           lock_virtual_mutex
+ *
+ * Takes virtual_mutex as mutex_lock does. In single-process mode it orders the allocations and
+ * the faults of every process, so there it counts how often a thread had to wait for it.
+ */
+static void lock_virtual_mutex(void)
+{
+    if (!paneport_mode)
+    {
+        mutex_lock( &virtual_mutex );
+        return;
+    }
+    enter_unix_lock_type( UNIX_LOCK_MUTEX, &virtual_mutex );
+    if (pthread_mutex_trylock( &virtual_mutex ))
+    {
+        pthread_mutex_lock( &virtual_mutex );
+        virtual_mutex_waits++;
+    }
+    virtual_mutex_locks++;
+}
+
+
+/***********************************************************************
+ *           enter_virtual_section
+ *
+ * What server_enter_uninterrupted_section is in this file, where virtual_mutex is the only mutex.
+ */
+static void enter_virtual_section( pthread_mutex_t *mutex, sigset_t *sigset )
+{
+    assert( mutex == &virtual_mutex );
+    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
+    lock_virtual_mutex();
+}
+#define server_enter_uninterrupted_section enter_virtual_section
 
 
 static inline BOOL is_beyond_limit( const void *addr, size_t size, const void *limit )
@@ -791,6 +852,7 @@ static NTSTATUS get_unixlib_funcs( void *so_handle, BOOL wow, const void **funcs
 static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs )
 {
     NTSTATUS (*entry)(void) = NULL;
+    void *handle = NULL;
     sigset_t sigset;
     NTSTATUS status = STATUS_DLL_NOT_FOUND;
     struct builtin_module *builtin;
@@ -804,10 +866,10 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
             if (!builtin->unix_handle)
                 WARN_(module)( "failed to load %s: %s\n", debugstr_a(builtin->unix_path), dlerror() );
         }
-        if (builtin->unix_handle) status = get_unixlib_funcs( builtin->unix_handle, wow, funcs, &entry );
+        if ((handle = builtin->unix_handle)) status = get_unixlib_funcs( handle, wow, funcs, &entry );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-    if (!status && entry) status = entry();
+    if (!status) status = init_unix_library( handle, entry );
     return status;
 }
 
@@ -1224,6 +1286,75 @@ static struct file_view *find_view( const void *addr, size_t size )
 }
 
 
+/* The processes of single-process mode share the addresses, so that the search for free ones, the
+ * faults and all that works by address goes by every view. What a program asks for reaches only the
+ * views of its process and, unless it would take their contents away, those that all share; where
+ * another process has a view, there is nothing for it, but an allocation there conflicts. */
+
+/***********************************************************************
+ *           is_own_view
+ *
+ * Whether the current process made a view.
+ */
+static inline BOOL is_own_view( const struct file_view *view )
+{
+    return view->owner == get_process()->unix_process.slot;
+}
+
+
+/***********************************************************************
+ *           is_visible_view
+ */
+static inline BOOL is_visible_view( const struct file_view *view )
+{
+    return !view->owner || is_own_view( view );
+}
+
+
+/***********************************************************************
+ *           find_own_view
+ *
+ * Find a view as find_view does, for a request of the current process that takes the view or its
+ * contents away.
+ */
+static struct file_view *find_own_view( const void *addr, size_t size )
+{
+    struct file_view *view = find_view( addr, size );
+
+    return view && is_own_view( view ) ? view : NULL;
+}
+
+
+/***********************************************************************
+ *           find_visible_view
+ *
+ * Find a view as find_view does, for any other request of the current process.
+ */
+static struct file_view *find_visible_view( const void *addr, size_t size )
+{
+    struct file_view *view = find_view( addr, size );
+
+    return view && is_visible_view( view ) ? view : NULL;
+}
+
+
+/***********************************************************************
+ *           is_visible_range
+ *
+ * Whether every address of a range lies in a view that the current process sees.
+ * virtual_mutex must be held by caller.
+ */
+static BOOL is_visible_range( const char *addr, size_t size )
+{
+    const char *end = addr + size;
+    struct file_view *view;
+
+    for ( ; addr < end; addr = (const char *)view->base + view->size)
+        if (!(view = find_visible_view( addr, 0 ))) return FALSE;
+    return TRUE;
+}
+
+
 /***********************************************************************
  *           is_write_watch_range
  */
@@ -1484,6 +1615,23 @@ static void virtual_release_address_space(void)
  * The pool is cut into granules of the allocation granularity, each with a state byte. A freed
  * range keeps its contents until it is handed out again, and is cleared through the alias
  * then, so memory that was never used stays untouched. virtual_mutex guards the state bytes.
+ *
+ * Each process of single-process mode has a translator of its own. It sizes its buffers once, at
+ * its start, by what unixcall_jit_get_code_limit reports, and it ends its process when the pool
+ * refuses a buffer. So the pool keeps room for the generated code of each process, from before its
+ * first thread runs until the server has reported its end: the process's budget, which is also
+ * what is reported to it. A budget is no limit. A process gets more as long as there is memory that
+ * is kept for nobody, and a process that is alone can use the whole part for generated code. The
+ * pool refuses a request only when nothing is left but the room of the others.
+ *
+ * That room is four ranges and not a number of bytes, because a buffer lies in one piece. If the
+ * processes took their buffers in turn from what is free, there would be holes between them that
+ * are too small for the next one, whatever they add up to. FEX, the translator, has a largest
+ * buffer: the largest power of two up to 32 MiB of which three fit in the limit beside 4 MiB, but
+ * at least 1 MiB. It counts on three of them at once: the newest, the full one before it, and an
+ * older one that a thread keeps until it compiles something again. Its first buffer has 16 MiB, or
+ * the size of the largest if that is less. So three ranges hold a largest buffer each, and the
+ * small one takes the dispatcher and whatever else is not a buffer.
  */
 
 #define JIT_POOL_MAX_REGIONS   16
@@ -1493,6 +1641,7 @@ static void virtual_release_address_space(void)
 #define JIT_GRANULE_USED   0x01  /* part of a view, or of an image's slot */
 #define JIT_GRANULE_DIRTY  0x02  /* was part of a view before: cleared when handed out again */
 #define JIT_GRANULE_IMAGE  0x04  /* part of an image's slot, which keeps it */
+#define JIT_GRANULE_KEPT   0x08  /* part of a range that is kept for one process's generated code */
 
 /* what an image made of a page of the pool, for good */
 #define POOL_PAGE_NONE  0  /* nothing yet: read and execute, with the debugger's maximum */
@@ -1526,6 +1675,17 @@ struct jit_image_slot
     size_t  size;       /* size of the image's view */
     size_t  code_size;  /* size of the host pages that hold its native code */
     BOOL    used;       /* whether a view has it now */
+    unsigned int owner; /* and the process of the view then */
+};
+
+/* The sizes of the ranges that are kept for a process: the small one, and each of the three for
+ * buffers. The sum of the four is the budget, and the second size is FEX's largest buffer for it. */
+static const struct { size_t small, buffer; } code_class_sizes[] =
+{
+    [CODE_CLASS_LARGE]  = { 4 << 20, 32 << 20 },
+    [CODE_CLASS_MEDIUM] = { 4 << 20, 16 << 20 },
+    [CODE_CLASS_SMALL]  = { 4 << 20,  4 << 20 },
+    [CODE_CLASS_TINY]   = { 1 << 20,  1 << 20 },
 };
 
 static struct jit_pool_region jit_pool[JIT_POOL_MAX_REGIONS];
@@ -1631,6 +1791,7 @@ BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned 
         jit_pool_stats.code_limit += jit_pool[i].granules << JIT_POOL_GRANULE_SHIFT;
     jit_pool_stats.regions = count;
     jit_pool_stats.image_regions = images;
+    init_virtual_mutex();
     jit_pool_count = count;
     return TRUE;
 }
@@ -1985,58 +2146,189 @@ static size_t virtual_flush_icache( const void *addr, size_t size )
 
 
 /***********************************************************************
+ *           find_free_granules
+ *
+ * Find count granules in a row between first and end of a region, none of them with a flag of
+ * busy. Returns the first one, or end when there are none. virtual_mutex must be held by caller.
+ */
+static size_t find_free_granules( const struct jit_pool_region *region, size_t first, size_t end,
+                                  size_t count, size_t align_mask, BYTE busy )
+{
+    size_t i, j;
+
+    for (i = first; i + count <= end; i++)
+    {
+        if ((UINT_PTR)(region->exec + (i << JIT_POOL_GRANULE_SHIFT)) & align_mask) continue;
+        for (j = 0; j < count; j++) if (region->state[i + j] & busy) break;
+        if (j == count) return i;
+        i += j;
+    }
+    return end;
+}
+
+
+/***********************************************************************
+ *           mark_code_ranges
+ *
+ * Set or clear the mark of the ranges that are kept for a process.
+ * virtual_mutex must be held by caller.
+ */
+static void mark_code_ranges( const struct ntdll_process *process, BOOL kept )
+{
+    const struct code_range *range;
+    struct jit_pool_region *region;
+    size_t i, first;
+
+    for (range = process->code_ranges; range < process->code_ranges + CODE_RANGES; range++)
+    {
+        if (!range->base) continue;
+        region = find_jit_pool_region( range->base, range->size );
+        first = (range->base - region->exec) >> JIT_POOL_GRANULE_SHIFT;
+        for (i = first; i < first + (range->size >> JIT_POOL_GRANULE_SHIFT); i++)
+        {
+            if (kept) region->state[i] |= JIT_GRANULE_KEPT;
+            else region->state[i] &= ~JIT_GRANULE_KEPT;
+        }
+    }
+}
+
+
+/***********************************************************************
+ *           drop_code_ranges
+ *
+ * Give back the room that is kept for a process. What it uses of it stays in use.
+ * virtual_mutex must be held by caller.
+ */
+static void drop_code_ranges( struct ntdll_process *process )
+{
+    mark_code_ranges( process, FALSE );
+    memset( process->code_ranges, 0, sizeof(process->code_ranges) );
+}
+
+
+/***********************************************************************
+ *           keep_code_ranges
+ *
+ * Find the ranges for a process that has none, in memory that is neither used nor kept, and keep
+ * them. Returns FALSE when one of them has no place. virtual_mutex must be held by caller.
+ */
+static BOOL keep_code_ranges( struct ntdll_process *process, size_t small, size_t buffer )
+{
+    struct jit_pool_region *region, *end = jit_pool + jit_pool_code_regions;
+    unsigned int i, last;
+    size_t size, pos;
+
+    /* The small range goes first, so that the last buffer's is followed by memory that is kept for
+     * nobody. If that leaves the buffers no place, it goes last: its size divides theirs, so this
+     * order finds a place for all four whenever there is one. */
+    for (last = 0; last < 2; last++)
+    {
+        for (i = 0; i < CODE_RANGES; i++)
+        {
+            struct code_range *range = &process->code_ranges[(i + last) % CODE_RANGES];
+
+            size = range == process->code_ranges ? small : buffer;
+            for (region = jit_pool; region < end; region++)
+            {
+                pos = find_free_granules( region, 0, region->granules, size >> JIT_POOL_GRANULE_SHIFT, 0,
+                                          JIT_GRANULE_USED | JIT_GRANULE_KEPT );
+                if (pos != region->granules) break;
+            }
+            if (region == end) break;
+            range->base = region->exec + (pos << JIT_POOL_GRANULE_SHIFT);
+            range->size = size;
+            mark_code_ranges( process, TRUE );
+        }
+        if (i == CODE_RANGES) return TRUE;
+        drop_code_ranges( process );
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
+ *           take_code_granules
+ *
+ * Hand out free granules for the generated code of a process, and return their execute address.
+ * They read as zeroes. virtual_mutex must be held by caller.
+ */
+static void *take_code_granules( const struct ntdll_process *process, struct jit_pool_region *region,
+                                 size_t first, size_t count )
+{
+    char *ptr = region->exec + (first << JIT_POOL_GRANULE_SHIFT);
+    size_t i;
+
+    if (mem_area_state( find_mem_area( ptr )) != AREA_FREE)
+    {
+        ERR( "the JIT code pool at %p lies in an area that Wine reserved\n", ptr );
+        return NULL;
+    }
+    for (i = first; i < first + count; i++)
+    {
+        if (region->state[i] & JIT_GRANULE_DIRTY)
+            memset( region->write + (i << JIT_POOL_GRANULE_SHIFT), 0, JIT_POOL_GRANULE_SIZE );
+        region->state[i] |= JIT_GRANULE_USED | JIT_GRANULE_DIRTY;
+    }
+    jit_pool_stats.allocations++;
+    jit_pool_stats.code_bytes += count << JIT_POOL_GRANULE_SHIFT;
+    if (jit_pool_stats.code_bytes > jit_pool_stats.code_peak_bytes)
+        jit_pool_stats.code_peak_bytes = jit_pool_stats.code_bytes;
+    owner_stats[process->unix_process.slot].code_bytes += count << JIT_POOL_GRANULE_SHIFT;
+    return ptr;
+}
+
+
+/***********************************************************************
  *           jit_pool_alloc
  *
  * Take a range out of the regions that serve generated code, and return its execute address,
- * or NULL when no region has room. The range reads as zeroes.
+ * or NULL when no region has room but what is kept for other processes. The range reads as zeroes.
  * virtual_mutex must be held by caller.
  */
-static void *jit_pool_alloc( size_t size, size_t align_mask )
+static void *jit_pool_alloc( const struct ntdll_process *process, size_t size, size_t align_mask )
 {
-    size_t count = (size + JIT_POOL_GRANULE_SIZE - 1) >> JIT_POOL_GRANULE_SHIFT;
-    unsigned int pass, r;
-    size_t i, j;
+    size_t first, end, pos, count = (size + JIT_POOL_GRANULE_SIZE - 1) >> JIT_POOL_GRANULE_SHIFT;
+    const BOOL largest = size >= process->code_ranges[1].size;
+    struct jit_pool_region *region;
+    unsigned int i, pass, r;
+    void *ptr;
 
     if (!count) return NULL;
-    /* memory that was never handed out first, so that reuse does not touch more pages */
-    for (pass = 0; pass < 2; pass++)
+    if (process->code_ended) goto refused;
+
+    /* The process's own room first, so that the rest stays free for others. A largest buffer takes
+     * the first range that is free. Anything smaller goes to the small range if it fits there, and
+     * else to the last of the others, whose rest may form a larger range with the memory behind it. */
+    for (i = 0; i < CODE_RANGES; i++)
     {
-        BYTE busy = pass ? JIT_GRANULE_USED : JIT_GRANULE_USED | JIT_GRANULE_DIRTY;
+        const struct code_range *range = &process->code_ranges[(largest ? i + 1 : CODE_RANGES - i) % CODE_RANGES];
 
-        for (r = 0; r < jit_pool_code_regions; r++)
-        {
-            struct jit_pool_region *region = &jit_pool[r];
-
-            for (i = 0; i + count <= region->granules; i++)
-            {
-                char *ptr = region->exec + (i << JIT_POOL_GRANULE_SHIFT);
-
-                if ((UINT_PTR)ptr & align_mask) continue;
-                for (j = 0; j < count; j++) if (region->state[i + j] & busy) break;
-                if (j < count)
-                {
-                    i += j;
-                    continue;
-                }
-                if (mem_area_state( find_mem_area( ptr )) != AREA_FREE)
-                {
-                    ERR( "the JIT code pool at %p lies in an area that Wine reserved\n", ptr );
-                    return NULL;
-                }
-                for (j = 0; j < count; j++)
-                {
-                    if (region->state[i + j] & JIT_GRANULE_DIRTY)
-                        memset( region->write + ((i + j) << JIT_POOL_GRANULE_SHIFT), 0, JIT_POOL_GRANULE_SIZE );
-                    region->state[i + j] = JIT_GRANULE_USED | JIT_GRANULE_DIRTY;
-                }
-                jit_pool_stats.allocations++;
-                jit_pool_stats.code_bytes += count << JIT_POOL_GRANULE_SHIFT;
-                if (jit_pool_stats.code_bytes > jit_pool_stats.code_peak_bytes)
-                    jit_pool_stats.code_peak_bytes = jit_pool_stats.code_bytes;
-                return ptr;
-            }
-        }
+        if (!range->base || size > range->size) continue;
+        region = find_jit_pool_region( range->base, range->size );
+        first = (range->base - region->exec) >> JIT_POOL_GRANULE_SHIFT;
+        end = first + (range->size >> JIT_POOL_GRANULE_SHIFT);
+        pos = find_free_granules( region, first, end, count, align_mask, JIT_GRANULE_USED );
+        if (pos != end && (ptr = take_code_granules( process, region, pos, count ))) return ptr;
     }
+
+    /* then what is kept for nobody: memory that was never handed out first, so that reuse does not
+     * touch more pages, and any other after it. At last a range that also has some of its own. */
+    for (pass = 0; pass < 3; pass++)
+    {
+        BYTE busy = JIT_GRANULE_USED | JIT_GRANULE_KEPT | (pass ? 0 : JIT_GRANULE_DIRTY);
+
+        if (pass == 2) mark_code_ranges( process, FALSE );
+        for (r = 0, ptr = NULL; r < jit_pool_code_regions && !ptr; r++)
+        {
+            region = &jit_pool[r];
+            pos = find_free_granules( region, 0, region->granules, count, align_mask, busy );
+            if (pos != region->granules) ptr = take_code_granules( process, region, pos, count );
+        }
+        if (pass == 2) mark_code_ranges( process, TRUE );
+        if (ptr) return ptr;
+    }
+
+refused:
     jit_pool_stats.refusals++;
     return NULL;
 }
@@ -2045,10 +2337,10 @@ static void *jit_pool_alloc( size_t size, size_t align_mask )
 /***********************************************************************
  *           jit_pool_free
  *
- * Give a range that jit_pool_alloc returned back to the pool.
+ * Give a range that jit_pool_alloc returned back to the pool, from the process with the slot owner.
  * virtual_mutex must be held by caller.
  */
-static void jit_pool_free( void *addr, size_t size )
+static void jit_pool_free( void *addr, size_t size, unsigned int owner )
 {
     struct jit_pool_region *region = find_jit_pool_region( addr, size );
     size_t count = (size + JIT_POOL_GRANULE_SIZE - 1) >> JIT_POOL_GRANULE_SHIFT;
@@ -2056,9 +2348,10 @@ static void jit_pool_free( void *addr, size_t size )
 
     if (!region) return;
     first = ((char *)addr - region->exec) >> JIT_POOL_GRANULE_SHIFT;
-    for (i = first; i < first + count && i < region->granules; i++) region->state[i] = JIT_GRANULE_DIRTY;
+    for (i = first; i < first + count && i < region->granules; i++) region->state[i] &= ~JIT_GRANULE_USED;
     jit_pool_stats.frees++;
     jit_pool_stats.code_bytes -= count << JIT_POOL_GRANULE_SHIFT;
+    owner_stats[owner].code_bytes -= count << JIT_POOL_GRANULE_SHIFT;
 }
 
 
@@ -2196,7 +2489,9 @@ static struct jit_image_slot *jit_pool_alloc_image( size_t size, const struct st
 
 found:
     slot->used = TRUE;
+    slot->owner = get_process()->unix_process.slot;
     slot->code_size = 0;
+    owner_stats[slot->owner].image_bytes += (size_t)count << JIT_POOL_GRANULE_SHIFT;
     jit_pool_stats.image_bytes += (size_t)count << JIT_POOL_GRANULE_SHIFT;
     if (jit_pool_stats.image_bytes > jit_pool_stats.image_peak_bytes)
         jit_pool_stats.image_peak_bytes = jit_pool_stats.image_bytes;
@@ -2236,9 +2531,90 @@ static void jit_pool_release_image( void *base, size_t size )
         if ((code = jit_pool_protect( JIT_POOL_CALL_RELEASE, start, addr - start, PROT_NONE, FALSE )))
             jit_pool_report( FALSE, JIT_POOL_CALL_RELEASE, start, addr - start, code );
     }
+    owner_stats[slot->owner].image_bytes -= count << JIT_POOL_GRANULE_SHIFT;
     jit_pool_stats.image_bytes -= min( jit_pool_stats.image_bytes, count << JIT_POOL_GRANULE_SHIFT );
     jit_pool_stats.image_code_bytes -= min( jit_pool_stats.image_code_bytes, slot->code_size );
     slot->used = FALSE;
+}
+
+
+/***********************************************************************
+ *           jit_pool_check_images
+ *
+ * Check that no slot is in use for a process that has no view left. Such a slot would be lost to
+ * its file for good, so it is given back, and the host's log says so.
+ * virtual_mutex must be held by caller.
+ */
+static void jit_pool_check_images( const struct ntdll_process *process )
+{
+    unsigned int i;
+
+    for (i = 0; i < jit_image_slot_count; i++)
+    {
+        const struct jit_image_slot *slot = &jit_image_slots[i];
+
+        if (!slot->used || slot->owner != process->unix_process.slot) continue;
+        paneport_pool_log( TRUE, "jit pool: the slot of an image at %p was still in use when process %04x ended",
+                           slot->base, (unsigned int)process->pid );
+        jit_pool_release_image( slot->base, slot->size );
+    }
+}
+
+
+/***********************************************************************
+ *           virtual_admit_process
+ *
+ * Keep room in the host's pool for the generated code of a new process, before its first thread
+ * runs: that of its class, or of the next smaller one that has a place beside what the others use
+ * and what is kept for them. Without a pool there is nothing to share.
+ */
+NTSTATUS virtual_admit_process( struct ntdll_process *process, enum code_class code_class )
+{
+    unsigned int i;
+    sigset_t sigset;
+
+    if (!paneport_mode || !jit_pool_count) return STATUS_SUCCESS;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (i = code_class; i < ARRAY_SIZE(code_class_sizes); i++)
+    {
+        if (!keep_code_ranges( process, code_class_sizes[i].small, code_class_sizes[i].buffer )) continue;
+        process->code_budget = code_class_sizes[i].small + 3 * code_class_sizes[i].buffer;
+        break;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+
+    if (!process->code_budget)
+    {
+        paneport_pool_log( FALSE, "jit pool: there is no room for the generated code of another process" );
+        return STATUS_NO_MEMORY;
+    }
+    if (i > code_class)
+        paneport_pool_log( FALSE, "jit pool: a new process gets room for %u MiB of generated code instead of %u",
+                           (unsigned int)(process->code_budget >> 20),
+                           (unsigned int)((code_class_sizes[code_class].small +
+                                           3 * code_class_sizes[code_class].buffer) >> 20) );
+    return STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
+ *           virtual_retire_process
+ *
+ * Give the room that is kept for the generated code of a process back once the server has reported
+ * its end, and refuse it more from then on. What it uses goes with its views. The caller may belong
+ * to no process.
+ */
+void virtual_retire_process( struct ntdll_process *process )
+{
+    sigset_t sigset;
+
+    if (!paneport_mode || !jit_pool_count) return;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    process->code_ended = TRUE;
+    drop_code_ranges( process );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 }
 
 
@@ -2312,6 +2688,8 @@ static void unregister_view( struct file_view *view )
 {
     mem_area_remove_view( view );
     wine_rb_remove( &views_tree, &view->entry );
+    owner_stats[view->owner].views--;
+    owner_stats[view->owner].bytes -= view->size;
 }
 
 
@@ -2388,7 +2766,7 @@ static void delete_view( struct file_view *view ) /* [in] View */
 {
     /* pool memory is never unmapped: its range goes back to the pool, or stays with its image */
     if (jit_pool_count && (view->protect & VPROT_POOL_IMAGE)) jit_pool_release_image( view->base, view->size );
-    else if (jit_pool_count && (view->protect & VPROT_JIT)) jit_pool_free( view->base, view->size );
+    else if (jit_pool_count && (view->protect & VPROT_JIT)) jit_pool_free( view->base, view->size, view->owner );
     else if (!(view->protect & VPROT_SYSTEM))
     {
         tier_release( view, view->base, (char *)view->base + view->size );
@@ -2410,6 +2788,24 @@ static void register_view( struct file_view *view )
 {
     wine_rb_put( &views_tree, view->base, &view->entry );
     mem_area_add_view( view );
+    owner_stats[view->owner].views++;
+    owner_stats[view->owner].bytes += view->size;
+}
+
+
+/***********************************************************************
+ *           share_view
+ *
+ * Make a view one of those that every process of single-process mode uses, and that stay when the
+ * process that made it ends. virtual_mutex must be held by caller.
+ */
+static void share_view( struct file_view *view )
+{
+    owner_stats[view->owner].views--;
+    owner_stats[view->owner].bytes -= view->size;
+    view->owner = 0;
+    owner_stats[view->owner].views++;
+    owner_stats[view->owner].bytes += view->size;
 }
 
 
@@ -2450,6 +2846,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
     view->base    = base;
     view->size    = size;
     view->protect = vprot;
+    view->owner   = get_process()->unix_process.slot;
     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
     set_page_vprot( base, size, vprot );
 
@@ -2522,6 +2919,9 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
 }
 
 
+static BOOL is_other_window( const void *addr );
+static BOOL is_closed_range( const char *start, const char *end );
+
 /***********************************************************************
  *           mprotect_exec
  *
@@ -2530,8 +2930,11 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
  */
 static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 {
-    /* the code of a 32-bit process is translated, and the host never runs it where it lies */
-    if (is_wow64_window_ptr( base )) unix_prot &= ~PROT_EXEC;
+    /* the code of a 32-bit process is translated, and the host never runs it where it lies. A page
+     * of another process gets here when this one writes to it */
+    const BOOL window = is_wow64_window_ptr( base ) || is_other_window( base );
+
+    if (window) unix_prot &= ~PROT_EXEC;
     if (jit_pool_count)
     {
         /* with the host's JIT code pool, the host executes no memory outside it: the images of
@@ -2568,7 +2971,7 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
         }
         return mprotect( base, size, unix_prot );
     }
-    if (force_exec_prot && !is_wow64_window_ptr( base ) && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
+    if (force_exec_prot && !window && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
     {
         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
         if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
@@ -2777,30 +3180,26 @@ static void reset_write_watches( void *base, SIZE_T size )
 }
 
 
-/* The host pages whose code watch a write of the Unix side ended, for __wine_get_lost_code_watch.
- * The count is one more than the table's size once the table had no room for a page. The
- * translator reads it itself, at the address that __wine_watch_code gives. */
-#define MAX_LOST_CODE_WATCHES 32
-static void *lost_code_watches[MAX_LOST_CODE_WATCHES];
-static LONG lost_code_watch_count;
-
 /***********************************************************************
  *           lose_code_watch
  *
  * End the code watch of a host page for a write of the Unix side, which cannot raise the
- * exception that the translator waits for, and remember the page for the translator.
+ * exception that the translator waits for, and remember the page for the translator, which is
+ * that of the process whose page it is: the write may be another process's.
  * virtual_mutex must be held by caller.
  */
 static int lose_code_watch( void *page )
 {
-    LONG i, count = lost_code_watch_count;
+    struct file_view *view = find_view( page, 0 );
+    struct ntdll_process *process = view ? get_process_of_slot( view->owner ) : get_process();
+    LONG i, count = process->lost_code_watch_count;
 
     for (i = 0; i < count && i < MAX_LOST_CODE_WATCHES; i++)
-        if (lost_code_watches[i] == page) break;
+        if (process->lost_code_watches[i] == page) break;
     if (i == count)
     {
-        if (count < MAX_LOST_CODE_WATCHES) lost_code_watches[count] = page;
-        InterlockedExchange( &lost_code_watch_count, count + 1 );
+        if (count < MAX_LOST_CODE_WATCHES) process->lost_code_watches[count] = page;
+        InterlockedExchange( &process->lost_code_watch_count, count + 1 );
     }
     set_page_vprot_bits( page, host_page_size, 0, VPROT_CODEWATCH );
     return mprotect_range( page, host_page_size, 0, 0 );
@@ -2808,12 +3207,35 @@ static int lose_code_watch( void *page )
 
 
 /***********************************************************************
+ *           end_code_watches
+ *
+ * End the code watch of the pages of a range that Windows code may write to, for a write of the
+ * server, which fails on a watched page. The caller holds virtual_mutex until the server has
+ * written, so that the translator does not watch the old code again before that.
+ */
+static void end_code_watches( char *addr, size_t size )
+{
+    char *page = ROUND_ADDR( addr, host_page_mask );
+
+    for ( ; page < addr + size; page += host_page_size)
+    {
+        BYTE vprot = get_host_page_vprot( page );
+
+        if (!(vprot & VPROT_CODEWATCH)) continue;
+        if (get_unix_prot( vprot & ~(VPROT_WRITEWATCH | VPROT_CODEWATCH) ) & PROT_WRITE) lose_code_watch( page );
+    }
+}
+
+
+/***********************************************************************
  *           unixcall_code_watch
  *
- * Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
+ * Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch. A process
+ * watches its own pages only: the watch of another one's is for that one's translator.
  */
 NTSTATUS unixcall_code_watch( void *args )
 {
+    struct ntdll_process *process = get_process();
     const struct code_watch_params *params = args;
     char *addr = *params->addr, *start = ROUND_ADDR( addr, host_page_mask ), *ptr;
     SIZE_T size = *params->size;
@@ -2826,14 +3248,14 @@ NTSTATUS unixcall_code_watch( void *args )
     case CODE_WATCH_SET:
         if (!size)
         {
-            *params->addr = &lost_code_watch_count;
+            *params->addr = &process->lost_code_watch_count;
             *params->size = host_page_size;
             return STATUS_SUCCESS;
         }
         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
         for (ptr = ROUND_ADDR( addr, page_mask ); ptr < addr + size; ptr += page_size)
         {
-            struct file_view *view = find_view( ptr, 0 );
+            struct file_view *view = find_own_view( ptr, 0 );
 
             /* the protections of the pool's pages of code never change, and they hold no code of the guest */
             if (!view || !(get_page_vprot( ptr ) & VPROT_COMMITTED) || is_jit_pool_page( ptr )) continue;
@@ -2851,7 +3273,7 @@ NTSTATUS unixcall_code_watch( void *args )
         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
         for (ptr = start; ptr < addr + size; ptr += host_page_size)
         {
-            if (!(get_host_page_vprot( ptr ) & VPROT_CODEWATCH)) continue;
+            if (!(get_host_page_vprot( ptr ) & VPROT_CODEWATCH) || !find_own_view( ptr, 0 )) continue;
             set_page_vprot_bits( ptr, host_page_size, 0, VPROT_CODEWATCH );
             if (mprotect_range( ptr, host_page_size, 0, 0 )) status = STATUS_ACCESS_DENIED;
         }
@@ -2860,7 +3282,7 @@ NTSTATUS unixcall_code_watch( void *args )
 
     case CODE_WATCH_GET_LOST:
         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-        count = lost_code_watch_count;
+        count = process->lost_code_watch_count;
         if (count > MAX_LOST_CODE_WATCHES)
         {
             *params->addr = NULL;
@@ -2869,11 +3291,11 @@ NTSTATUS unixcall_code_watch( void *args )
         }
         else if (count)
         {
-            *params->addr = lost_code_watches[--count];
+            *params->addr = process->lost_code_watches[--count];
             *params->size = host_page_size;
         }
         else status = STATUS_NO_MORE_ENTRIES;
-        InterlockedExchange( &lost_code_watch_count, count );
+        InterlockedExchange( &process->lost_code_watch_count, count );
         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
         return status;
     }
@@ -2965,6 +3387,7 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
     char *start, *end = (char *)base + ROUND_SIZE( 0, size, host_page_mask );
 
     if ((UINT_PTR)base & host_page_mask) return STATUS_CONFLICTING_ADDRESSES;
+    if (is_other_window( base ) || is_closed_range( base, end )) return STATUS_CONFLICTING_ADDRESSES;
 
     start_area = find_mem_area( base );
     for (start = base, area = start_area; start < end; start = mem_area_base( ++area ))
@@ -3006,6 +3429,9 @@ failed:
     return status;
 }
 
+static void *map_session_area( char *start, char *end, size_t size, int top_down, int unix_prot,
+                               size_t align_mask );
+
 /***********************************************************************
  *           map_view
  *
@@ -3029,7 +3455,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
     {
         struct file_view *view;
 
-        if (!(view = find_view( base, 0 ))) return STATUS_INVALID_PARAMETER;
+        if (!(view = find_own_view( base, 0 ))) return STATUS_INVALID_PARAMETER;
         if (view->base != base || view->size != size) return STATUS_CONFLICTING_ADDRESSES;
         if (!(view->protect & VPROT_FREE_PLACEHOLDER)) return STATUS_INVALID_PARAMETER;
 
@@ -3077,7 +3503,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         if (limit_low && (void *)limit_low > start) start = (void *)limit_low;
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
 
-        if ((ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+        if ((ptr = map_session_area( start, end, host_size, top_down, unix_prot, align_mask )))
         {
             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
         }
@@ -3137,15 +3563,17 @@ static void log_jit_pool_range( size_t size )
  * The view lies at the execute address of its range, where the memory is
  * readable and executable and stays so; the code is written through the
  * alias that __wine_jit_get_write_address returns. A request that the pool
- * cannot serve fails: no other memory can run code.
+ * cannot serve fails: no other memory can run code. The pool never serves one
+ * from the room that it keeps for another process.
  */
 static NTSTATUS map_jit_pool_view( struct file_view **view_ret, size_t size, unsigned int vprot,
                                    size_t align_mask )
 {
+    struct ntdll_process *process = get_process();
     NTSTATUS status;
     void *ptr;
 
-    if (!(ptr = jit_pool_alloc( size, align_mask )))
+    if (!(ptr = jit_pool_alloc( process, size, align_mask )))
     {
         ERR( "the JIT code pool has no room for %p bytes (%s of %s bytes in use)\n", (void *)size,
              wine_dbgstr_longlong( jit_pool_stats.code_bytes ), wine_dbgstr_longlong( jit_pool_stats.code_limit ));
@@ -3153,7 +3581,7 @@ static NTSTATUS map_jit_pool_view( struct file_view **view_ret, size_t size, uns
     }
     if ((status = create_view( view_ret, ptr, size, vprot )))
     {
-        jit_pool_free( ptr, size );
+        jit_pool_free( ptr, size, process->unix_process.slot );
         return status;
     }
     (*view_ret)->protect |= VPROT_JIT;
@@ -3409,6 +3837,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
         new_view->base    = base + size;
         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
         new_view->protect = view->protect;
+        new_view->owner   = view->owner;
 
         unregister_view( view );
         view->size = base - (char *)view->base;
@@ -3550,6 +3979,7 @@ static NTSTATUS coalesce_placeholders( struct file_view *view, char *base, size_
         if (!(next = rb_next( &curr_view->entry ))) break;
         next_view = RB_ENTRY_VALUE( next, struct file_view, entry );
         if ((char *)curr_view->base + curr_view->size != next_view->base) break;
+        if (next_view->owner != view->owner) break;
         curr_view = next_view;
     }
 
@@ -3662,8 +4092,8 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, 
  * the address space is the host's too, and the map of an iOS app may end at 63 GiB: reserving
  * every free range there would leave the host nothing to allocate from. So a session reserves
  * a bounded window instead, when it starts: the ranges that the host reserved for it before
- * anything else could take them, which stay out of use until the main image is mapped, since
- * they hold the preferred base of an EXE; then free ranges above the low 4 GiB, the lowest
+ * anything else could take them, which stay out of use until a main image that wants to lie
+ * there is mapped, and are its process's until that ends; then free ranges above the low 4 GiB, the lowest
  * first, until the session's budget is spent. A range that the kernel keeps to itself, as
  * iOS keeps 64 to 448 GiB, refuses the mapping and is passed over. A window that would leave the host less than
  * SESSION_HOST_ROOM of free addresses below the limit is given back, and the session fails.
@@ -3677,10 +4107,13 @@ struct session_range
 {
     void   *base;
     size_t  size;
-    BOOL    held;   /* reserved by the host, and kept for the main image until it is mapped */
+    BOOL    held;   /* reserved by the host, and kept for the main images */
+    unsigned int owner;  /* the process whose main image opened such a range, 0 while it is closed */
+    BOOL    window; /* or the window of a 32-bit process, the owner, with its guards (wow64_window.c) */
+    BOOL    mapped; /* nobody had the addresses of such a window before */
 };
 
-static struct session_range session_ranges[SESSION_MAX_RANGES];
+static struct session_range session_ranges[SESSION_MAX_RANGES + PROCESS_SLOTS];  /* a window for each process */
 static unsigned int session_range_count;
 static UINT_PTR session_address_limit;  /* the limit of a session's addresses, or 0 without a session */
 static struct wine_address_space_stats session_address_stats;
@@ -3841,30 +4274,209 @@ BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULO
 void virtual_get_address_space_stats( struct wine_address_space_stats *stats )
 {
     *stats = session_address_stats;
+    stats->mutex_locks = virtual_mutex_locks;
+    stats->mutex_waits = virtual_mutex_waits;
 }
 
 
 /***********************************************************************
- *           release_session_ranges
+ *           virtual_get_process_stats
  *
- * Take the ranges that the host reserved for the session into use, right before the main
- * image is mapped: until then they are kept free of everything else, because the preferred
- * base of an EXE lies in them and an EXE without relocations can be mapped nowhere else.
+ * Any thread, one of no process too.
  */
-static void release_session_ranges(void)
+void virtual_get_process_stats( const struct ntdll_process *process, struct wine_process_memory_stats *stats )
 {
-    sigset_t sigset;
+    *stats = owner_stats[process->unix_process.slot];
+    stats->code_budget = process->code_budget;
+}
+
+
+/***********************************************************************
+ *           change_range_state
+ *
+ * Give the parts of a range that have one state another one.
+ */
+static void change_range_state( const struct session_range *range, enum area_state old, enum area_state new )
+{
+    char *start = range->base, *end = start + range->size, *next;
+
+    for ( ; start < end; start = next)
+    {
+        unsigned int area = find_mem_area( start );
+
+        next = min( end, (char *)mem_area_end( area ));
+        if (mem_area_state( area ) == old) set_mem_area_state( start, next - start, new );
+    }
+}
+
+
+/***********************************************************************
+ *           can_leave_base
+ *
+ * Whether a program does without the base that it prefers. The processes of single-process mode
+ * share one address space, and nearly all 64-bit programs prefer the same base. One that Windows
+ * moves at each start leaves it to one that has no relocations and can run nowhere else, such as
+ * the game that a launcher starts.
+ */
+static BOOL can_leave_base( const struct pe_image_info *image )
+{
+    return paneport_mode && image->base >= limit_4g &&
+           !(image->image_charact & (IMAGE_FILE_DLL | IMAGE_FILE_RELOCS_STRIPPED)) &&
+           (image->dll_charact & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE);
+}
+
+
+/***********************************************************************
+ *           open_session_range
+ *
+ * Open the range that the host reserved around the preferred base of a main image to the image's
+ * process, right before the image is mapped. An EXE without relocations can be mapped nowhere
+ * else, so until then the range is kept free of everything, and what the image leaves of it goes
+ * to its process only: when that ends, the range has to be free for the next such image.
+ * virtual_mutex must be held by caller.
+ */
+static void open_session_range( const struct pe_image_info *image )
+{
     unsigned int i;
 
-    if (!session_range_count) return;
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (can_leave_base( image )) return;
     for (i = 0; i < session_range_count; i++)
     {
-        if (!session_ranges[i].held) continue;
-        set_mem_area_state( session_ranges[i].base, session_ranges[i].size, AREA_RESERVED );
-        session_ranges[i].held = FALSE;
+        struct session_range *range = &session_ranges[i];
+
+        if (!range->held || range->owner) continue;
+        if (image->base < (ULONG_PTR)range->base || image->base - (ULONG_PTR)range->base >= range->size) continue;
+        change_range_state( range, AREA_FREE, AREA_RESERVED );
+        range->owner = get_process()->unix_process.slot;
     }
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+
+
+/***********************************************************************
+ *           close_session_ranges
+ *
+ * Close the range that a process's main image opened, once the process has no view left. Another
+ * process's view may lie there, if that asked for its address, and stays until its process ends.
+ * A window is given back whole: no other process could have a view there, and the DOS area is
+ * accessible without a view.
+ * virtual_mutex must be held by caller.
+ */
+static void close_session_ranges( unsigned int owner )
+{
+    unsigned int i;
+
+    for (i = 0; i < session_range_count; i++)
+    {
+        struct session_range *range = &session_ranges[i];
+
+        if (!range->held || (range->owner && range->owner != owner)) continue;
+        if (range->window)
+        {
+            if (range->mapped) munmap( range->base, range->size );
+            else anon_mmap_fixed( range->base, range->size, PROT_NONE, MAP_NORESERVE );
+            set_mem_area_state( range->base, range->size, range->mapped ? AREA_FREE : AREA_RESERVED );
+            *range = session_ranges[--session_range_count];
+            i--;
+            continue;
+        }
+        change_range_state( range, AREA_RESERVED, AREA_FREE );
+        range->owner = 0;
+    }
+}
+
+
+/***********************************************************************
+ *           map_session_area
+ *
+ * Map some space inside a reserved area, as map_reserved_area does, but not in a range that is kept
+ * for the main image of another process, or that is its window. virtual_mutex must be held by caller.
+ */
+static void *map_session_area( char *start, char *end, size_t size, int top_down, int unix_prot,
+                               size_t align_mask )
+{
+    unsigned int i;
+    void *ptr;
+
+    for (i = 0; i < session_range_count; i++)
+    {
+        const struct session_range *range = &session_ranges[i];
+        char *low = range->base, *high = low + range->size;
+
+        if (!range->held || start >= high || end <= low) continue;
+        if (range->owner && range->owner == get_process()->unix_process.slot) continue;
+        /* look on both sides of it */
+        if (top_down)
+        {
+            if (end > high && (ptr = map_session_area( high, end, size, top_down, unix_prot, align_mask )))
+                return ptr;
+            return start < low ? map_session_area( start, low, size, top_down, unix_prot, align_mask ) : NULL;
+        }
+        if (start < low && (ptr = map_session_area( start, low, size, top_down, unix_prot, align_mask )))
+            return ptr;
+        return end > high ? map_session_area( high, end, size, top_down, unix_prot, align_mask ) : NULL;
+    }
+    return map_reserved_area( start, end, size, top_down, unix_prot, align_mask );
+}
+
+
+/***********************************************************************
+ *           clip_to_windows
+ *
+ * Whether an address lies in the window of another 32-bit process, all of which is out of reach. A
+ * range around the address ends where such a window begins, or is clipped to the one that it is in.
+ * virtual_mutex must be held by caller.
+ */
+static BOOL clip_to_windows( char *addr, char **start, char **end )
+{
+    unsigned int i;
+    BOOL ret = FALSE;
+
+    for (i = 0; i < session_range_count; i++)
+    {
+        const struct session_range *range = &session_ranges[i];
+        char *low = range->base, *high = low + range->size;
+
+        if (!range->window || range->owner == get_process()->unix_process.slot) continue;
+        if (addr >= high) *start = max( *start, high );
+        else if (addr < low) *end = min( *end, low );
+        else
+        {
+            *start = max( *start, low );
+            *end = min( *end, high );
+            ret = TRUE;
+        }
+    }
+    return ret;
+}
+
+static BOOL is_other_window( const void *addr )
+{
+    char *start = NULL, *end = NULL;
+
+    return clip_to_windows( (char *)addr, &start, &end );
+}
+
+
+/***********************************************************************
+ *           is_closed_range
+ *
+ * Whether some of these addresses are kept for a main image that no process has mapped yet. Their
+ * area says so too, but for the place of a view that another process kept there past the end of the
+ * range's last owner and has freed since.
+ * virtual_mutex must be held by caller.
+ */
+static BOOL is_closed_range( const char *start, const char *end )
+{
+    unsigned int i;
+
+    for (i = 0; i < session_range_count; i++)
+    {
+        const struct session_range *range = &session_ranges[i];
+
+        if (range->held && !range->owner && start < (char *)range->base + range->size &&
+            end > (char *)range->base) return TRUE;
+    }
+    return FALSE;
 }
 
 
@@ -3876,6 +4488,7 @@ static void release_session_ranges(void)
  * no room. In a session of Paneport's single-process mode, addresses that nobody has are taken
  * first, so that the session's own window keeps its size, and the session's after that. Without
  * a session, Wine has reserved nearly everything, so its own come first.
+ * In single-process mode the window is the current process's until that ends.
  * virtual_mutex must be held by caller.
  */
 ULONG_PTR virtual_take_window( ULONG_PTR size, ULONG_PTR guard )
@@ -3883,6 +4496,8 @@ ULONG_PTR virtual_take_window( ULONG_PTR size, ULONG_PTR guard )
 #ifdef _WIN64
     ULONG_PTR limit = (ULONG_PTR)min( user_space_limit, host_addr_space_limit );
     unsigned int pass;
+
+    if (session_range_count == ARRAY_SIZE(session_ranges)) return 0;
 
     for (pass = 0; pass < 2; pass++)
     {
@@ -3892,15 +4507,29 @@ ULONG_PTR virtual_take_window( ULONG_PTR size, ULONG_PTR guard )
         for (base = size; base + size + guard <= limit; base += size)
         {
             char *start = (char *)base - guard;
-            unsigned int area = find_mem_area( start );
+            unsigned int i, area = find_mem_area( start );
 
             if (mem_area_state( area ) != wanted) continue;
             if ((char *)mem_area_end( area ) < start + size + 2 * guard) continue;
+            for (i = 0; i < session_range_count; i++)  /* what is kept for the main images is no part of it */
+                if (session_ranges[i].held && start < (char *)session_ranges[i].base + session_ranges[i].size &&
+                    (char *)session_ranges[i].base < start + size + 2 * guard) break;
+            if (i < session_range_count) continue;
             if (wanted == AREA_FREE &&
                 anon_mmap_tryfixed( start, size + 2 * guard, PROT_NONE, MAP_NORESERVE ) == MAP_FAILED)
                 continue;
             set_mem_area_state( start, size + 2 * guard, AREA_BLOCKED );
             set_mem_area_state( (char *)base + guard, size - guard, AREA_RESERVED );
+            if (paneport_mode)
+            {
+                struct session_range *range = &session_ranges[session_range_count++];
+
+                range->base   = start;
+                range->size   = size + 2 * guard;
+                range->held   = range->window = TRUE;
+                range->mapped = (wanted == AREA_FREE);
+                range->owner  = get_process()->unix_process.slot;
+            }
             return base;
         }
     }
@@ -3951,12 +4580,17 @@ static void *get_host_addr_space_limit(void)
 
 /***********************************************************************
  *           is_emulated_code
+ *
+ * Signal handlers call it too, so it takes no lock. The current process decides whether there is
+ * anything to emulate: the code of a native process beside it has no bits in the map either.
  */
 BOOL is_emulated_code( ULONG_PTR ptr )
 {
-    const UINT64 *map = arm64ec_view->base;
+    const struct file_view *view = ReadPointerAcquire( (void *const volatile *)&arm64ec_view );
+    const UINT64 *map;
     ULONG_PTR page = ptr / page_size;
-    if (!is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
+    if (!view || !is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
+    map = view->base;
     return !((map[page / 64] >> (page & 63)) & 1);
 }
 
@@ -3967,17 +4601,19 @@ BOOL is_emulated_code( ULONG_PTR ptr )
 static void alloc_arm64ec_map(void)
 {
     unsigned int status;
+    struct file_view *view;
     SIZE_T size = ((ULONG_PTR)address_space_limit + page_size) >> (page_shift + 3);  /* one bit per page */
 
     size = ROUND_SIZE( 0, size, host_page_mask );
-    status = map_view( &arm64ec_view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+    status = map_view( &view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
     if (status)
     {
         ERR( "failed to allocate ARM64EC map: %08x\n", status );
         if (paneport_mode) paneport_fatal( "the ARM64EC code map could not be allocated" );
         exit(1);
     }
-    if (peb) peb->EcCodeBitMap = arm64ec_view->base;
+    share_view( view );
+    InterlockedExchangePointer( (void **)&arm64ec_view, view );
 }
 
 
@@ -3996,6 +4632,8 @@ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
     if (size <= offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer )) return;
     if (!cfg->CHPEMetadataPointer) return;
     if (!arm64ec_view) alloc_arm64ec_map();
+    /* the process may have got its PEB before it, or another process, made the map */
+    if (peb && !peb->EcCodeBitMap) peb->EcCodeBitMap = arm64ec_view->base;
     commit_arm64ec_map( view );
     metadata = (void *)(base + (cfg->CHPEMetadataPointer - nt->OptionalHeader.ImageBase));
     *entry_point = redirect_arm64ec_rva( base, nt->OptionalHeader.AddressOfEntryPoint, metadata );
@@ -5036,7 +5674,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     else
     {
         base = wine_server_get_ptr( image_info->base );
-        if ((ULONG_PTR)base != image_info->base) base = NULL;
+        if ((ULONG_PTR)base != image_info->base || can_leave_base( image_info )) base = NULL;
     }
     if (base)
     {
@@ -5120,6 +5758,9 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
+    /* an image in the pool lies where its slot is, whatever base it prefers */
+    if (addr_ptr == &main_module && !pool_image) open_session_range( &pe_mapping->image );
+
 #ifdef __aarch64__
     /* the pool's addresses are given, and a view of it is unmapped as a whole */
     if (pool_image && (offset || (alloc_type & MEM_REPLACE_PLACEHOLDER))) status = STATUS_NOT_SUPPORTED;
@@ -5169,9 +5810,10 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     else delete_view( view );
 
 done:
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    /* before the unlock, at which a thread that has been ended leaves */
     if (needs_close) close( unix_fd );
     if (shared_needs_close) close( shared_fd );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
 }
 
@@ -5307,27 +5949,26 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     else delete_view( view );
 
 done:
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     if (needs_close) close( unix_handle );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return res;
 }
 
 
 /***********************************************************************
  *           virtual_init
+ *
+ * What every process of the Unix process shares. What a process has of its own is set up in
+ * virtual_alloc_first_thread_data and virtual_alloc_first_teb.
  */
 void virtual_init(void)
 {
     void * const low_64k = (void *)0x10000;
     const struct preload_info **preload_info_ptr = dlsym( RTLD_DEFAULT, "wine_main_preload_info" );
     const struct preload_info *preload_info = preload_info_ptr ? *preload_info_ptr : NULL;
-    pthread_mutexattr_t attr;
 
-    pthread_key_create( &thread_data_key, NULL );
-    pthread_mutexattr_init( &attr );
-    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
-    pthread_mutex_init( &virtual_mutex, &attr );
-    pthread_mutexattr_destroy( &attr );
+    init_thread_data_key();
+    init_virtual_mutex();
 
 #ifdef __aarch64__
     host_page_size = sysconf( _SC_PAGESIZE );
@@ -5363,7 +6004,7 @@ void virtual_init(void)
         if (paneport_mode && session_address_limit)
         {
             /* the session reserved its bounded window when it started; the ranges that the
-             * host reserved for the main image come into use when that image is mapped. Nothing
+             * host reserved for main images come into use when such an image is mapped. Nothing
              * is reserved above the kernel's ranges beside it: the map of an iOS app may end a
              * few GiB above them, and all of that would be taken */
             for (unsigned int i = 0; i < session_range_count; i++)
@@ -5537,7 +6178,6 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
 
     if (!is_machine_64bit( pe_mapping->image.machine )) limit_high = (limit_2g - 1) & ~granularity_mask;
     main_module = NULL;
-    release_session_ranges();
 
     /* check if we can replace that mapping with the builtin */
     status = load_builtin( pe_mapping, machine, &main_image_info, &main_module, &size, 0, limit_high, 0 );
@@ -5690,7 +6330,7 @@ static void init_teb( struct thread_data *data, void *ptr )
         teb32->Tib.Self = PtrToUlong( teb32 );
         teb32->Tib.ExceptionList = ~0u;
         teb32->Tib.FiberData = 0x1e00;
-        teb32->ClientId.UniqueProcess = pid;
+        teb32->ClientId.UniqueProcess = data->process->pid;
         teb32->ClientId.UniqueThread  = data->tid;
         teb32->ActivationContextStackPointer = PtrToUlong( &teb32->ActivationContextStack );
         teb32->ActivationContextStack.FrameListCache.Flink =
@@ -5714,7 +6354,7 @@ static void init_teb( struct thread_data *data, void *ptr )
         teb64->Tib.Self = PtrToUlong( teb64 );
         teb64->Tib.ExceptionList = PtrToUlong( teb );
         teb64->Tib.FiberData = 0x1e00;
-        teb64->ClientId.UniqueProcess = pid;
+        teb64->ClientId.UniqueProcess = data->process->pid;
         teb64->ClientId.UniqueThread  = data->tid;
         teb64->ActivationContextStackPointer = PtrToUlong( &teb64->ActivationContextStack );
         teb64->ActivationContextStack.FrameListCache.Flink =
@@ -5731,10 +6371,11 @@ static void init_teb( struct thread_data *data, void *ptr )
     teb->Tib.ExceptionList = (void *)~0u;
 #endif
     teb->Peb = peb;
+    ((struct teb_data *)&teb->GdiTebBatch)->process = &data->process->unix_process;
     teb->Tib.Self = &teb->Tib;
     teb->Tib.StackBase = (void *)~0ul;
     teb->Tib.FiberData = (void *)0x1e00;
-    teb->ClientId = make_client_id( pid, data->tid );
+    teb->ClientId = make_client_id( data->process->pid, data->tid );
     teb->ActivationContextStackPointer = &teb->ActivationContextStack;
     InitializeListHead( &teb->ActivationContextStack.FrameListCache );
     teb->StaticUnicodeString.Buffer = teb->StaticUnicodeBuffer;
@@ -5744,9 +6385,10 @@ static void init_teb( struct thread_data *data, void *ptr )
     list_add_head( &teb_list, &data->entry );
 }
 
-static struct thread_data *init_thread_data( void *ptr )
+static struct thread_data *init_thread_data( void *ptr, struct ntdll_process *process )
 {
     struct thread_data *data = ptr;
+    data->process    = process;
     data->request_fd = -1;
     data->reply_fd   = -1;
     data->wait_fd[0] = -1;
@@ -5765,7 +6407,7 @@ static void set_large_address_space(void)
 
     if (is_machine_64bit( main_image_info.Machine ))
     {
-        wow64_window_drop();
+        wow64_window_drop( get_process() );
         return;
     }
 
@@ -5803,13 +6445,17 @@ static void set_large_address_space(void)
 
 
 /***********************************************************************
- *           virtual_alloc_first_thread_data
+ *           reserve_user_shared_data
+ *
+ * Every process of the Unix process sees the shared user data at one address, which never changes.
  */
-struct thread_data *virtual_alloc_first_thread_data(void)
+static int reserve_user_shared_data(void)
 {
     unsigned int status;
-    struct thread_data *thread_data;
     struct file_view *view;
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
     /* reserve space for shared user data */
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -5827,11 +6473,39 @@ struct thread_data *virtual_alloc_first_thread_data(void)
     user_shared_data = view->base;
 #endif
 
+    share_view( view );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           virtual_alloc_first_thread_data
+ *
+ * Returns NULL in single-process mode when there is no room.
+ */
+struct thread_data *virtual_alloc_first_thread_data(void)
+{
+    static struct unix_once shared_data_once = UNIX_ONCE_INIT;
+    struct ntdll_process *process = get_process();
+    unsigned int status;
+    struct thread_data *thread_data = NULL;
+    struct file_view *view;
+    sigset_t sigset;
+
+    process->space_start = (void *)0x10000;
+    list_init( &process->teb_threads );
+    unix_once( &shared_data_once, reserve_user_shared_data );
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     status = map_view( &view, NULL, signal_stack_mask + 1 + kernel_stack_size, MEM_TOP_DOWN,
                        VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, 4 * limit_4g, 0, 0 );
-    assert( !status );
-    thread_data = init_thread_data( view->base );
-    pthread_setspecific( thread_data_key, thread_data );
+    assert( !status || paneport_mode );
+    if (!status) thread_data = init_thread_data( view->base, process );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+
+    /* only after the lock is given back, which is counted in the data that the thread had until now */
+    if (thread_data) pthread_setspecific( thread_data_key, thread_data );
     return thread_data;
 }
 
@@ -5846,7 +6520,9 @@ void virtual_alloc_first_teb(void)
     struct file_view *view;
     struct thread_data *data = get_thread_data();
     ULONG_PTR limit_low = 0, limit_high = 0;
+    sigset_t sigset;
 
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     set_large_address_space();
 
     teb_block_size = ROUND_SIZE( 0, sizeof(TEB), page_mask );
@@ -5858,6 +6534,13 @@ void virtual_alloc_first_teb(void)
 
     status = map_view( &view, NULL, 16 * teb_block_size, 0,
                        VPROT_READ | VPROT_WRITE, limit_low, limit_high, 0 );
+    if (status && paneport_mode)
+    {
+        /* the other processes go on */
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        ERR( "no room for the TEBs of the process: %08x\n", status );
+        NtTerminateProcess( GetCurrentProcess(), status );
+    }
     assert( !status );
     teb_block = view->base;
     teb_block_pos = 14;
@@ -5874,9 +6557,10 @@ void virtual_alloc_first_teb(void)
     }
     set_protection( view, ptr, 2 * teb_block_size, PAGE_READWRITE );
 
-    if (arm64ec_view) peb->EcCodeBitMap = arm64ec_view->base;
+    if (arm64ec_view && !is_wow64()) peb->EcCodeBitMap = arm64ec_view->base;
     init_teb( data, ptr );
     VIRTUAL_DEBUG_DUMP_VIEW( view );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     wow64_window_map_shared_data();
 }
 
@@ -5949,7 +6633,7 @@ struct thread_data *virtual_alloc_thread_data(void)
     status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, limit_4g, 0, 0 );
     if (!status)
     {
-        data = init_thread_data( view->base );
+        data = init_thread_data( view->base, get_process() );
         VIRTUAL_DEBUG_DUMP_VIEW( view );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -5958,49 +6642,104 @@ struct thread_data *virtual_alloc_thread_data(void)
 
 
 /***********************************************************************
+ *           free_process_memory
+ *
+ * Free a block of private memory of a process. The address may come from memory that the process can
+ * write, so it frees no view of another one. virtual_mutex must be held by caller.
+ */
+static void free_process_memory( struct ntdll_process *process, void *base )
+{
+    struct file_view *view = find_view( base, 0 );
+
+    if (!view || view->base != base || view->owner != process->unix_process.slot) return;
+    if (is_view_valloc( view )) delete_view( view );
+}
+
+
+/***********************************************************************
  *           virtual_free_thread_data
+ *
+ * Free the stacks, the TEB and the data of a thread that has ended or never ran, on another thread
+ * of its process. In single-process mode those of a thread that was killed stay until its process's
+ * memory goes (see join_threads).
  */
 void virtual_free_thread_data( struct thread_data *data )
 {
+    struct ntdll_process *process = data->process;
     TEB *teb;
     void *ptr;
-    SIZE_T size;
     sigset_t sigset;
     WOW_TEB *wow_teb;
 
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!(teb = data->teb)) goto done;
 
-    if (teb->DeallocationStack)
-    {
-        size = 0;
-        NtFreeVirtualMemory( GetCurrentProcess(), &teb->DeallocationStack, &size, MEM_RELEASE );
-    }
+    if (teb->DeallocationStack) free_process_memory( process, teb->DeallocationStack );
 #ifdef __aarch64__
-    if (teb->ChpeV2CpuAreaInfo)
-    {
-        size = 0;
-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
-    }
+    if (teb->ChpeV2CpuAreaInfo) free_process_memory( process, teb->ChpeV2CpuAreaInfo );
 #endif
-    if ((wow_teb = get_wow_teb( teb )) && (ptr = ULongToPtr( wow_teb->DeallocationStack )))
-    {
-        size = 0;
-        NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
-    }
+    /* a 32-bit address, which counts from the start of the process's window */
+    if ((wow_teb = get_wow_teb( teb )) && wow_teb->DeallocationStack)
+        free_process_memory( process, (char *)process->wow_base + wow_teb->DeallocationStack );
 
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     signal_free_thread( teb );
     list_remove( &data->entry );
     ptr = teb;
     if (is_old_wow64()) ptr = (char *)ptr - teb_offset;
-    *(void **)ptr = next_free_teb;
-    next_free_teb = ptr;
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    *(void **)ptr = process->free_tebs;
+    process->free_tebs = ptr;
 
  done:
-    size = 0;
-    ptr = data;
-    NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
+    free_process_memory( process, data );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+
+
+/***********************************************************************
+ *           virtual_reap_process
+ *
+ * Free up to max_views views of a process of single-process mode, once no thread of it is left.
+ * Returns TRUE while some remain: the caller, which belongs to no process, comes back for them, so
+ * that the threads of the other processes wait for a part of the work at most.
+ */
+BOOL virtual_reap_process( struct ntdll_process *process, unsigned int max_views )
+{
+    unsigned int owner = process->unix_process.slot;
+    struct wine_rb_entry *ptr, *next;
+    struct builtin_module *builtin;
+    struct file_view *view;
+    sigset_t sigset;
+    BOOL ret;
+
+    assert( owner );  /* the views without an owner stay as long as the Unix process */
+    if (!mem_areas) return FALSE;  /* the session's first process did not get as far as virtual_init */
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (ptr = rb_head( views_tree.root ); ptr && max_views; ptr = next)
+    {
+        next = rb_next( ptr );
+        view = WINE_RB_ENTRY_VALUE( ptr, struct file_view, entry );
+        if (view->owner != owner) continue;
+        if ((view->protect & SEC_IMAGE) && (builtin = get_builtin_module( view->base )))
+        {
+            builtin->refcount = 1;  /* every reference was the process's */
+            release_builtin_module( view->base );
+        }
+        delete_view( view );
+        max_views--;
+    }
+    if (!(ret = owner_stats[owner].views != 0))
+    {
+        process->teb_memory = NULL;
+        process->tebs_left = 0;
+        process->free_tebs = NULL;
+        list_init( &process->teb_threads );
+        wow64_window_drop( process );
+        close_session_ranges( owner );
+        jit_pool_check_images( process );
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return ret;
 }
 
 
@@ -6033,6 +6772,7 @@ WORD ldt_update_entry( WORD sel, LDT_ENTRY entry )
         if (map_view( &view, NULL, sizeof(*ldt_copy), MEM_TOP_DOWN,
                       VPROT_COMMITTED | VPROT_READ | VPROT_WRITE,
                       is_win64 ? limit_2g : 0, limit_4g, 0 )) return 0;
+        share_view( view );  /* there is one LDT for all processes */
         ldt_copy = view->base;
         if (is_win64) wow_peb->SpareUlongs[0] = PtrToUlong( ldt_copy );
         else peb->SpareUlongs[0] = PtrToUlong( ldt_copy );
@@ -6058,7 +6798,7 @@ NTSTATUS ldt_get_entry( WORD sel, CLIENT_ID client_id, LDT_ENTRY *entry )
     struct ldt_bits bits = { 0 };
     unsigned int idx = sel >> 3;
 
-    if (HandleToULong(client_id.UniqueProcess) == pid)
+    if (HandleToULong(client_id.UniqueProcess) == get_process()->pid)
     {
         if (ldt_copy)
         {
@@ -6299,22 +7039,24 @@ NTSTATUS unixcall_jit_get_write_address( void *args )
 /***********************************************************************
  *           unixcall_jit_get_code_limit
  *
- * Return how many bytes of the JIT code pool generated code can hold at
- * once: the pool without the part that is kept for images.
+ * Return how many bytes of the JIT code pool the generated code of the
+ * process can count on: the room that is kept for it, or the pool without
+ * the part that is kept for images when nothing is.
  */
 NTSTATUS unixcall_jit_get_code_limit( void *args )
 {
     const struct jit_get_code_limit_params *params = args;
+    const size_t budget = get_process()->code_budget;
 
     if (!jit_pool_count) return STATUS_NOT_SUPPORTED;
-    *params->limit = jit_pool_stats.code_limit;
+    *params->limit = budget ? budget : jit_pool_stats.code_limit;
     return STATUS_SUCCESS;
 }
 
 /***********************************************************************
- *           virtual_map_user_shared_data
+ *           map_user_shared_data
  */
-void virtual_map_user_shared_data(void)
+static int map_user_shared_data(void)
 {
     UNICODE_STRING name_str = RTL_CONSTANT_STRING( shared_data_nameW );
     OBJECT_ATTRIBUTES attr = { sizeof(attr), 0, &name_str };
@@ -6324,6 +7066,7 @@ void virtual_map_user_shared_data(void)
 
     if ((status = NtOpenSection( &section, SECTION_ALL_ACCESS, &attr )))
     {
+        if (is_thread_killed( get_thread_data() )) return FALSE;  /* the next process maps it */
         ERR( "failed to open the USD section: %08x\n", status );
         if (paneport_mode) paneport_fatal( "the section of the shared user data could not be opened" );
         exit(1);
@@ -6331,12 +7074,27 @@ void virtual_map_user_shared_data(void)
     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
         (user_shared_data != mmap( user_shared_data, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 )))
     {
+        if (res && is_thread_killed( get_thread_data() )) return FALSE;
         ERR( "failed to remap the process USD: %d\n", res );
         if (paneport_mode) paneport_fatal( "the shared user data could not be mapped again" );
         exit(1);
     }
     if (needs_close) close( fd );
     NtClose( section );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           virtual_map_user_shared_data
+ *
+ * Map the server's section on the page of the shared user data, which later processes find there.
+ */
+void virtual_map_user_shared_data(void)
+{
+    static struct unix_once once = UNIX_ONCE_INIT;
+
+    unix_once( &once, map_user_shared_data );
 }
 
 
@@ -6357,6 +7115,7 @@ void virtual_init_user_shared_data(void)
 
     if ((status = NtOpenSection( &section, SECTION_ALL_ACCESS, &attr )))
     {
+        if (is_thread_killed( get_thread_data() )) return;  /* the next process does it */
         ERR( "failed to open the USD section: %08x\n", status );
         if (paneport_mode) paneport_fatal( "the section of the shared user data could not be opened" );
         exit(1);
@@ -6364,6 +7123,7 @@ void virtual_init_user_shared_data(void)
     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
         (data = mmap( NULL, sizeof(*data), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) == MAP_FAILED)
     {
+        if (res && is_thread_killed( get_thread_data() )) return;
         ERR( "failed to remap the process USD: %d\n", res );
         if (paneport_mode) paneport_fatal( "the shared user data could not be mapped for writing" );
         exit(1);
@@ -6476,7 +7236,7 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
      * resolved here: it is a write to an execute address */
     if (is_jit_pool_page( addr )) return STATUS_ACCESS_VIOLATION;
 
-    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+    lock_virtual_mutex();  /* no need for signal masking inside signal handler */
     vprot = get_host_page_vprot( page );
 
 #if defined(__APPLE__) && defined(__x86_64__)
@@ -6528,7 +7288,9 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
         else if ((vprot & VPROT_CODEWATCH) &&
                  (get_unix_prot( get_page_vprot( addr ) & ~(VPROT_WRITEWATCH | VPROT_CODEWATCH) ) & PROT_WRITE))
         {
-            if (is_inside_syscall( data, (ULONG_PTR)stack ) || is_inside_signal_stack( data, stack ))
+            /* the translator of this process cannot end the watch of another one's page */
+            if (is_inside_syscall( data, (ULONG_PTR)stack ) || is_inside_signal_stack( data, stack ) ||
+                !find_own_view( page, 0 ))
             {
                 if (!lose_code_watch( page )) ret = STATUS_SUCCESS;
             }
@@ -6547,6 +7309,47 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
 
 
 /***********************************************************************
+ *           check_exception_frame
+ *
+ * In single-process mode: whether the frame of an exception can be written. A program's stack pointer
+ * may be anything, and a handler that crashed on it would end every process, not only a thread.
+ * Returns FALSE when it cannot be: the thread then leaves once its signal handler has returned.
+ * The write ends a watch of its pages, as a system call's does. A signal handler calls this.
+ */
+static BOOL check_exception_frame( struct thread_data *data, char *stack, size_t size, EXCEPTION_RECORD *rec )
+{
+    char *page;
+    BYTE vprot;
+    BOOL ret = TRUE;
+
+    if (!paneport_mode) return TRUE;
+    lock_virtual_mutex();  /* no need for signal masking inside signal handler */
+    for (page = ROUND_ADDR( stack, host_page_mask ); page < stack + size; page += host_page_size)
+    {
+        vprot = get_host_page_vprot( page );
+        if (!(get_unix_prot( vprot & ~(VPROT_WRITEWATCH | VPROT_CODEWATCH) ) & PROT_WRITE) ||
+            is_jit_pool_page( page ))
+        {
+            ret = FALSE;
+            break;
+        }
+        if (vprot & VPROT_CODEWATCH) lose_code_watch( page );
+        if (vprot & VPROT_WRITEWATCH)
+        {
+            set_page_vprot_bits( page, host_page_size, 0, VPROT_WRITEWATCH );
+            mprotect_range( page, host_page_size, 0, 0 );
+        }
+    }
+    mutex_unlock( &virtual_mutex );
+    if (ret) return TRUE;
+    ERR( "exception %x at %p has no room on the stack at %p, the thread ends\n",
+         rec->ExceptionCode, rec->ExceptionAddress, stack );
+    mark_thread_killed( data );
+    return FALSE;
+}
+
+
+/***********************************************************************
  *           virtual_setup_exception
  */
 void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t size, EXCEPTION_RECORD *rec )
@@ -6559,12 +7362,19 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         if (is_inside_signal_stack( data, stack ))
         {
             ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
+            if (paneport_mode)
+            {
+                /* the other processes need a lock that the handler holds */
+                if (data->lock_depth > data->signal_depth) paneport_fatal( "a signal handler crashed" );
+                data->lock_depth = data->signal_depth = 0;
+            }
             abort_thread(1);
         }
         WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
               rec->ExceptionAddress, stack, data->teb->DeallocationStack,
               data->teb->Tib.StackLimit, data->teb->Tib.StackBase );
-        return stack - size;
+        stack -= size;
+        return check_exception_frame( data, stack, size, rec ) ? stack : NULL;
     }
 
     stack -= size;
@@ -6575,12 +7385,17 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         UINT diff = stack_info.start + host_page_size - stack;
         ERR( "stack overflow %u bytes addr %p stack %p (%p-%p-%p)\n",
              diff, rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
+        if (paneport_mode)  /* the thread leaves once its signal handler has returned */
+        {
+            mark_thread_killed( data );
+            return NULL;
+        }
         abort_thread(1);
     }
     else if (stack < stack_info.limit)
     {
         char *page = ROUND_ADDR( stack, host_page_mask );
-        mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+        lock_virtual_mutex();  /* no need for signal masking inside signal handler */
         if ((get_host_page_vprot( page ) & VPROT_GUARD) && grow_thread_stack( data, page, &stack_info ))
         {
             rec->ExceptionCode = STATUS_STACK_OVERFLOW;
@@ -6593,7 +7408,7 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
 #elif defined(VALGRIND_MAKE_WRITABLE)
     VALGRIND_MAKE_WRITABLE( stack, size );
 #endif
-    return stack;
+    return check_exception_frame( data, stack, size, rec ) ? stack : NULL;
 }
 
 
@@ -6897,6 +7712,7 @@ void virtual_set_force_exec( BOOL enable )
             /* file mappings are always accessible */
             BYTE commit = is_view_valloc( view ) ? 0 : VPROT_COMMITTED;
 
+            if (!is_own_view( view )) continue;
             mprotect_range( view->base, view->size, commit, 0 );
         }
     }
@@ -6916,7 +7732,7 @@ void virtual_enable_write_exceptions( BOOL enable )
     if (!enable_write_exceptions && enable)  /* change all existing views */
     {
         WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
-            if (set_page_vprot_exec_write_protect( view->base, view->size ))
+            if (is_own_view( view ) && set_page_vprot_exec_write_protect( view->base, view->size ))
                 mprotect_range( view->base, view->size, 0, 0 );
     }
     enable_write_exceptions = enable;
@@ -6937,6 +7753,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     unsigned int vprot;
     BOOL is_dos_memory = FALSE;
     BOOL tier = FALSE;  /* whether the commit may go to Paneport's memory tier */
+    const BOOL ec_map = arm64ec_view && !is_wow64();  /* another process may have made the map */
     struct file_view *view;
     sigset_t sigset;
     SIZE_T size = *size_ptr;
@@ -6992,7 +7809,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         break;
     }
     if (type & MEM_RESERVE_PLACEHOLDER && (protect != PAGE_NOACCESS)) return STATUS_INVALID_PARAMETER;
-    if (!arm64ec_view && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
+    if (!ec_map && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
     {
         /* the translator of a 32-bit process on ARM64 marks its code the same way, so that the code
          * comes from the memory that can run it; such a process has no map of ARM64EC code. The
@@ -7046,12 +7863,12 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     }
     else if (type & MEM_RESET)
     {
-        if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+        if (!(view = find_own_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (!is_jit_pool_address( base )) madvise( base, size, MADV_DONTNEED );
     }
     else  /* commit the pages */
     {
-        if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+        if (!(view = find_visible_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
         else
@@ -7071,7 +7888,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         }
     }
 
-    if (!status && arm64ec_view && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
+    if (!status && ec_map && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
     {
         commit_arm64ec_map( view );
         set_arm64ec_range( base, size );
@@ -7349,7 +8166,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
 #endif
         status = STATUS_INVALID_PARAMETER;
     }
-    else if (!(view = find_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
+    else if (!(view = find_own_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
     else if (!is_view_valloc( view )) status = STATUS_INVALID_PARAMETER;
     else if (!size && base != view->base) status = STATUS_FREE_VM_NOT_AT_BASE;
     else if ((char *)view->base + view->size - base < size && !(type & MEM_COALESCE_PLACEHOLDERS))
@@ -7439,7 +8256,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    if ((view = find_view( base, size )))
+    if ((view = find_visible_view( base, size )))
     {
         /* Make sure all the pages are committed */
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
@@ -7494,7 +8311,10 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
         {
             *region_start = view->base;
             *region_end = (char *)view->base + view->size;
-            return view;
+            if (is_visible_view( view )) return view;
+            /* what another process has is not free, and nothing to see */
+            *fake_reserved = TRUE;
+            return NULL;
         }
     }
     if (is_wow64_window_ptr( base ))  /* a free range of the window ends with it */
@@ -7502,6 +8322,8 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
         *region_start = max( *region_start, (char *)user_space_wow_base );
         *region_end   = min( *region_end, (char *)user_space_wow_base + limit_4g );
     }
+    /* nor is anything of another process's window free */
+    *fake_reserved = clip_to_windows( base, region_start, region_end );
 #ifdef __i386__
     {
         unsigned int area = find_mem_area( base );
@@ -7699,7 +8521,7 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
         info->AllocationProtect = PAGE_NOACCESS;
         info->RegionType = 0; /* FIXME */
         info->RegionSize = region_end - region_start;
-        info->CommitSize = 0;
+        if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId)) info->CommitSize = 0;
     }
 
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -7872,6 +8694,7 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
     struct file_view *view, *prev_view;
     sigset_t sigset;
     BYTE vprot;
+    SIZE_T committed;
 
     if (process != NtCurrentProcess())
     {
@@ -7910,10 +8733,13 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
     {
         if (start < (char *)view->base) start = view->base;
         while (r != ref + count && r->addr < start) ++r;
-        while (start != (char *)view->base + view->size && r != ref + count
+        while (is_visible_view( view ) && start != (char *)view->base + view->size && r != ref + count
                && r->addr < (char *)view->base + view->size)
         {
-            start += get_committed_size( view, start, end - start, &vprot, (BYTE)~(VPROT_WRITEWATCH | VPROT_CODEWATCH) );
+            committed = get_committed_size( view, start, end - start, &vprot,
+                                            (BYTE)~(VPROT_WRITEWATCH | VPROT_CODEWATCH) );
+            if (!committed) goto done;  /* the server does not answer a thread that has been ended */
+            start += committed;
             i = 0;
             while (r + i != ref + count && r[i].addr < start) ++i;
             if (vprot & VPROT_COMMITTED) fill_working_set_info( &data, view, vprot, r, i, info );
@@ -7923,6 +8749,7 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
         view = RB_ENTRY_VALUE( rb_next( &view->entry ), struct file_view, entry );
     }
 
+done:
     free_fill_working_set_info_data( &data );
     if (ref != ref_buffer) free( ref );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -8061,7 +8888,7 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
                                                   &funcs, &entry )))
                 {
                     res[1] = (UINT_PTR)funcs;
-                    if (entry) status = entry();
+                    status = init_unix_library( handle, entry );
                 }
                 if (status) dlclose( handle );
                 else memcpy( buffer, res, min( len, sizeof(res) ));
@@ -8083,6 +8910,26 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
                   process, addr, info_class, buffer, len, res_len);
             return STATUS_INVALID_INFO_CLASS;
     }
+}
+
+
+/***********************************************************************
+ *           can_lock_range
+ *
+ * Whether NtLockVirtualMemory and NtUnlockVirtualMemory may leave a range to the system, which
+ * refuses one with nothing there: in single-process mode, it would take another process's memory
+ * and the host's.
+ */
+static BOOL can_lock_range( const void *addr, size_t size )
+{
+    sigset_t sigset;
+    BOOL ret;
+
+    if (!paneport_mode) return TRUE;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    ret = is_visible_range( addr, size );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return ret;
 }
 
 
@@ -8118,7 +8965,8 @@ NTSTATUS WINAPI NtLockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size, 
     *size = ROUND_SIZE( *addr, *size, page_mask );
     *addr = ROUND_ADDR( *addr, page_mask );
 
-    if (mlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
+    if (!can_lock_range( *addr, *size ) ||
+        mlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
         status = STATUS_ACCESS_DENIED;
     return status;
 }
@@ -8156,7 +9004,8 @@ NTSTATUS WINAPI NtUnlockVirtualMemory( HANDLE process, PVOID *addr, SIZE_T *size
     *size = ROUND_SIZE( *addr, *size, page_mask );
     *addr = ROUND_ADDR( *addr, page_mask );
 
-    if (munlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
+    if (!can_lock_range( *addr, *size ) ||
+        munlock( ROUND_ADDR( *addr, host_page_mask ), ROUND_SIZE( *addr, *size, host_page_mask ) ))
         status = STATUS_ACCESS_DENIED;
     return status;
 }
@@ -8350,7 +9199,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     }
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if (!(view = find_view( addr, 0 )) || is_view_valloc( view )) goto done;
+    if (!(view = find_own_view( addr, 0 )) || is_view_valloc( view )) goto done;
 
     if (flags & MEM_PRESERVE_PLACEHOLDER && !(view->protect & VPROT_PLACEHOLDER))
     {
@@ -8540,7 +9389,7 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, LPCVOID *addr_ptr,
     }
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if (!(view = find_view( addr, *size_ptr ))) status = STATUS_INVALID_PARAMETER;
+    if (!(view = find_visible_view( addr, *size_ptr ))) status = STATUS_INVALID_PARAMETER;
     else
     {
         if (!*size_ptr) *size_ptr = view->size;
@@ -8579,7 +9428,7 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    if (is_write_watch_range( base, size ))
+    if (find_visible_view( base, size ) && is_write_watch_range( base, size ))
     {
         ULONG_PTR pos = 0;
         char *addr = base;
@@ -8632,7 +9481,7 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    if (is_write_watch_range( base, size ))
+    if (find_visible_view( base, size ) && is_write_watch_range( base, size ))
         reset_write_watches( base, size );
     else
         status = STATUS_INVALID_PARAMETER;
@@ -8687,6 +9536,33 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
 
 
 /***********************************************************************
+ *           end_target_code_watches
+ *
+ * End the code watches for a write into another process, as end_code_watches does. An address that a
+ * 32-bit program gives, or one below 4 GiB, means that offset in the window of the target, and only
+ * the server knows which process that is. So the watch of the offset ends in every window: the
+ * translator of a process whose memory stays as it is only translates the page once more.
+ */
+static void end_target_code_watches( char *addr, size_t size )
+{
+    unsigned int i;
+
+    if ((ULONG_PTR)addr >= limit_4g && !is_wow64_window_ptr( addr ))
+    {
+        end_code_watches( addr, size );
+        return;
+    }
+    for (i = 0; i < session_range_count; i++)
+    {
+        const struct ntdll_process *process = get_process_of_slot( session_ranges[i].owner );
+
+        if (!session_ranges[i].window || !process->wow_base) continue;
+        end_code_watches( (char *)process->wow_base + (ULONG)(ULONG_PTR)addr, size );
+    }
+}
+
+
+/***********************************************************************
  *             NtWriteVirtualMemory   (NTDLL.@)
  *             ZwWriteVirtualMemory   (NTDLL.@)
  */
@@ -8697,6 +9573,16 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
 
     if (virtual_check_buffer_for_read( buffer, size ))
     {
+        /* in single-process mode the memory of every process lies here */
+        const BOOL local = paneport_mode || process == GetCurrentProcess();
+        sigset_t sigset;
+
+        if (local)
+        {
+            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+            if (process == GetCurrentProcess()) end_code_watches( addr, size );
+            else end_target_code_watches( addr, size );
+        }
         SERVER_START_REQ( write_process_memory )
         {
             req->handle     = wine_server_obj_handle( process );
@@ -8706,6 +9592,7 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
             size = reply->written;
         }
         SERVER_END_REQ;
+        if (local) server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     }
     else
     {
@@ -8731,8 +9618,8 @@ NTSTATUS WINAPI NtAreMappedFilesTheSame(PVOID addr1, PVOID addr2)
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    view1 = find_view( addr1, 0 );
-    view2 = find_view( addr2, 0 );
+    view1 = find_visible_view( addr1, 0 );
+    view2 = find_visible_view( addr2, 0 );
 
     if (!view1 || !view2)
         status = STATUS_INVALID_ADDRESS;
@@ -8800,7 +9687,7 @@ static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY
     {
         void *base = ROUND_ADDR( addresses[i].VirtualAddress, page_mask );
         SIZE_T size = ROUND_SIZE( addresses[i].VirtualAddress, addresses[i].NumberOfBytes, page_mask );
-        struct file_view *view = find_view( base, size );
+        struct file_view *view = find_visible_view( base, size );
 
         if (!view)
         {
@@ -8900,13 +9787,14 @@ NTSTATUS WINAPI NtFlushInstructionCache( HANDLE handle, const void *addr, SIZE_T
 #ifdef __APPLE__
 
 static kern_return_t (*p_thread_get_register_pointer_values)( thread_t, uintptr_t*, size_t*, uintptr_t* );
-static pthread_once_t tgrpvs_init_once = PTHREAD_ONCE_INIT;
+static struct unix_once tgrpvs_init_once = UNIX_ONCE_INIT;
 
-static void tgrpvs_init(void)
+static int tgrpvs_init(void)
 {
     p_thread_get_register_pointer_values = dlsym( RTLD_DEFAULT, "thread_get_register_pointer_values" );
     if (!p_thread_get_register_pointer_values)
         FIXME( "thread_get_register_pointer_values not supported for NtFlushProcessWriteBuffers\n" );
+    return TRUE;  /* a failure is final too */
 }
 
 /**********************************************************************
@@ -8918,7 +9806,7 @@ NTSTATUS WINAPI NtFlushProcessWriteBuffers(void)
     mach_msg_type_number_t count, i;
     thread_act_array_t threads;
 
-    pthread_once( &tgrpvs_init_once, tgrpvs_init );
+    unix_once( &tgrpvs_init_once, tgrpvs_init );
     if (!p_thread_get_register_pointer_values) return STATUS_SUCCESS;
 
     /* Get references to all threads of this process */
@@ -8943,17 +9831,18 @@ NTSTATUS WINAPI NtFlushProcessWriteBuffers(void)
 #define MEMBARRIER_CMD_PRIVATE_EXPEDITED            0x08
 #define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED   0x10
 
-static pthread_once_t membarrier_init_once = PTHREAD_ONCE_INIT;
+static struct unix_once membarrier_init_once = UNIX_ONCE_INIT;
 
 static int membarrier( int cmd, unsigned int flags, int cpu_id )
 {
     return syscall( __NR_membarrier, cmd, flags, cpu_id );
 }
 
-static void membarrier_init(void)
+static int membarrier_init(void)
 {
     if (membarrier( MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0 ))
         FIXME( "membarrier not supported for NtFlushProcessWriteBuffers\n" );
+    return TRUE;  /* a failure is final too */
 }
 
 /**********************************************************************
@@ -8961,7 +9850,7 @@ static void membarrier_init(void)
  */
 NTSTATUS WINAPI NtFlushProcessWriteBuffers(void)
 {
-    pthread_once( &membarrier_init_once, membarrier_init );
+    unix_once( &membarrier_init_once, membarrier_init );
     membarrier( MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0 );
     return STATUS_SUCCESS;
 }

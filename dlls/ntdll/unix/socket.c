@@ -2,7 +2,7 @@
  * Windows sockets
  *
  * Copyright 2021 Zebediah Figura for CodeWeavers
- * Changed for Paneport on 2026-12-22: moves the pointers of a 32-bit program that travel in 64-bit fields into its window.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: moves the pointers of a 32-bit program that travel in 64-bit fields into its window, and in single-process mode closes the sockets of the sends that a process left unfinished at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -139,6 +139,7 @@ struct async_send_ioctl
     unsigned int count;
     unsigned int iov_cursor;
     int fd;
+    struct list entry;          /* in the process's background_sends, when it has an fd of its own */
     struct iovec iov[1];
 };
 
@@ -1137,6 +1138,48 @@ static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
     return STATUS_SUCCESS;
 }
 
+/* Gives a send that goes on in the background a copy of the socket's fd. The process's record keeps
+ * it, because in single-process mode no exit of a Unix process closes it. */
+static void open_send_fd( struct async_send_ioctl *async, int fd )
+{
+    struct ntdll_process *process = get_process();
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &process->fd_mutex, &sigset );
+    if ((async->fd = dup( fd )) != -1) list_add_tail( &process->background_sends, &async->entry );
+    server_leave_uninterrupted_section( &process->fd_mutex, &sigset );
+}
+
+static void close_send_fd( struct async_send_ioctl *async )
+{
+    struct ntdll_process *process = get_process();
+    sigset_t sigset;
+
+    if (async->fd == -1) return;
+    server_enter_uninterrupted_section( &process->fd_mutex, &sigset );
+    list_remove( &async->entry );
+    server_leave_uninterrupted_section( &process->fd_mutex, &sigset );
+    close( async->fd );
+}
+
+/***********************************************************************
+ *           socket_reap_process
+ *
+ * Closes the sockets of the sends that a process left unfinished, as its exit does upstream, so that
+ * their other ends see the end. On the reaper, once no thread of the process is left.
+ */
+void socket_reap_process( struct ntdll_process *process )
+{
+    struct async_send_ioctl *async, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( async, next, &process->background_sends, struct async_send_ioctl, entry )
+    {
+        list_remove( &async->entry );
+        close( async->fd );
+        free( async );
+    }
+}
+
 static BOOL async_send_proc( void *user, ULONG_PTR *info, unsigned int *status )
 {
     struct async_send_ioctl *async = user;
@@ -1159,7 +1202,7 @@ static BOOL async_send_proc( void *user, ULONG_PTR *info, unsigned int *status )
             return FALSE;
     }
     *info = async->sent_len;
-    if (async->fd != -1) close( async->fd );
+    close_send_fd( async );
     release_fileio( &async->io );
     return TRUE;
 }
@@ -1251,7 +1294,7 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
             {
                 /* Use a local copy of socket fd so the async send works after socket handle is closed. */
                 rem_async->handle = handle;
-                rem_async->fd = dup( fd );
+                open_send_fd( rem_async, fd );
                 rem_async->count = 1;
                 p = (char *)rem_async + offsetof( struct async_send_ioctl, iov[1] );
                 rem_async->iov[0].iov_base = p;
@@ -1289,7 +1332,7 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
 
     if (status != STATUS_PENDING)
     {
-        if (async->fd != -1) close( async->fd );
+        close_send_fd( async );
         release_fileio( &async->io );
     }
 

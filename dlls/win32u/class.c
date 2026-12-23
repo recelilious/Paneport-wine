@@ -4,6 +4,7 @@
  * Copyright 1993, 1996, 2003 Alexandre Julliard
  * Copyright 1995 Martin von Loewis
  * Copyright 1998 Juergen Schmied (jsch)
+ * Changed for Paneport on 2026-12-22: keeps the classes and window procedures of each Windows process apart, frees them at its end, keeps what all share under guards of its own, and does not wait for a class that the server has freed.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -40,7 +41,6 @@ SYSTEM_BASIC_INFORMATION system_info;
 #define MAX_ATOM_LEN  255
 #define IS_INTATOM(x) (((ULONG_PTR)(x) >> 16) == 0)
 
-#define MAX_WINPROCS  4096
 #define WINPROC_PROC16  ((void *)1)  /* placeholder for 16-bit window procs */
 
 typedef struct tagCLASS
@@ -59,10 +59,9 @@ struct builtin_class_descr
     INT        extra;     /* window extra bytes */
     ULONG_PTR  cursor;    /* cursor id */
     HBRUSH     brush;     /* brush or system color */
-    ATOM       atom;      /* class atom */
 };
 
-static struct builtin_class_descr builtin_classes[] =
+static const struct builtin_class_descr builtin_classes[] =
 {
     [NTUSER_WNDPROC_SCROLLBAR] =
     {
@@ -162,37 +161,31 @@ static struct builtin_class_descr builtin_classes[] =
 };
 C_ASSERT( ARRAY_SIZE(builtin_classes) == NTUSER_NB_PROCS );
 
-typedef struct tagWINDOWPROC
-{
-    WNDPROC  procA;    /* ANSI window proc */
-    WNDPROC  procW;    /* Unicode window proc */
-} WINDOWPROC;
-
-static WINDOWPROC winproc_array[MAX_WINPROCS];
-static UINT winproc_used = NTUSER_NB_PROCS;
-static pthread_mutex_t winproc_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static struct list class_list = LIST_INIT( class_list );
-
-HINSTANCE user32_module = 0;
+#define builtin_atoms (get_win32u_process()->classes.atoms)
+#define winproc_array (get_win32u_process()->classes.winprocs)
+#define winproc_used  (get_win32u_process()->classes.winprocs_used)
+#define winproc_lock  (get_win32u_process()->classes.winprocs_lock)
+#define class_list    (get_win32u_process()->classes.list)
 
 /* find an existing winproc for a given function and type */
 /* FIXME: probably should do something more clever than a linear search */
 static WINDOWPROC *find_winproc( WNDPROC func, BOOL ansi )
 {
+    struct class_process *classes = &get_win32u_process()->classes;
+    WINDOWPROC *procs = classes->winprocs;
     unsigned int i;
 
     for (i = 0; i < NTUSER_NB_PROCS; i++)
     {
         /* match either proc, some apps confuse A and W */
-        if (winproc_array[i].procA != func && winproc_array[i].procW != func) continue;
-        return &winproc_array[i];
+        if (procs[i].procA != func && procs[i].procW != func) continue;
+        return &procs[i];
     }
-    for ( ; i < winproc_used; i++)
+    for ( ; i < classes->winprocs_used; i++)
     {
-        if (ansi && winproc_array[i].procA != func) continue;
-        if (!ansi && winproc_array[i].procW != func) continue;
-        return &winproc_array[i];
+        if (ansi && procs[i].procA != func) continue;
+        if (!ansi && procs[i].procW != func) continue;
+        return &procs[i];
     }
     return NULL;
 }
@@ -201,11 +194,13 @@ static WINDOWPROC *find_winproc( WNDPROC func, BOOL ansi )
  * or WINPROC_PROC16 for a handle to a 16-bit proc. */
 static WINDOWPROC *get_winproc_ptr( WNDPROC handle )
 {
+    struct class_process *classes;
     UINT index = LOWORD(handle);
     if (handle != MAKE_WNDPROC(index)) return NULL;
     if (index >= MAX_WINPROCS) return WINPROC_PROC16;
-    if (index >= winproc_used) return NULL;
-    return &winproc_array[index];
+    classes = &get_win32u_process()->classes;
+    if (index >= classes->winprocs_used) return NULL;
+    return &classes->winprocs[index];
 }
 
 /* allocate and initialize a new winproc */
@@ -217,7 +212,7 @@ static inline WINDOWPROC *alloc_winproc_ptr( WNDPROC func, BOOL ansi )
     if (!func) return NULL;
     if ((proc = get_winproc_ptr( func ))) return proc;
 
-    pthread_mutex_lock( &winproc_lock );
+    unix_mutex_lock( &winproc_lock );
 
     /* check if we already have a winproc for that function */
     if (!(proc = find_winproc( func, ansi )))
@@ -234,7 +229,7 @@ static inline WINDOWPROC *alloc_winproc_ptr( WNDPROC func, BOOL ansi )
     }
     else TRACE_(win)( "reusing %p for %p\n", MAKE_WNDPROC(proc - winproc_array), func );
 
-    pthread_mutex_unlock( &winproc_lock );
+    unix_mutex_unlock( &winproc_lock );
     return proc;
 }
 
@@ -319,9 +314,19 @@ DLGPROC get_dialog_proc( DLGPROC ret, BOOL ansi )
     return (DLGPROC)(ansi ? proc->procA : proc->procW);
 }
 
-static void init_user(void)
+static int init_system_info(void)
 {
-    NtQuerySystemInformation( SystemBasicInformation, &system_info, sizeof(system_info), NULL );
+    return !NtQuerySystemInformation( SystemBasicInformation, &system_info, sizeof(system_info), NULL );
+}
+
+/* Runs at the first use of USER or GDI in each process. What all processes share, which is the
+ * system information, the font options and backend (font_init), the gamma ramp and the system DPI
+ * (sysparams_init), is made in the first one, each part under a guard of its own. */
+static int init_user(void)
+{
+    static struct unix_once once = UNIX_ONCE_INIT;
+
+    unix_once( &once, init_system_info );
 
     init_startup_info();
     shared_session_init();
@@ -329,6 +334,7 @@ static void init_user(void)
     sysparams_init();
     winstation_init();
     register_desktop_class();
+    return 1;
 }
 
 /***********************************************************************
@@ -339,7 +345,6 @@ NTSTATUS WINAPI NtUserInitializeClientPfnArrays( const ntuser_client_func_ptr *c
                                                  const ntuser_client_func_ptr *client_workers,
                                                  HINSTANCE user_module )
 {
-    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
     UINT i;
 
     for (i = 0; i < NTUSER_NB_PROCS; i++)
@@ -349,7 +354,7 @@ NTSTATUS WINAPI NtUserInitializeClientPfnArrays( const ntuser_client_func_ptr *c
     }
     user32_module = user_module;
 
-    pthread_once( &init_once, init_user );
+    unix_once( &get_win32u_process()->classes.init_once, init_user );
     return STATUS_SUCCESS;
 }
 
@@ -470,8 +475,9 @@ static NTSTATUS get_shared_class( CLASS *class, struct object_lock *lock, const 
     if (!lock->id || !shared_object_release_seqlock( object, lock->seq ))
     {
         shared_object_acquire_seqlock( object, &lock->seq );
+        /* the server has freed the classes of a process that has been ended */
+        if (!(lock->id = object->id)) return STATUS_INVALID_HANDLE;
         *class_shm = &object->shm.class;
-        lock->id = object->id;
         return STATUS_PENDING;
     }
 
@@ -686,6 +692,14 @@ failed:
 
 }
 
+/* free the classes of a process that has ended; their DCEs and icons are freed with the others */
+void free_process_classes( struct win32u_process *process )
+{
+    CLASS *class, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( class, next, &process->classes.list, CLASS, entry ) free( class );
+}
+
 /***********************************************************************
  *	     NtUserUnregisterClass   (win32u.@)
  */
@@ -875,7 +889,7 @@ INT WINAPI NtUserGetClassName( HWND hwnd, BOOL real, UNICODE_STRING *name )
     if (real && (fnid = get_window_fnid( hwnd )) && (fnid & 0x7fff) < ARRAY_SIZE(builtin_classes))
     {
         get_desktop_window(); /* create the desktop window to trigger builtin class registration */
-        atom = builtin_classes[fnid & 0x7fff].atom;
+        atom = builtin_atoms[fnid & 0x7fff];
         return NtUserGetAtomName( atom, name );
     }
 
@@ -1057,7 +1071,7 @@ WORD get_class_word( HWND hwnd, INT offset )
 ATOM get_builtin_class_atom( enum ntuser_client_procs proc )
 {
     get_desktop_window(); /* create the desktop window to trigger builtin class registration */
-    return builtin_classes[proc].atom;
+    return builtin_atoms[proc];
 }
 
 /***********************************************************************
@@ -1068,7 +1082,8 @@ ATOM get_builtin_class_atom( enum ntuser_client_procs proc )
  */
 static void register_builtin( enum ntuser_client_procs proc )
 {
-    struct builtin_class_descr *descr = builtin_classes + proc;
+    const struct builtin_class_descr *descr = builtin_classes + proc;
+    ATOM *atom = &builtin_atoms[proc];
     UNICODE_STRING name, version = { .Length = 0 };
     WCHAR nameW[64];
     WNDCLASSEXW class =
@@ -1081,7 +1096,13 @@ static void register_builtin( enum ntuser_client_procs proc )
         .lpfnWndProc = MAKE_WNDPROC( proc ),
     };
 
-    if (descr->atom) return; /* already registered */
+    if (*atom) return; /* already registered */
+
+    /* 64-bit Windows use sizeof(UINT64) for all processes, while 32-bit Windows use 6 for extra
+     * bytes size. Civilization II depends on the size being 6, so we use that even in wow64. */
+    if (proc == NTUSER_WNDPROC_EDIT && (sizeof(void *) == 4 || NtCurrentTeb()->WowTebOffset))
+        class.cbWndExtra = 6;
+
     if (descr->cursor)
         class.hCursor = LoadImageW( 0, (const WCHAR *)descr->cursor, IMAGE_CURSOR,
                                     0, 0, LR_SHARED | LR_DEFAULTSIZE );
@@ -1089,22 +1110,18 @@ static void register_builtin( enum ntuser_client_procs proc )
     asciiz_to_unicode( nameW, descr->name );
     RtlInitUnicodeString( &name, nameW );
 
-    if ((descr->atom = NtUserRegisterClassExWOW( &class, &name, &version, NULL, MAKE_FNID(proc), 0, NULL ))) return;
+    if ((*atom = NtUserRegisterClassExWOW( &class, &name, &version, NULL, MAKE_FNID(proc), 0, NULL ))) return;
     if (class.hCursor) NtUserDestroyCursor( class.hCursor, 0 );
 }
 
-static void register_builtins(void)
+/* fails only when its thread is being ended; another thread then registers what is left */
+static int register_builtins(void)
 {
-    struct builtin_class_descr *edit_class = builtin_classes + NTUSER_WNDPROC_EDIT;
     ULONG ret_len, i;
     void *ret_ptr;
 
-    /* 64-bit Windows use sizeof(UINT64) for all processes, while 32-bit Windows use 6 for extra
-     * bytes size. Civilization II depends on the size being 6, so we use that even in wow64. */
-    if (sizeof(void *) == 4 || NtCurrentTeb()->WowTebOffset) edit_class->extra = 6;
-
     for (i = 0; i < ARRAY_SIZE(builtin_classes); i++) if (builtin_classes[i].name) register_builtin( i );
-    KeUserModeCallback( NtUserInitBuiltinClasses, NULL, 0, &ret_ptr, &ret_len );
+    return KeUserModeCallback( NtUserInitBuiltinClasses, NULL, 0, &ret_ptr, &ret_len ) != STATUS_THREAD_IS_TERMINATING;
 }
 
 /***********************************************************************
@@ -1112,8 +1129,7 @@ static void register_builtins(void)
  */
 void register_builtin_classes(void)
 {
-    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
-    pthread_once( &init_once, register_builtins );
+    unix_once( &get_win32u_process()->classes.builtin_once, register_builtins );
 }
 
 /***********************************************************************

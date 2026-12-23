@@ -68,6 +68,8 @@ NTSTATUS unixcall_paneport_take_steam_token( void *args )
     NTSTATUS status;
 
     if (!bridge) return STATUS_NOT_SUPPORTED;
+    /* the token is for the program that the host launched, and for none that this starts */
+    if (!get_process()->launched) return STATUS_ACCESS_DENIED;
 
     /* A token that is taken is gone from the host, so what can be refused is refused first. */
     if (!virtual_check_buffer_for_write( params->size, sizeof(*params->size) ) ||

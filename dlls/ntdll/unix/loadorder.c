@@ -3,6 +3,7 @@
  *
  * Copyright 1999 Bertho Stultiens
  * Copyright 2003 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the registry keys in the record of the process, and reads WINEDLLOVERRIDES once.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -71,10 +72,6 @@ struct version_entry
 
 static const WCHAR separatorsW[] = {',',' ','\t',0};
 
-static HANDLE std_key;
-static HANDLE app_key;
-static BOOL init_done;
-static BOOL main_exe_loaded;
 
 /***************************************************************************
  *	get_version_entry
@@ -278,19 +275,16 @@ static void add_load_order_set( WCHAR *entry )
 
 
 /***************************************************************************
- *	init_load_order
+ *	init_env_load_order
+ *
+ * Reads WINEDLLOVERRIDES, once for all processes, since it is the environment of the Unix process.
  */
-static void init_load_order(void)
+static int init_env_load_order(void)
 {
     WCHAR *entry, *next, *order;
     const char *overrides = getenv( "WINEDLLOVERRIDES" );
 
-    /* @@ Wine registry key: HKCU\Software\Wine\DllOverrides */
-    open_hkcu_key( "Software\\Wine\\DllOverrides", &std_key );
-
-    init_done = TRUE;
-
-    if (!overrides) return;
+    if (!overrides) return TRUE;
     order = entry = malloc( (strlen(overrides) + 1) * sizeof(WCHAR) );
     ntdll_umbstowcs( overrides, strlen(overrides) + 1, order, strlen(overrides) + 1 );
     while (*entry)
@@ -309,6 +303,21 @@ static void init_load_order(void)
         qsort(env_list.order, env_list.count, sizeof(env_list.order[0]), cmp_sort_func);
 
     /* note: we don't free the string because the stored module names point inside it */
+    return TRUE;
+}
+
+
+/***************************************************************************
+ *	init_load_order
+ */
+static void init_load_order( struct ntdll_process *process )
+{
+    static struct unix_once env_once = UNIX_ONCE_INIT;
+
+    /* @@ Wine registry key: HKCU\Software\Wine\DllOverrides */
+    open_hkcu_key( "Software\\Wine\\DllOverrides", &process->dll_overrides_key );
+    unix_once( &env_once, init_env_load_order );
+    process->load_order_init_done = TRUE;
 }
 
 
@@ -483,8 +492,8 @@ void set_load_order_app_name( const WCHAR *app_name )
     const WCHAR *p;
 
     if ((p = wcsrchr( app_name, '\\' ))) app_name = p + 1;
-    app_key = open_app_key( app_name );
-    main_exe_loaded = TRUE;
+    get_process()->app_dll_overrides_key = open_app_key( app_name );
+    get_process()->main_exe_loaded = TRUE;
 }
 
 
@@ -502,8 +511,12 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir
     const WCHAR *path = nt_name->Buffer;
     unsigned int len = nt_name->Length / sizeof(WCHAR);
     WCHAR *module, *basename;
+    struct ntdll_process *process = get_process();
+    HANDLE std_key, app_key;
 
-    if (!init_done) init_load_order();
+    if (!process->load_order_init_done) init_load_order( process );
+    std_key = process->dll_overrides_key;
+    app_key = process->app_dll_overrides_key;
 
     if (len > 4 && !wcsncmp( path, prefixW, 4 ))
     {
@@ -533,7 +546,7 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir
         if (((ret = get_load_order_value( std_key, app_key, basename )) != LO_INVALID))
             goto done;
 
-        if (!main_exe_loaded)  /* if loading the main exe, try native first */
+        if (!process->main_exe_loaded)  /* if loading the main exe, try native first */
         {
             ret = LO_NATIVE_BUILTIN;
             TRACE( "got main exe default %s for %s\n", debugstr_loadorder(ret), debugstr_us(nt_name) );

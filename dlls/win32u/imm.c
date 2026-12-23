@@ -4,6 +4,7 @@
  * Copyright 1998 Patrik Stridvall
  * Copyright 2002, 2003, 2007 CodeWeavers, Aric Stewart
  * Copyright 2022 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-22: keeps the IME state of each Windows process apart, frees it at its end, and counts the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -60,10 +61,11 @@ struct imm_thread_data
     UINT  window_cnt;
 };
 
-static struct list thread_data_list = LIST_INIT( thread_data_list );
-static pthread_mutex_t imm_mutex = PTHREAD_MUTEX_INITIALIZER;
-static struct list ime_updates = LIST_INIT( ime_updates );
-static BOOL disable_ime;
+/* The driver sends an update on a thread of the process that has the window, and a thread of the same
+ * process fetches it, so that the updates are the process's as well. */
+#define thread_data_list (get_win32u_process()->imm.threads)
+#define imm_mutex        (get_win32u_process()->imm.lock)
+#define ime_updates      (get_win32u_process()->imm.updates)
 
 static struct imc *get_imc_ptr( HIMC handle )
 {
@@ -260,9 +262,9 @@ static struct imm_thread_data *get_imm_thread_data(void)
         if (!(data = calloc( 1, sizeof( *data )))) return NULL;
         data->thread_id = GetCurrentThreadId();
 
-        pthread_mutex_lock( &imm_mutex );
+        unix_mutex_lock( &imm_mutex );
         list_add_tail( &thread_data_list, &data->entry );
-        pthread_mutex_unlock( &imm_mutex );
+        unix_mutex_unlock( &imm_mutex );
 
         thread_info->imm_thread_data = data;
     }
@@ -286,7 +288,7 @@ BOOL register_imm_window( HWND hwnd )
 
     TRACE( "(%p)\n", hwnd );
 
-    if (disable_ime || !needs_ime_window( hwnd ))
+    if (get_win32u_process()->imm.disabled || !needs_ime_window( hwnd ))
         return FALSE;
 
     thread_data = get_imm_thread_data();
@@ -342,9 +344,9 @@ BOOL WINAPI NtUserDisableThreadIme( DWORD thread_id )
 
     if (thread_id == -1)
     {
-        disable_ime = TRUE;
+        get_win32u_process()->imm.disabled = TRUE;
 
-        pthread_mutex_lock( &imm_mutex );
+        unix_mutex_lock( &imm_mutex );
         LIST_FOR_EACH_ENTRY( thread_data, &thread_data_list, struct imm_thread_data, entry )
         {
             if (thread_data->thread_id == GetCurrentThreadId()) continue;
@@ -352,7 +354,7 @@ BOOL WINAPI NtUserDisableThreadIme( DWORD thread_id )
             NtUserMessageCall( thread_data->default_hwnd, WM_WINE_DESTROYWINDOW, 0, 0,
                                0, NtUserSendNotifyMessage, FALSE );
         }
-        pthread_mutex_unlock( &imm_mutex );
+        unix_mutex_unlock( &imm_mutex );
     }
     else if (!thread_id || thread_id == GetCurrentThreadId())
     {
@@ -380,14 +382,14 @@ HWND get_default_ime_window( HWND hwnd )
 
         if (!(thread_id = get_window_thread( hwnd, NULL ))) return 0;
 
-        pthread_mutex_lock( &imm_mutex );
+        unix_mutex_lock( &imm_mutex );
         LIST_FOR_EACH_ENTRY( thread_data, &thread_data_list, struct imm_thread_data, entry )
         {
             if (thread_data->thread_id != thread_id) continue;
             ret = thread_data->default_hwnd;
             break;
         }
-        pthread_mutex_unlock( &imm_mutex );
+        unix_mutex_unlock( &imm_mutex );
     }
     else if ((thread_data = get_user_thread_info()->imm_thread_data))
     {
@@ -404,14 +406,26 @@ void cleanup_imm_thread(void)
 
     if (thread_info->imm_thread_data)
     {
-        pthread_mutex_lock( &imm_mutex );
+        unix_mutex_lock( &imm_mutex );
         list_remove( &thread_info->imm_thread_data->entry );
-        pthread_mutex_unlock( &imm_mutex );
+        unix_mutex_unlock( &imm_mutex );
         free( thread_info->imm_thread_data );
         thread_info->imm_thread_data = NULL;
     }
 
     NtUserDestroyInputContext( thread_info->default_imc );
+}
+
+/* free what a process that has ended kept for its threads, and the updates that they did not fetch */
+void free_process_imm( struct win32u_process *process )
+{
+    struct imm_thread_data *data, *next_data;
+    struct ime_update *update, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( data, next_data, &process->imm.threads, struct imm_thread_data, entry )
+        free( data );
+    LIST_FOR_EACH_ENTRY_SAFE( update, next, &process->imm.updates, struct ime_update, entry )
+        free( update );
 }
 
 /*****************************************************************************
@@ -441,8 +455,6 @@ NTSTATUS WINAPI NtUserBuildHimcList( UINT thread_id, UINT count, HIMC *buffer, U
 
 static void post_ime_update( HWND hwnd, UINT cursor_pos, WCHAR **strings, struct ime_update **ret )
 {
-    static UINT ime_update_count;
-
     WCHAR *comp_str = strings[0], *result_str = strings[1];
     UINT id = -1, comp_len, result_len, prev_result_len;
     struct ime_update *update, *previous;
@@ -479,12 +491,12 @@ static void post_ime_update( HWND hwnd, UINT cursor_pos, WCHAR **strings, struct
 
     if (!previous)
     {
-        pthread_mutex_lock( &imm_mutex );
-        id = update->scan = ++ime_update_count;
+        unix_mutex_lock( &imm_mutex );
+        id = update->scan = ++get_win32u_process()->imm.last_update;
         update->vkey = VK_PROCESSKEY;
         update->key_consumed = TRUE;
         list_add_tail( &ime_updates, &update->entry );
-        pthread_mutex_unlock( &imm_mutex );
+        unix_mutex_unlock( &imm_mutex );
 
         NtUserPostMessage( hwnd, WM_WINE_IME_NOTIFY, IMN_WINE_SET_COMP_STRING, id );
     }
@@ -562,11 +574,11 @@ static UINT ime_to_tascii_ex( UINT vkey, UINT lparam, const BYTE *state, COMPOSI
 
     TRACE( "vkey %#x, lparam %#x, state %p, compstr %p, himc %p\n", vkey, lparam, state, compstr, himc );
 
-    pthread_mutex_lock( &imm_mutex );
+    unix_mutex_lock( &imm_mutex );
 
     if (!(update = find_ime_update( vkey, lparam )))
     {
-        pthread_mutex_unlock( &imm_mutex );
+        unix_mutex_unlock( &imm_mutex );
         return STATUS_NOT_FOUND;
     }
 
@@ -601,12 +613,12 @@ static UINT ime_to_tascii_ex( UINT vkey, UINT lparam, const BYTE *state, COMPOSI
     if (compstr->dwSize < needed)
     {
         compstr->dwSize = needed;
-        pthread_mutex_unlock( &imm_mutex );
+        unix_mutex_unlock( &imm_mutex );
         return STATUS_BUFFER_TOO_SMALL;
     }
 
     list_remove( &update->entry );
-    pthread_mutex_unlock( &imm_mutex );
+    unix_mutex_unlock( &imm_mutex );
 
     memset( compstr, 0, sizeof(*compstr) );
     compstr->dwSize = sizeof(*compstr);
@@ -675,9 +687,9 @@ LRESULT ime_driver_call( HWND hwnd, enum wine_ime_call call, WPARAM wparam, LPAR
             else
             {
                 update->key_consumed = !res;
-                pthread_mutex_lock( &imm_mutex );
+                unix_mutex_lock( &imm_mutex );
                 list_add_tail( &ime_updates, &update->entry );
-                pthread_mutex_unlock( &imm_mutex );
+                unix_mutex_unlock( &imm_mutex );
                 res = STATUS_SUCCESS;
             }
 

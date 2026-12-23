@@ -4,6 +4,7 @@
  * Copyright 2005 Juan Lang
  * Copyright 2008 Henri Verbeet
  * Changed for Paneport on 2026-12-22: brought back from the parent of 441ef40813cc for today's interface, iOS, own certificates and a client's ALPN.
+ * Changed for Paneport on 2026-12-23: frees the sessions and credentials that a process leaves at its end, and counts the locks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -49,6 +50,8 @@
 #include "winternl.h"
 
 #include "wine/unixlib.h"
+#include "wine/unix_process.h"
+#include "wine/list.h"
 #include "wine/debug.h"
 #include "secur32_priv.h"
 
@@ -68,8 +71,24 @@ struct schan_buffers
     int current_buffer_idx;
 };
 
+/* What a process has here, in its record (wine/unix_process.h). A process that ends gives nothing back
+ * itself, and in single-process mode the host's process goes on, so what is left then is freed from here. */
+struct schannel_process
+{
+    pthread_mutex_t mutex;       /* guards the two lists */
+    struct list sessions;
+    struct list credentials;
+};
+
+struct mac_credentials
+{
+    struct list entry;           /* in the process's list */
+    CFArrayRef certs;            /* what SSLSetCertificate() takes */
+};
+
 struct mac_session
 {
+    struct list entry;           /* in the process's list */
     SSLContextRef context;
     BOOL server;
     pthread_mutex_t mutex;       /* a program may encrypt and decrypt in two threads, a context allows one */
@@ -81,9 +100,37 @@ struct mac_session
     CFArrayRef peer_chain;
 };
 
+static struct schannel_process *get_schannel_process(void)
+{
+    return get_unix_process()->libs[UNIX_PROCESS_SECUR32];
+}
+
+static void add_to_process(struct list *list, struct list *entry)
+{
+    struct schannel_process *process = get_schannel_process();
+
+    unix_mutex_lock( &process->mutex );
+    list_add_tail( list, entry );
+    unix_mutex_unlock( &process->mutex );
+}
+
+static void remove_from_process(struct list *entry)
+{
+    struct schannel_process *process = get_schannel_process();
+
+    unix_mutex_lock( &process->mutex );
+    list_remove( entry );
+    unix_mutex_unlock( &process->mutex );
+}
+
 static inline struct mac_session *session_from_handle(UINT64 handle)
 {
     return (struct mac_session *)(ULONG_PTR)handle;
+}
+
+static inline struct mac_credentials *credentials_from_handle(UINT64 handle)
+{
+    return (struct mac_credentials *)(ULONG_PTR)handle;
 }
 
 static void init_schan_buffers(struct schan_buffers *s, const SecBufferDesc *desc)
@@ -260,13 +307,14 @@ static NTSTATUS schan_create_session( void *args )
         /* As on Windows the program judges the server's certificate, or schannel's caller does. */
         (!s->server && (status = SSLSetSessionOption( s->context, kSSLSessionOptionBreakOnServerAuth, true ))) ||
         (cred->credentials &&
-         (status = SSLSetCertificate( s->context, (CFArrayRef)(ULONG_PTR)cred->credentials ))))
+         (status = SSLSetCertificate( s->context, credentials_from_handle( cred->credentials )->certs ))))
     {
         ERR( "failed to set up the session: %d\n", (int)status );
         free_session( s );
         return STATUS_INTERNAL_ERROR;
     }
 
+    add_to_process( &get_schannel_process()->sessions, &s->entry );
     *params->session = (ULONG_PTR)s;
     return STATUS_SUCCESS;
 }
@@ -274,8 +322,10 @@ static NTSTATUS schan_create_session( void *args )
 static NTSTATUS schan_dispose_session( void *args )
 {
     const struct session_params *params = args;
+    struct mac_session *s = session_from_handle( params->session );
 
-    free_session( session_from_handle( params->session ) );
+    remove_from_process( &s->entry );
+    free_session( s );
     return STATUS_SUCCESS;
 }
 
@@ -299,7 +349,7 @@ static NTSTATUS schan_handshake( void *args )
     OSStatus err;
     NTSTATUS status;
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     init_schan_buffers( &s->in, params->input );
     s->in.limit = params->input_size;
     init_schan_buffers( &s->out, params->output );
@@ -333,7 +383,7 @@ static NTSTATUS schan_handshake( void *args )
     *params->output_offset = s->out.offset;
     init_schan_buffers( &s->in, NULL );
     init_schan_buffers( &s->out, NULL );
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     return status;
 }
 
@@ -412,9 +462,9 @@ static const struct cipher_suite *get_cipher_suite(struct mac_session *s)
     OSStatus status;
     unsigned int i;
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     status = SSLGetNegotiatedCipher( s->context, &suite );
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     if (status)
     {
         WARN( "SSLGetNegotiatedCipher failed: %d\n", (int)status );
@@ -431,9 +481,9 @@ static DWORD get_protocol(struct mac_session *s, DWORD *version)
     SSLProtocol protocol;
     DWORD flags;
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     if (SSLGetNegotiatedProtocolVersion( s->context, &protocol )) protocol = kSSLProtocolUnknown;
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     switch (protocol)
     {
     case kTLSProtocol1:  *version = 0x301; flags = SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_0_SERVER; break;
@@ -564,7 +614,7 @@ static NTSTATUS schan_get_session_peer_certificate( void *args )
     ULONG *sizes = (ULONG *)params->buffer;
     BYTE *ptr;
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     if (!(chain = get_peer_chain( s )) || !(count = CFArrayGetCount( chain ))) goto done;
 
     size = count * sizeof(*sizes);
@@ -598,7 +648,7 @@ static NTSTATUS schan_get_session_peer_certificate( void *args )
     status = SEC_E_OK;
 
 done:
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     return status;
 }
 
@@ -615,7 +665,7 @@ static NTSTATUS schan_send( void *args )
         return SEC_E_INTERNAL_ERROR;
     }
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     init_schan_buffers( &s->out, params->output );
     flush_pending( s );
 
@@ -637,7 +687,7 @@ static NTSTATUS schan_send( void *args )
     *params->output_buffer_idx = s->out.current_buffer_idx;
     *params->output_offset = s->out.offset;
     init_schan_buffers( &s->out, NULL );
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     return status;
 }
 
@@ -650,7 +700,7 @@ static NTSTATUS schan_recv( void *args )
     SSLSessionState state;
     OSStatus err = noErr;
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     init_schan_buffers( &s->in, params->input );
     s->in.limit = params->input_size;
 
@@ -679,7 +729,7 @@ static NTSTATUS schan_recv( void *args )
     }
 
     init_schan_buffers( &s->in, NULL );
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     if (status == SEC_E_INTERNAL_ERROR) return status;
     *params->length = received;
     return status;
@@ -764,7 +814,7 @@ static NTSTATUS schan_get_application_protocol( void *args )
 
     memset( protocol, 0, sizeof(*protocol) );
     if (!s->protocols) return SEC_E_OK;
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     if (!SSLCopyALPNProtocols( s->context, &answer ) && answer && CFArrayGetCount( answer ) == 1)
         selected = CFArrayGetValueAtIndex( answer, 0 );
     if (selected && CFStringGetBytes( selected, CFRangeMake( 0, CFStringGetLength( selected ) ), kCFStringEncodingASCII,
@@ -777,7 +827,7 @@ static NTSTATUS schan_get_application_protocol( void *args )
         TRACE( "returning %s\n", wine_dbgstr_an( (const char *)protocol->ProtocolId, size ) );
     }
     if (answer) CFRelease( answer );
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     return SEC_E_OK;
 }
 
@@ -913,14 +963,20 @@ static SecKeyRef get_private_key(ULONG key_size, const BYTE *key_blob)
     return key;
 }
 
-/* The credentials are the array that SSLSetCertificate() takes, or 0 without a certificate. The key stays in memory: none of
- * these calls touches a keychain. */
+static void free_credentials(struct mac_credentials *creds)
+{
+    CFRelease( creds->certs );
+    free( creds );
+}
+
+/* The credentials are 0 without a certificate. The key stays in memory: none of these calls touches a keychain. */
 static NTSTATUS schan_allocate_certificate_credentials( void *args )
 {
     const struct allocate_certificate_credentials_params *params = args;
+    struct mac_credentials *creds;
     SecCertificateRef cert = NULL;
     SecIdentityRef identity = NULL;
-    CFArrayRef creds = NULL;
+    CFArrayRef certs = NULL;
     SecKeyRef key = NULL;
     CFDataRef data;
 
@@ -940,14 +996,21 @@ static NTSTATUS schan_allocate_certificate_credentials( void *args )
     }
     if (cert) key = get_private_key( params->key_size, params->key_blob );
     if (key) identity = SecIdentityCreate( NULL, cert, key );
-    if (identity) creds = CFArrayCreate( NULL, (const void **)&identity, 1, &kCFTypeArrayCallBacks );
+    if (identity) certs = CFArrayCreate( NULL, (const void **)&identity, 1, &kCFTypeArrayCallBacks );
 
-    if (!creds) WARN( "no identity: certificate %p, key %p, identity %p\n", cert, key, identity );
+    if (!certs) WARN( "no identity: certificate %p, key %p, identity %p\n", cert, key, identity );
     if (identity) CFRelease( identity );
     if (key) CFRelease( key );
     if (cert) CFRelease( cert );
-    if (!creds) return STATUS_INTERNAL_ERROR;
+    if (!certs) return STATUS_INTERNAL_ERROR;
 
+    if (!(creds = malloc( sizeof(*creds) )))
+    {
+        CFRelease( certs );
+        return STATUS_NO_MEMORY;
+    }
+    creds->certs = certs;
+    add_to_process( &get_schannel_process()->credentials, &creds->entry );
     params->c->credentials = (ULONG_PTR)creds;
     return STATUS_SUCCESS;
 }
@@ -955,9 +1018,47 @@ static NTSTATUS schan_allocate_certificate_credentials( void *args )
 static NTSTATUS schan_free_certificate_credentials( void *args )
 {
     const struct free_certificate_credentials_params *params = args;
+    struct mac_credentials *creds = credentials_from_handle( params->c->credentials );
 
-    if (params->c->credentials) CFRelease( (CFArrayRef)(ULONG_PTR)params->c->credentials );
+    if (!creds) return STATUS_SUCCESS;
+    remove_from_process( &creds->entry );
+    free_credentials( creds );
     return STATUS_SUCCESS;
+}
+
+DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *process )
+{
+    struct schannel_process *state;
+
+    if (!(state = calloc( 1, sizeof(*state) ))) return STATUS_NO_MEMORY;
+    pthread_mutex_init( &state->mutex, NULL );
+    list_init( &state->sessions );
+    list_init( &state->credentials );
+    process->libs[UNIX_PROCESS_SECUR32] = state;
+    return STATUS_SUCCESS;
+}
+
+/***********************************************************************
+ *           __wine_unix_process_reap
+ *
+ * Nobody outside of the process sees a session, and no call here waits for anything, so all is left to
+ * the time after the process's last thread.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *process, enum unix_process_reap step )
+{
+    struct schannel_process *state = process->libs[UNIX_PROCESS_SECUR32];
+    struct mac_credentials *creds, *next_creds;
+    struct mac_session *session, *next_session;
+
+    if (!state || step != UNIX_PROCESS_REAP_FREE) return 1;
+    LIST_FOR_EACH_ENTRY_SAFE( session, next_session, &state->sessions, struct mac_session, entry )
+        free_session( session );
+    LIST_FOR_EACH_ENTRY_SAFE( creds, next_creds, &state->credentials, struct mac_credentials, entry )
+        free_credentials( creds );
+    process->libs[UNIX_PROCESS_SECUR32] = NULL;
+    pthread_mutex_destroy( &state->mutex );
+    free( state );
+    return 1;
 }
 
 static NTSTATUS process_attach( void *args )

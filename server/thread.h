@@ -2,6 +2,8 @@
  * Wine server threads
  *
  * Copyright (C) 1998 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the priority that a thread's class of service follows in single-process mode.
+ * Changed for Paneport on 2026-12-23: keeps the timer that repeats a thread's interruption in single-process mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -80,6 +82,7 @@ struct thread
     int                    unix_pid;      /* Unix pid of client */
     int                    unix_tid;      /* Unix tid of client */
     struct context        *context;       /* current context */
+    struct timeout_user   *interrupt_timeout; /* repeats an interruption until it is answered */
     client_ptr_t           suspend_cookie;/* wait cookie of suspending select */
     client_ptr_t           teb;           /* TEB address (in client address space) */
     client_ptr_t           entry_point;   /* entry point (in client address space) */

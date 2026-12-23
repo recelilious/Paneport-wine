@@ -4,6 +4,7 @@
  * Copyright 1994 Bob Amstadt
  * Copyright 1996, 2001 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: in single-process mode, takes the display driver from the bridge instead of the registry.
+ * Changed for Paneport on 2026-12-22: leaves the loading of the display driver to the next thread when a thread is being ended in it, and lets a later process load it when the first one found no display.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -41,6 +42,7 @@ WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
 static const struct ratio no_dpi;
 static const struct user_driver_funcs lazy_load_driver;
+static void set_missing_funcs( struct user_driver_funcs *driver );
 static struct user_driver_funcs null_user_driver;
 static WCHAR driver_load_error[80];
 
@@ -963,7 +965,8 @@ static const WCHAR guid_key_suffixW[] = {'}','\\','0','0','0','0'};
 
 /* Paneport's single-process mode has no explorer that writes the driver's name into the registry.
  * The session shows its windows with wineios.drv when the host has attached a display by the time
- * of the first window, and has the null driver, whose windows nobody sees, when it has not. */
+ * of the first window, and has the null driver, whose windows nobody sees, when it has not. Later
+ * processes look again (check_display_driver). */
 static BOOL load_paneport_driver( const pp_wine_bridge_t *bridge )
 {
     static const WCHAR driverW[] = {'w','i','n','e','i','o','s','.','d','r','v',0};
@@ -1068,13 +1071,17 @@ static BOOL load_desktop_driver( HWND hwnd )
  * Each entry point simply loads the real driver and chains to it.
  */
 
-static void load_display_driver(void)
+static BOOL load_display_driver(void)
 {
     USEROBJECTFLAGS flags;
     HWINSTA winstation;
 
     if (is_service_process() || !load_desktop_driver( get_desktop_window() ) || user_driver == &lazy_load_driver)
     {
+        /* the driver is the session's, and must not become the null driver for the failure of a
+         * thread that is being ended; the next thread loads it */
+        if (__wine_unix_thread_killed()) return FALSE;
+
         winstation = NtUserGetProcessWindowStation();
         if (!NtUserGetObjectInformation( winstation, UOI_FLAGS, &flags, sizeof(flags), NULL )
             || (flags.dwFlags & WSF_VISIBLE))
@@ -1082,18 +1089,54 @@ static void load_display_driver(void)
 
         __wine_set_user_driver( &null_user_driver, WINE_GDI_DRIVER_VERSION );
     }
+    return TRUE;
 }
 
 static const struct user_driver_funcs *load_driver(void)
 {
-    load_display_driver();
+    static struct user_driver_funcs ended_driver;
+
+    if (!load_display_driver())
+    {
+        /* what a thread that is being ended calls until it leaves; the same pointers each time */
+        set_missing_funcs( &ended_driver );
+        return &ended_driver;
+    }
     update_display_cache( FALSE );
     return user_driver;
+}
+
+static BOOL is_null_driver( const struct user_driver_funcs *driver )
+{
+    return driver->pUpdateDisplayDevices == nulldrv_UpdateDisplayDevices;
+}
+
+/* In single-process mode all processes have the driver that the first of them loaded. When that was
+ * the null driver, each later process looks once for a display that has come since, so that a
+ * program which shows no window does not decide for the others. */
+static void check_display_driver(void)
+{
+    struct win32u_process *process = get_win32u_process();
+
+    if (process->driver_checked || !__wine_paneport_get_bridge()) return;
+    /* the driver's PE half is loaded in a callback, so this waits for a call without the lock */
+    if (__wine_unix_lock_held( &process->user_lock )) return;
+
+    if (!load_desktop_driver( get_desktop_window() ) && !__wine_unix_thread_killed())
+        ERR( "%s\n", debugstr_w(driver_load_error) );
+    if (__wine_unix_thread_killed()) return;
+    process->driver_checked = TRUE;
+    if (is_null_driver( user_driver )) return;
+
+    /* the desktop window has no size yet, and the registry has the null driver's devices */
+    user_driver->pSetDesktopWindow( get_desktop_window() );
+    update_display_cache( TRUE );
 }
 
 void init_display_driver(void)
 {
     if (user_driver == &lazy_load_driver) load_display_driver();
+    else if (is_null_driver( user_driver )) check_display_driver();
 }
 
 /**********************************************************************
@@ -1384,31 +1427,9 @@ static const struct user_driver_funcs lazy_load_driver =
 
 const struct user_driver_funcs *user_driver = &lazy_load_driver;
 
-/******************************************************************************
- *	     __wine_set_user_driver   (win32u.so)
- */
-void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version )
+/* fill in what the driver leaves out */
+static void set_missing_funcs( struct user_driver_funcs *driver )
 {
-    struct user_driver_funcs *driver, *prev;
-
-    if (version != WINE_GDI_DRIVER_VERSION)
-    {
-        ERR( "version mismatch, driver wants %u but win32u has %u\n",
-             version, WINE_GDI_DRIVER_VERSION );
-        return;
-    }
-
-    if (!funcs)
-    {
-        prev = InterlockedExchangePointer( (void **)&user_driver, (void *)&lazy_load_driver );
-        if (prev != &lazy_load_driver)
-            free( prev );
-        return;
-    }
-
-    driver = malloc( sizeof(*driver) );
-    *driver = *funcs;
-
 #define SET_USER_FUNC(name) \
     do { if (!driver->p##name) driver->p##name = nulldrv_##name; } while(0)
 
@@ -1476,10 +1497,42 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(OpenGLInit);
     SET_USER_FUNC(ThreadDetach);
 #undef SET_USER_FUNC
+}
+
+/******************************************************************************
+ *	     __wine_set_user_driver   (win32u.so)
+ */
+void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version )
+{
+    struct user_driver_funcs *driver, *prev;
+
+    if (version != WINE_GDI_DRIVER_VERSION)
+    {
+        ERR( "version mismatch, driver wants %u but win32u has %u\n",
+             version, WINE_GDI_DRIVER_VERSION );
+        return;
+    }
+
+    if (!funcs)
+    {
+        prev = InterlockedExchangePointer( (void **)&user_driver, (void *)&lazy_load_driver );
+        if (prev != &lazy_load_driver)
+            free( prev );
+        return;
+    }
+
+    driver = malloc( sizeof(*driver) );
+    *driver = *funcs;
+    set_missing_funcs( driver );
 
     prev = InterlockedCompareExchangePointer( (void **)&user_driver, driver, (void *)&lazy_load_driver );
     if (prev != &lazy_load_driver)
     {
+        /* In single-process mode a display that came late has its driver take the place of the null
+         * driver, which is not freed, since other threads may be in it and DCs refer to it. */
+        if (__wine_paneport_get_bridge() && is_null_driver( prev ) && !is_null_driver( driver ) &&
+            InterlockedCompareExchangePointer( (void **)&user_driver, driver, prev ) == prev) return;
+
         /* another thread beat us to it */
         free( driver );
         driver = prev;

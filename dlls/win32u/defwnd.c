@@ -4,6 +4,7 @@
  * Copyright 1993, 1996 Alexandre Julliard
  * Copyright 1995 Alex Korobka
  * Copyright 2022 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-22: keeps the menu keys of each Windows process apart.
  * Changed for Paneport on 2026-12-23: carries Wine's commit e93c13bec081 by Rémi Bernon, which frees the bitmaps of icons.
  *
  * This library is free software; you can redistribute it and/or
@@ -39,8 +40,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(win);
 #define KEYDATA_PREVSTATE       0x4000
 
 static const struct ratio no_dpi;
-static short f10_key = 0;
-static short menu_sys_key = 0;
+#define f10_key      (get_win32u_process()->menu_keys.f10)
+#define menu_sys_key (get_win32u_process()->menu_keys.alt)
 
 static BOOL has_dialog_frame( UINT style, UINT ex_style )
 {

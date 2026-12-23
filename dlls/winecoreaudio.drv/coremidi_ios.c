@@ -46,6 +46,17 @@
 #include "wine/unixlib.h"
 
 #include "unixlib.h"
+#include "audio_process.h"
+
+int midi_init_process( struct audio_process *process )
+{
+    return 1;
+}
+
+int midi_reap_process( struct audio_process *process, enum unix_process_reap step )
+{
+    return 1;
+}
 
 /* What a message returns: of the one that asks for the number of devices, that number. */
 static UINT no_device_message( UINT msg )

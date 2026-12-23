@@ -3,6 +3,7 @@
  *
  * Copyright 1993 Robert J. Amstadt
  * Copyright 1995, 2009 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the menu tracking, the menu fonts and the menu bitmaps of each Windows process apart, frees its menus at its end, and ends the tracking of a thread that has been ended.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -151,14 +152,14 @@ typedef struct
 
 /* Use global popup window because there's no way 2 menus can
  * be tracked at the same time.  */
-static HWND top_popup;
-static HMENU top_popup_hmenu;
+#define top_popup       (get_win32u_process()->menus.popup)
+#define top_popup_hmenu (get_win32u_process()->menus.popup_menu)
 
 /* Flag set by NtUserEndMenu() to force an exit from menu tracking */
-static BOOL exit_menu = FALSE;
+#define exit_menu       (get_win32u_process()->menus.exit)
 
-static SIZE menucharsize;
-static UINT od_item_height; /* default owner drawn item height */
+#define menucharsize    (get_win32u_process()->menus.char_size)
+#define od_item_height  (get_win32u_process()->menus.item_height) /* default owner drawn item height */
 
 static HMENU get_control_menu( HWND hwnd )
 {
@@ -638,6 +639,16 @@ HMENU WINAPI NtUserCreatePopupMenu(void)
     return create_menu( TRUE );
 }
 
+/* free a menu that has no handle anymore */
+void free_menu( struct menu *menu )
+{
+    UINT i;
+
+    for (i = 0; i < menu->nItems; i++) free( menu->items[i].text );
+    free( menu->items );
+    free( menu );
+}
+
 /**********************************************************************
  *         NtUserDestroyMenu   (win32u.@)
  */
@@ -664,14 +675,10 @@ BOOL WINAPI NtUserDestroyMenu( HMENU handle )
         int i;
 
         for (i = menu->nItems; i > 0; i--, item++)
-        {
             if (item->fType & MF_POPUP) NtUserDestroyMenu( item->hSubMenu );
-            free( item->text );
-        }
-        free( menu->items );
     }
 
-    free( menu );
+    free_menu( menu );
     return TRUE;
 }
 
@@ -1910,9 +1917,9 @@ INT WINAPI NtUserTranslateAccelerator( HWND hwnd, HACCEL accel, MSG *msg )
 
 static HFONT get_menu_font( BOOL bold )
 {
-    static HFONT menu_font, menu_font_bold;
-
-    HFONT ret = bold ? menu_font_bold : menu_font;
+    struct menu_process *menus = &get_win32u_process()->menus;
+    HFONT *menu_font = bold ? &menus->font_bold : &menus->font;
+    HFONT ret = *menu_font;
 
     if (!ret)
     {
@@ -1929,8 +1936,7 @@ static HFONT get_menu_font( BOOL bold )
         }
         if (!(ret = NtGdiHfontCreate( &ncm.lfMenuFont, sizeof(ncm.lfMenuFont), 0, 0, NULL )))
             return 0;
-        prev = InterlockedCompareExchangePointer( (void **)(bold ? &menu_font_bold : &menu_font),
-                                                  ret, NULL );
+        prev = InterlockedCompareExchangePointer( (void **)menu_font, ret, NULL );
         if (prev)
         {
             /* another thread beat us to it */
@@ -1943,11 +1949,11 @@ static HFONT get_menu_font( BOOL bold )
 
 static HBITMAP get_arrow_bitmap(void)
 {
-    static HBITMAP arrow_bitmap;
+    HBITMAP *arrow_bitmap = &get_win32u_process()->menus.arrow;
 
-    if (!arrow_bitmap)
-        arrow_bitmap = LoadImageW( 0, MAKEINTRESOURCEW(OBM_MNARROW), IMAGE_BITMAP, 0, 0, 0 );
-    return arrow_bitmap;
+    if (!*arrow_bitmap)
+        *arrow_bitmap = LoadImageW( 0, MAKEINTRESOURCEW(OBM_MNARROW), IMAGE_BITMAP, 0, 0, 0 );
+    return *arrow_bitmap;
 }
 
 /* Get the size of a bitmap item */
@@ -2282,11 +2288,11 @@ static void draw_bitmap_item( HWND hwnd, HDC hdc, struct menu_item *item, const 
             }
             else
             {
-                static HBITMAP sys_menu_bmp;
+                HBITMAP *sys_menu_bmp = &get_win32u_process()->menus.close;
 
-                if (!sys_menu_bmp)
-                    sys_menu_bmp = LoadImageW( 0, MAKEINTRESOURCEW(OBM_CLOSE), IMAGE_BITMAP, 0, 0, 0 );
-                bmp = sys_menu_bmp;
+                if (!*sys_menu_bmp)
+                    *sys_menu_bmp = LoadImageW( 0, MAKEINTRESOURCEW(OBM_CLOSE), IMAGE_BITMAP, 0, 0, 0 );
+                bmp = *sys_menu_bmp;
                 if (!NtGdiExtGetObjectW( bmp, sizeof(bm), &bm )) return;
                 /* only use right half of the bitmap */
                 bmp_xoffset = bm.bmWidth / 2;
@@ -4160,6 +4166,11 @@ static BOOL track_menu( HMENU hmenu, UINT flags, int x, int y, HWND hwnd, const 
                     send_message( mt.hOwnerWnd, WM_ENTERIDLE, MSGF_MENU, (LPARAM)win );
                 }
                 NtUserMsgWaitForMultipleObjectsEx( 0, NULL, INFINITE, QS_ALLINPUT, 0 );
+                if (__wine_unix_thread_killed())  /* no message comes anymore */
+                {
+                    msg.message = WM_CANCELMODE;
+                    break;
+                }
             }
         }
 

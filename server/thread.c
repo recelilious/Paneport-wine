@@ -2,7 +2,8 @@
  * Server-side thread management
  *
  * Copyright (C) 1998 Alexandre Julliard
- * Changed for Paneport on 2026-12-22: leaves the priority of a Unix thread alone once its thread is gone, and in single-process mode keeps the class of service that the host or ntdll gave it.
+ * Changed for Paneport on 2026-12-22: leaves the priority of a Unix thread alone once its thread is gone, and in single-process mode keeps the class of service that the host or ntdll gave it and looks up no thread by the id of a Unix process, which all of them share.
+ * Changed for Paneport on 2026-12-23: moves the addresses that a 32-bit program gives for another process's memory into that process's window, and in single-process mode repeats the interruption of a thread until the thread has answered it.
  * Changed for Paneport on 2026-12-23: carries Wine's commit 3d15b75cfa11 by Alexandre Julliard, which clears the error when a descriptor is found.
  *
  * This library is free software; you can redistribute it and/or
@@ -184,6 +185,28 @@ static const struct fd_ops thread_fd_ops =
 };
 
 static struct list thread_list = LIST_INIT(thread_list);
+
+/* In single-process mode a thread is known on Apple's systems by the name of its port in the one
+ * task. The server keeps a send right on it from the thread's first request until it has seen the
+ * thread's end, so that the name stands for no other port in between, whatever the thread does
+ * with its own right. */
+static void set_unix_tid( struct thread *thread, int unix_tid )
+{
+#ifdef __APPLE__
+    if (paneport_mode && mach_port_mod_refs( mach_task_self(), unix_tid, MACH_PORT_RIGHT_SEND, 1 ))
+        unix_tid = -1;
+#endif
+    thread->unix_tid = unix_tid;
+}
+
+static void release_unix_tid( struct thread *thread )
+{
+#ifdef __APPLE__
+    if (!paneport_mode || thread->unix_tid == -1) return;
+    mach_port_deallocate( mach_task_self(), thread->unix_tid );
+    thread->unix_tid = -1;
+#endif
+}
 
 #if defined(__linux__) && defined(RLIMIT_NICE)
 static int nice_limit;
@@ -395,6 +418,7 @@ static inline void init_thread_structure( struct thread *thread )
     thread->unix_pid        = -1;  /* not known yet */
     thread->unix_tid        = -1;  /* not known yet */
     thread->context         = NULL;
+    thread->interrupt_timeout = NULL;
     thread->teb             = 0;
     thread->entry_point     = 0;
     thread->system_regs     = 0;
@@ -607,6 +631,8 @@ static void cleanup_thread( struct thread *thread )
     int i;
 
     cleanup_thread_completion( thread );
+    if (thread->interrupt_timeout) remove_timeout_user( thread->interrupt_timeout );
+    thread->interrupt_timeout = NULL;
     if (thread->context)
     {
         thread->context->status = STATUS_ACCESS_DENIED;
@@ -775,6 +801,9 @@ struct thread *get_thread_from_tid( int tid )
 struct thread *get_thread_from_pid( int pid )
 {
     struct thread *thread;
+
+    /* every process of single-process mode has the pid of the app, so it stands for no thread */
+    if (paneport_mode) return NULL;
 
     LIST_FOR_EACH_ENTRY( thread, &thread_list, struct thread, entry )
     {
@@ -978,13 +1007,30 @@ static void set_thread_info( struct thread *thread,
     }
 }
 
+static void repeat_interruption( void *private );
+
+/* have a thread run its system APCs or hand its registers over. A signal stays pending until the
+ * thread takes it, but what single-process mode has in its place can come before the thread enters
+ * a wait in the kernel, which then goes on. So it is repeated until the thread has answered. */
+static int interrupt_thread( struct thread *thread )
+{
+    if (!send_thread_signal( thread, SIGUSR1 )) return 0;
+    if (paneport_mode && !thread->interrupt_timeout)
+    {
+        /* the call may have waited 100 ms for the thread, and others need the server before the next */
+        set_current_time();
+        thread->interrupt_timeout = add_timeout_user( -TICKS_PER_SEC / 10, repeat_interruption, thread );
+    }
+    return 1;
+}
+
 /* stop a thread (at the Unix level) */
 void stop_thread( struct thread *thread )
 {
     if (thread->context) return;  /* already suspended, no need for a signal */
     if (!(thread->context = create_thread_context( thread ))) return;
     /* can't stop a thread while initialisation is in progress */
-    if (is_process_init_done(thread->process)) send_thread_signal( thread, SIGUSR1 );
+    if (is_process_init_done(thread->process)) interrupt_thread( thread );
 }
 
 /* suspend a thread */
@@ -1457,6 +1503,20 @@ static inline int is_in_apc_wait( struct thread *thread )
     return (is_thread_suspended( thread ) || (thread->wait && (thread->wait->flags & SELECT_INTERRUPTIBLE)));
 }
 
+/* callback for the repetition of an interruption; it ends with the answer, which an emulator gives
+ * before the registers when it has the thread stop at a point of its own */
+static void repeat_interruption( void *private )
+{
+    struct thread *thread = private;
+    struct context *context = thread->context;
+
+    thread->interrupt_timeout = NULL;
+    if ((context && context->status == STATUS_PENDING && !context->cooperative &&
+         is_process_init_done( thread->process )) ||
+        (!list_empty( &thread->system_apc ) && !is_in_apc_wait( thread )))
+        interrupt_thread( thread );
+}
+
 /* queue an existing APC to a given thread */
 static int queue_apc( struct process *process, struct thread *thread, struct thread_apc *apc )
 {
@@ -1484,7 +1544,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
             /* then use the first one that accepts a signal */
             LIST_FOR_EACH_ENTRY( candidate, &process->thread_list, struct thread, proc_entry )
             {
-                if (send_thread_signal( candidate, SIGUSR1 ))
+                if (interrupt_thread( candidate ))
                 {
                     thread = candidate;
                     break;
@@ -1501,7 +1561,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
         /* send signal for system APCs if needed */
         if (queue == &thread->system_apc && list_empty( queue ) && !is_in_apc_wait( thread ))
         {
-            if (!send_thread_signal( thread, SIGUSR1 )) return 0;
+            if (!interrupt_thread( thread )) return 0;
         }
         /* cancel a possible previous APC with the same owner */
         if (apc->owner) thread_cancel_apc( thread, apc->owner, apc->call.type );
@@ -1664,6 +1724,7 @@ void kill_thread( struct thread *thread, int violent_death )
     signal_sync( thread->sync );
     if (violent_death) send_thread_signal( thread, SIGQUIT );
     cleanup_thread( thread );
+    release_unix_tid( thread );
     remove_process_thread( thread->process, thread );
     release_object( thread );
 }
@@ -1802,7 +1863,7 @@ DECL_HANDLER(init_first_thread)
     if (!init_thread( current, req->reply_fd, req->wait_fd )) return;
 
     current->unix_pid = process->unix_pid = req->unix_pid;
-    current->unix_tid = req->unix_tid;
+    set_unix_tid( current, req->unix_tid );
 
     if (!process->parent_id)
         process->affinity = current->affinity = get_thread_affinity( current );
@@ -1840,7 +1901,7 @@ DECL_HANDLER(init_thread)
     }
 
     current->unix_pid = current->process->unix_pid;
-    current->unix_tid = req->unix_tid;
+    set_unix_tid( current, req->unix_tid );
     current->teb      = req->teb;
     current->entry_point = req->entry;
 
@@ -2113,6 +2174,60 @@ invalid_param:
     set_error( STATUS_INVALID_PARAMETER );
 }
 
+/* give a call on the memory of another process the addresses of that process. A limit stays as the
+ * program gave it, because the memory manager of a 32-bit process takes it so. The start address
+ * and the argument of a new thread stay too: a 32-bit process only uses the low half of them. */
+static void set_call_addresses( struct process *process, union apc_call *call )
+{
+    client_ptr_t *addr, *limit_low = NULL, *limit_high = NULL;
+
+    switch (call->type)
+    {
+    case APC_VIRTUAL_ALLOC:
+        addr = &call->virtual_alloc.addr;
+        break;
+    case APC_VIRTUAL_ALLOC_EX:
+        addr = &call->virtual_alloc_ex.addr;
+        limit_low = &call->virtual_alloc_ex.limit_low;
+        limit_high = &call->virtual_alloc_ex.limit_high;
+        break;
+    case APC_VIRTUAL_FREE:
+        addr = &call->virtual_free.addr;
+        break;
+    case APC_VIRTUAL_QUERY:
+        addr = &call->virtual_query.addr;
+        break;
+    case APC_VIRTUAL_PROTECT:
+        addr = &call->virtual_protect.addr;
+        break;
+    case APC_VIRTUAL_FLUSH:
+        addr = &call->virtual_flush.addr;
+        break;
+    case APC_VIRTUAL_LOCK:
+        addr = &call->virtual_lock.addr;
+        break;
+    case APC_VIRTUAL_UNLOCK:
+        addr = &call->virtual_unlock.addr;
+        break;
+    case APC_MAP_VIEW:
+        addr = &call->map_view.addr;
+        break;
+    case APC_MAP_VIEW_EX:
+        addr = &call->map_view_ex.addr;
+        limit_low = &call->map_view_ex.limit_low;
+        limit_high = &call->map_view_ex.limit_high;
+        break;
+    case APC_UNMAP_VIEW:
+        addr = &call->unmap_view.addr;
+        break;
+    default:
+        return;
+    }
+    *addr = get_process_address( process, *addr );
+    if (limit_low) *limit_low = get_program_address( process, *limit_low );
+    if (limit_high) *limit_high = get_program_address( process, *limit_high );
+}
+
 /* queue an APC for a thread or process */
 DECL_HANDLER(queue_apc)
 {
@@ -2216,6 +2331,7 @@ DECL_HANDLER(queue_apc)
             obj_handle_t handle = alloc_handle( current->process, apc, SYNCHRONIZE, 0 );
             if (handle)
             {
+                set_call_addresses( process, &apc->call );
                 if (queue_apc( process, NULL, apc ))
                 {
                     apc->caller = (struct thread *)grab_object( current );

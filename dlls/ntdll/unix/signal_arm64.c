@@ -5,6 +5,7 @@
  * Changed for Paneport on 2026-11-15, 2026-11-16 and 2026-11-22: carries Wine merge request 11638 by trcrsired, rebased onto Wine 11.20, takes the TEB from x18 again instead of TPIDR_EL0, and keeps Wine 11.20's prologues of the syscall and Unix call dispatchers, without the request's global variables.
  * Changed for Paneport on 2026-11-23: in single-process mode, takes faults from the host's signal dispatcher and delivers thread control through SIGUSR2.
  * Changed for Paneport on 2026-11-27 and 2026-12-04: keeps the TEB in the thread's TSD and takes it from there instead of x18, checks the TSD's layout, and in single-process mode sets the syscall frame only for the SIGUSR2 of the system call return's slowpath, which raises it until it does, ends the app for a fault signal that came off the signal stack, and lets a fault signal that came at thread control's trampoline go to the faulting instruction again.
+ * Changed for Paneport on 2026-12-22: in single-process mode, installs its handlers once for all processes, and keeps how many locks lie below the guest code of a callback.
  * Changed for Paneport on 2026-12-23: carries Wine's commit fede0b891ad5 by Jacek Caban, which leaves 16 bytes below the stack pointer alone.
  *
  * This library is free software; you can redistribute it and/or
@@ -365,7 +366,7 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
         *user_context = *context;
         user_context->ContextFlags = CONTEXT_FULL;
         SP_sig(sigcontext) = (ULONG_PTR)user_context;
-        PC_sig(sigcontext) = (ULONG_PTR)pKiUserEmulationDispatcher;
+        PC_sig(sigcontext) = (ULONG_PTR)get_process()->pKiUserEmulationDispatcher;
     }
     else
     {
@@ -793,10 +794,21 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
 static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcontext,
                                    EXCEPTION_RECORD *rec, CONTEXT *context )
 {
-    CHPE_V2_CPU_AREA_INFO *chpe = data->teb->ChpeV2CpuAreaInfo;
+    CHPE_V2_CPU_AREA_INFO *chpe;
     struct exc_stack_layout *stack;
     void *stack_ptr = (void *)(SP_sig(sigcontext) & ~15);
 
+    if (paneport_mode && !data->teb)
+    {
+        /* the thread runs no program and cannot go on: this ends its process */
+        send_debug_event( data, rec, context, FALSE );
+        if (data->lock_depth > data->signal_depth)
+            paneport_fatal( "a thread without a program crashed with a lock held" );
+        PC_sig(sigcontext) = (ULONG_PTR)leave_killed_thread;
+        return;
+    }
+
+    chpe = data->teb->ChpeV2CpuAreaInfo;
     if (!chpe || !chpe->InSimulation)
     {
         NTSTATUS status = send_debug_event( data, rec, context, TRUE );
@@ -810,13 +822,13 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     /* fix up instruction pointer in context for EXCEPTION_BREAKPOINT */
     if (rec->ExceptionCode == EXCEPTION_BREAKPOINT) context->Pc -= 4;
 
-    stack = virtual_setup_exception( data, stack_ptr, sizeof(*stack), rec );
+    if (!(stack = virtual_setup_exception( data, stack_ptr, sizeof(*stack), rec ))) return;
     stack->rec = *rec;
     stack->context = *context;
     context_init_empty_xstate( &stack->context, stack->redzone );
 
     SP_sig(sigcontext) = (ULONG_PTR)stack;
-    PC_sig(sigcontext) = (ULONG_PTR)pKiUserExceptionDispatcher;
+    PC_sig(sigcontext) = (ULONG_PTR)get_process()->pKiUserExceptionDispatcher;
     REGn_sig(18, sigcontext) = (ULONG_PTR)data->teb;
 }
 
@@ -854,7 +866,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     stack->alertable = TRUE;
 
     frame->sp = (ULONG64)stack;
-    frame->pc = (ULONG64)pKiUserApcDispatcher;
+    frame->pc = (ULONG64)get_process()->pKiUserApcDispatcher;
     frame->restore_flags |= CONTEXT_CONTROL;
     syscall_frame_fixup_for_fastpath( frame );
     return status;
@@ -866,7 +878,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
  */
 void call_raise_user_exception_dispatcher( struct thread_data *data )
 {
-    get_syscall_frame(data)->pc = (UINT64)pKiRaiseUserExceptionDispatcher;
+    get_syscall_frame(data)->pc = (UINT64)get_process()->pKiRaiseUserExceptionDispatcher;
 }
 
 
@@ -885,7 +897,7 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
     memmove( &stack->rec, rec, sizeof(*rec) );
     context_init_empty_xstate( &stack->context, stack->redzone );
 
-    frame->pc = (ULONG64)pKiUserExceptionDispatcher;
+    frame->pc = (ULONG64)get_process()->pKiUserExceptionDispatcher;
     frame->sp = (ULONG64)stack;
     frame->restore_flags |= CONTEXT_CONTROL;
     syscall_frame_fixup_for_fastpath( frame );
@@ -932,26 +944,33 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "stp x1, x2, [x29, #0xb0]\n\t"
 
                    "ldr x7, [x4, #0x378]\n\t"     /* thread_data->syscall_frame */
-                   "sub x1, sp, #0x330\n\t"       /* sizeof(struct syscall_frame) */
-                   "str x1, [x4, #0x378]\n\t"     /* thread_data->syscall_frame */
+                   /* The new frame lies above the stack pointer before anything uses it: the code of
+                    * an interruption may run on this stack at any time. */
+                   "sub sp, sp, #0x330\n\t"       /* sizeof(struct syscall_frame) */
+                   "mov x1, sp\n\t"
                    "add x8, x29, #0xd0\n\t"
                    "stp x7, x8, [x1, #0x110]\n\t" /* frame->prev_frame,syscall_cfa */
+                   "str x1, [x4, #0x378]\n\t"     /* thread_data->syscall_frame */
                    "ldr w11, [x4, #0x380]\n\t"    /* thread_data->syscall_trace */
-                   "cbnz x11, 2f\n\t"
-                   /* switch to user stack */
-                   "1:mov sp, x0\n\t"             /* user_sp */
-                   __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") ":\n\t"
-                   "br x3\n"
-                   "2:\tmov x20, x0\n\t"          /* user_sp */
+                   "cbz w11, 1f\n\t"
+                   "mov x20, x0\n\t"              /* user_sp */
                    "mov x21, x3\n\t"              /* func */
-                   "mov sp, x1\n\t"
+                   "mov x22, x4\n\t"              /* teb */
                    "ldr x1, [x20]\n\t"            /* args */
                    "ldp w2, w0, [x20, #8]\n\t"    /* len, id */
                    "str x0, [x29, #0xc0]\n\t"     /* id */
                    "bl " __ASM_NAME("trace_usercall") "\n\t"
                    "mov x0, x20\n\t"              /* user_sp */
                    "mov x3, x21\n\t"
-                   "b 1b" )
+                   "mov x4, x22\n"
+                   "1:\tldr w11, [x4, #0x384]\n"  /* thread_data->killed */
+                   __ASM_LOCAL_LABEL("call_user_mode_callback_tested") ":\n\t"
+                   "cbnz w11, 2f\n\t"
+                   /* switch to user stack */
+                   "mov sp, x0\n\t"               /* user_sp */
+                   __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") ":\n\t"
+                   "br x3\n"
+                   "2:\tbl " __ASM_NAME("leave_killed_thread") )
 
 
 /***********************************************************************
@@ -1050,8 +1069,18 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     struct syscall_frame *frame = get_syscall_frame( data );
     ULONG64 sp = (frame->sp - offsetof( struct callback_stack_layout, args_data[len] ) - 16) & ~15;
     struct callback_stack_layout *stack = (struct callback_stack_layout *)sp;
+    int guest_lock_depth;
+    NTSTATUS status;
 
     if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame) return STATUS_STACK_OVERFLOW;
+
+    if (is_thread_killed( data ) && data->lock_depth)
+    {
+        data->leaving = TRUE;
+        *ret_ptr = NULL;
+        *ret_len = 0;
+        return STATUS_THREAD_IS_TERMINATING;
+    }
 
     stack->args = stack->args_data;
     stack->len  = len;
@@ -1060,7 +1089,13 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     stack->sp   = frame->sp;
     stack->pc   = frame->pc;
     memcpy( stack->args_data, args, len );
-    return call_user_mode_callback( sp, ret_ptr, ret_len, pKiUserCallbackDispatcher, data->teb );
+
+    /* the guest code of the callback runs on top of the locks that the thread holds now */
+    guest_lock_depth = data->guest_lock_depth;
+    data->guest_lock_depth = data->lock_depth;
+    status = call_user_mode_callback( sp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
+    data->guest_lock_depth = guest_lock_depth;
+    return status;
 }
 
 
@@ -1130,6 +1165,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
     }
     if ((frame = get_syscall_frame( data )))
     {
+        if (paneport_mode) paneport_fault_in_call( data, rec, &context->uc_sigmask );
         TRACE( "returning to user mode ip=%p ret=%08x\n", (void *)frame->pc, rec->ExceptionCode );
         REGn_sig(0, context)  = rec->ExceptionCode;
         REGn_sig(18, context) = (ULONG_PTR)data->teb;
@@ -1167,6 +1203,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         if (ESR_ELx_ISS_DFSC(esr) == ESR_ELx_ISS_DFSC_ALIGN_FAULT)
         {
             rec.ExceptionCode = EXCEPTION_DATATYPE_MISALIGNMENT;
+            if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec )) return;
             save_context( &context, sigcontext );
             setup_raise_exception( data, sigcontext, &rec, &context );
             return;
@@ -1220,6 +1257,7 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         }
     }
 
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec )) return;
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -1281,7 +1319,9 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
             rec.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
             rec.NumberParameters = 1;
             rec.ExceptionInformation[0] = context.X[0];
+            if (paneport_mode && is_inside_syscall( data, SP_sig(sigcontext) )) break;
             NtRaiseException( &rec, &context, FALSE );
+            if (is_thread_killed( data )) return;  /* the process ends, and the thread after the handler */
             break;
         case 0xf004:
             rec.ExceptionCode = EXCEPTION_INT_DIVIDE_BY_ZERO;
@@ -1290,6 +1330,7 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         break;
     }
 
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec )) return;
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
 
@@ -1350,6 +1391,7 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionCode = EXCEPTION_FLT_INVALID_OPERATION;
         break;
     }
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec )) return;
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -1365,9 +1407,9 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 
     HANDLE handle;
 
-    if (!p__wine_ctrl_routine) return;
+    if (!get_process()->p__wine_ctrl_routine) return;
     if (!NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
-                           p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
+                           get_process()->p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
         NtClose( handle );
 }
 
@@ -1387,6 +1429,7 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                              .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
 
+    if (paneport_mode && handle_syscall_fault( data, sigcontext, &rec )) return;
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -1406,6 +1449,51 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     if (is_inside_syscall( data, SP_sig(sigcontext) )) abort_thread(0);
     user_mode_abort_thread( 0, get_syscall_frame( data ));
 }
+
+
+#ifdef __APPLE__
+
+/***********************************************************************
+ *           is_user_context
+ *
+ * Whether a signal came in code of the program, or in the last steps of a dispatcher towards it,
+ * after the dispatcher's test of the thread's mark.
+ */
+static BOOL is_user_context( struct thread_data *data, ucontext_t *sigcontext )
+{
+    extern const ULONG_PTR call_user_mode_callback_tested_ptr;
+    extern const ULONG_PTR call_user_mode_callback_user_stack_ptr;
+    extern const ULONG_PTR __wine_syscall_dispatcher_tested_ptr;
+    extern const ULONG_PTR __wine_syscall_dispatcher_user_stack;
+    extern const ULONG_PTR __wine_unix_call_dispatcher_tested_ptr;
+    extern const ULONG_PTR __wine_unix_call_dispatcher_user_stack;
+    ULONG_PTR pc = PC_sig(sigcontext);
+
+    if (!data->teb || is_inside_signal_stack( data, (void *)SP_sig(sigcontext) )) return FALSE;
+    if (!is_inside_syscall( data, SP_sig(sigcontext) )) return TRUE;
+    return ((pc >= call_user_mode_callback_tested_ptr && pc <= call_user_mode_callback_user_stack_ptr) ||
+            (pc >= __wine_syscall_dispatcher_tested_ptr && pc <= __wine_syscall_dispatcher_user_stack) ||
+            (pc >= __wine_unix_call_dispatcher_tested_ptr && pc <= __wine_unix_call_dispatcher_user_stack));
+}
+
+
+/***********************************************************************
+ *           end_paneport_handler
+ *
+ * The last step of each signal handler in single-process mode. A thread that has been ended goes
+ * to its end from here when it would go back to its program, or when it waits where it may be ended
+ * and holds no lock. It does so once the handler has returned, so that the kernel sees no handler
+ * left open.
+ */
+static void end_paneport_handler( struct thread_data *data, ucontext_t *sigcontext )
+{
+    if (!is_thread_killed( data )) return;
+    if (is_user_context( data, sigcontext )) SP_sig(sigcontext) = (ULONG_PTR)get_syscall_frame( data );
+    else if (!data->parked || data->lock_depth) return;
+    PC_sig(sigcontext) = (ULONG_PTR)leave_killed_thread;
+}
+
+#endif
 
 
 /***********************************************************************
@@ -1603,13 +1691,14 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         }
         switch (paneport_take_interrupt( data, sigcontext ))
         {
-        case -1:
-            return;
-        case SIGQUIT:
-            quit_handler( SIGQUIT, siginfo, sigcontext );
-            return;
         case SIGUSR1:
+            enter_signal_handler( data );
             usr1_handler( SIGUSR1, siginfo, sigcontext );
+            leave_signal_handler( data );
+            /* fall through */
+        case SIGQUIT:  /* thread control has set the thread's mark */
+        case -1:
+            end_paneport_handler( data, sigcontext );
             return;
         }
     }
@@ -1632,7 +1721,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         user_context->ContextFlags = CONTEXT_FULL;
         NtGetContextThread( GetCurrentThread(), user_context );
         SP_sig(sigcontext) = (ULONG_PTR)user_context;
-        PC_sig(sigcontext) = (ULONG_PTR)pKiUserEmulationDispatcher;
+        PC_sig(sigcontext) = (ULONG_PTR)get_process()->pKiUserEmulationDispatcher;
     }
     else
     {
@@ -1658,6 +1747,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     sigcontext->uc_mcontext->__ns.__fpcr = frame->fpcr;
     sigcontext->uc_mcontext->__ns.__fpsr = frame->fpsr;
     memcpy( sigcontext->uc_mcontext->__ns.__v, frame->v, sizeof(frame->v) );
+    if (paneport_mode) end_paneport_handler( data, sigcontext );
 #endif
 }
 
@@ -1714,6 +1804,7 @@ static uint32_t paneport_guest_fault( pp_guest_fault_t *fault, void *user_data )
         return PP_GUEST_FAULT_HANDLED;
     paneport_check_fault_stack( data, sigcontext, SP_sig( sigcontext ), PC_sig( sigcontext ) );
 
+    enter_signal_handler( data );
     switch (fault->signal)
     {
     case SIGSEGV:
@@ -1733,11 +1824,34 @@ static uint32_t paneport_guest_fault( pp_guest_fault_t *fault, void *user_data )
         abrt_handler( fault->signal, fault->signal_info, fault->context );
         break;
     default:
+        leave_signal_handler( data );
         return PP_GUEST_FAULT_DECLINED;
     }
+    leave_signal_handler( data );
+    end_paneport_handler( data, sigcontext );
     return PP_GUEST_FAULT_HANDLED;
 }
 
+#endif
+
+
+#ifdef __APPLE__
+/**********************************************************************
+ *		init_paneport_signals
+ *
+ * The handlers of single-process mode, which serve every process: the host's dispatcher keeps the
+ * fault signals, the server sends no SIGUSR1 or SIGQUIT, and no terminal sends SIGINT.
+ */
+static int init_paneport_signals(void)
+{
+    struct sigaction sig_act;
+
+    sig_act.sa_mask = server_block_set;
+    sig_act.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    sig_act.sa_sigaction = usr2_handler;
+    return sigaction( SIGUSR2, &sig_act, &paneport_usr2_previous ) != -1 &&
+           !paneport_set_guest_fault_handler( paneport_guest_fault );
+}
 #endif
 
 
@@ -1757,11 +1871,9 @@ void signal_init_process( TEB *teb )
 #ifdef __APPLE__
     if (paneport_mode)
     {
-        /* the host's dispatcher keeps the fault signals, the server sends no SIGUSR1 or
-         * SIGQUIT, and no terminal sends SIGINT */
-        sig_act.sa_sigaction = usr2_handler;
-        if (sigaction( SIGUSR2, &sig_act, &paneport_usr2_previous ) == -1 ||
-            paneport_set_guest_fault_handler( paneport_guest_fault ))
+        static struct unix_once signals_once = UNIX_ONCE_INIT;
+
+        if (!unix_once( &signals_once, init_paneport_signals ))
             paneport_fatal( "the signal handling of single-process mode could not be set up" );
         return;
     }
@@ -1889,7 +2001,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     context.X1  = (DWORD64)arg;
     context.X18 = (DWORD64)teb;
     context.Sp  = (DWORD64)teb->Tib.StackBase;
-    context.Pc  = (DWORD64)pRtlUserThreadStart;
+    context.Pc  = (DWORD64)get_process()->pRtlUserThreadStart;
 
     if ((i386_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
     {
@@ -1898,7 +2010,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
         i386_context->Eax = (ULONG_PTR)entry;
         i386_context->Ebx = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
         i386_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;
-        i386_context->Eip = pLdrSystemDllInitBlock->pRtlUserThreadStart;
+        i386_context->Eip = get_process()->pLdrSystemDllInitBlock->pRtlUserThreadStart;
         i386_context->SegCs = 0x23;
         i386_context->SegDs = 0x2b;
         i386_context->SegEs = 0x2b;
@@ -1916,7 +2028,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
         arm_context->R0 = (ULONG_PTR)entry;
         arm_context->R1 = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
         arm_context->Sp = get_wow_teb( teb )->Tib.StackBase;
-        arm_context->Pc = pLdrSystemDllInitBlock->pRtlUserThreadStart;
+        arm_context->Pc = get_process()->pLdrSystemDllInitBlock->pRtlUserThreadStart;
         if (arm_context->Pc & 1) arm_context->Cpsr |= 0x20; /* thumb mode */
     }
 
@@ -1932,7 +2044,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     signal_set_full_context( ctx );
 
     frame->sp    = (ULONG64)ctx;
-    frame->pc    = (ULONG64)pLdrInitializeThunk;
+    frame->pc    = (ULONG64)get_process()->pLdrInitializeThunk;
     frame->x[0]  = (ULONG64)ctx;
     frame->x[18] = (ULONG64)teb;
     syscall_frame_fixup_for_fastpath( frame );
@@ -2065,6 +2177,10 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "mov sp, x22\n"
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
+                   __ASM_TSD_TEB("x16")
+                   "ldr w16, [x16, #0x384]\n"   /* thread_data->killed */
+                   __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_tested") ":\n\t"
+                   "cbnz w16, 3f\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
                    "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
@@ -2117,6 +2233,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "mov sp, x17\n\t"
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_user_stack") ":\n\t"
                    "br x16\n"
+                   "3:\tbl " __ASM_NAME("leave_killed_thread") "\n"
 
                    __ASM_LOCAL_LABEL("trace_syscall") ":\n\t"
                    "stp x0, x1, [sp, #-0x40]!\n\t"
@@ -2198,6 +2315,10 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "ldr x16, [x0, x1, lsl 3]\n\t"
                    "mov x0, x2\n\t"             /* args */
                    "blr x16\n\t"
+                   __ASM_TSD_TEB("x16")
+                   "ldr w16, [x16, #0x384]\n"   /* thread_data->killed */
+                   __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_tested") ":\n\t"
+                   "cbnz w16, 1f\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "cbnz w16, " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n\t"
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
@@ -2206,7 +2327,8 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    /* switch to user stack */
                    "mov sp, x16\n\t"
                    __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_user_stack") ":\n\t"
-                   "br x17" )
+                   "br x17\n"
+                   "1:\tbl " __ASM_NAME("leave_killed_thread") )
 
 __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_kernel_stack_ptr"),
                       __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_kernel_stack") )
@@ -2220,5 +2342,12 @@ __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_user_stack"),
 
 __ASM_GLOBAL_POINTER( __ASM_NAME("call_user_mode_callback_user_stack_ptr"),
                       __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") )
+
+__ASM_GLOBAL_POINTER( __ASM_NAME("call_user_mode_callback_tested_ptr"),
+                      __ASM_LOCAL_LABEL("call_user_mode_callback_tested") )
+__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_tested_ptr"),
+                      __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_tested") )
+__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_tested_ptr"),
+                      __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_tested") )
 
 #endif  /* __aarch64__ */

@@ -3,6 +3,9 @@
  *
  * Copyright 1996-1998 Marcus Meissner
  * Copyright 2018, 2020 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the execute flags, the error mode and the process cookie in the record of the process, and wakes the reaper when a process ends itself.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: starts a child as threads of the one Unix process in single-process mode, when the session's rules let it run, counts the memory of a process there by its own views, and attaches no debugger there.
+ * Changed for Paneport on 2026-12-23: hands the class of the test harness to unix_process.c, in every build but those for iOS.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -66,6 +69,8 @@
 #include "winioctl.h"
 #include "ddk/ntddk.h"
 #include "unix_private.h"
+
+#undef peb  /* a member of the server's replies has this name; the record has the process's PEB */
 #include "wine/condrv.h"
 #include "wine/server.h"
 #include "wine/debug.h"
@@ -73,22 +78,24 @@
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
 
-static ULONG execute_flags = MEM_EXECUTE_OPTION_DISABLE;
-
-static UINT process_error_mode;
-ULONG process_cookie = 0xdeadbeef;
+#define execute_flags      (get_process()->execute_flags)
+#define process_error_mode (get_process()->process_error_mode)
 
 static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
 {
-    char **argv, *arg, *src, *dst;
+    char **argv, *arg, *src, *dst, *buffer;
     int argc, in_quotes = 0, bcount = 0, len = cmdline->Length / sizeof(WCHAR);
 
-    if (!(src = malloc( len * 3 + 1 ))) return NULL;
+    if (!(buffer = src = malloc( len * 3 + 1 ))) return NULL;
     len = ntdll_wcstoumbs( cmdline->Buffer, len, src, len * 3, FALSE );
     src[len++] = 0;
 
     argc = reserved + 2 + len / 2;
-    argv = malloc( argc * sizeof(*argv) + len );
+    if (!(argv = malloc( argc * sizeof(*argv) + len )))
+    {
+        free( buffer );
+        return NULL;
+    }
     arg = dst = (char *)(argv + argc);
     argc = reserved;
     while (*src)
@@ -141,6 +148,7 @@ static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
     *dst = 0;
     argv[argc++] = arg;
     argv[argc] = NULL;
+    free( buffer );
     return argv;
 }
 
@@ -419,6 +427,8 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
     {
         if (!(pid = fork()))  /* grandchild */
         {
+            PEB *peb = get_process()->peb_ptr;
+
             if ((peb && peb->ProcessParameters &&
                  params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
                 params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
@@ -471,6 +481,8 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
 {
     pid_t pid, wret;
     int fd[2], status, err;
+
+    if (paneport_mode) return STATUS_NOT_SUPPORTED;
 
 #ifdef HAVE_PIPE2
     if (pipe2( fd, O_CLOEXEC ) == -1)
@@ -589,6 +601,8 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
     {
         if (!(pid = fork()))  /* grandchild */
         {
+            const PEB *peb = get_process()->peb_ptr;
+
             close( fd[0] );
 
             if ((peb && peb->ProcessParameters &&
@@ -707,6 +721,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     const PS_ATTRIBUTE *handles_attr = NULL, *jobs_attr = NULL;
     data_size_t handles_size, jobs_size;
     obj_handle_t *handles, *jobs;
+    struct ntdll_process *new_process = NULL;
+    unsigned int client = 0, role = 0;
+    char **argv = NULL;
 
     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
     {
@@ -756,12 +773,17 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     TRACE( "%s image %s cmdline %s parent %p machine %x\n", debugstr_us( &path ),
            debugstr_us( &params->ImagePathName ), debugstr_us( &params->CommandLine ), parent, machine );
 
-    unixdir = get_unix_curdir( params );
+    /* a debugger stops the threads of a process, which can hold locks that all processes share there */
+    if (paneport_mode && debug) return STATUS_NOT_SUPPORTED;
+
+    /* only a Unix process has a current folder of its own */
+    unixdir = paneport_mode ? -1 : get_unix_curdir( params );
 
     InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
     if ((status = get_pe_file_info( &attr, &nt_name, &unix_name, &file_handle, &pe_info )))
     {
-        if (status == STATUS_INVALID_IMAGE_NOT_MZ && !fork_and_exec( &attr, unix_name, unixdir, params ))
+        if (status == STATUS_INVALID_IMAGE_NOT_MZ && !paneport_mode &&
+            !fork_and_exec( &attr, unix_name, unixdir, params ))
         {
             *process_handle_ptr = *thread_handle_ptr = 0;
             memset( info, 0, sizeof(*info) );
@@ -776,6 +798,17 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         machine = pe_info.machine;
         if (is_arm64ec() && pe_info.is_hybrid && machine == IMAGE_FILE_MACHINE_ARM64)
             machine = main_image_info.Machine;
+    }
+    if (paneport_mode)
+    {
+        if ((status = paneport_check_program( attr.ObjectName, unix_name, &params->CommandLine, &role )))
+            goto done;
+        paneport_wait_for_reaper();
+        if (!(argv = build_argv( &params->CommandLine, 1 )))
+        {
+            status = STATUS_NO_MEMORY;
+            goto done;
+        }
     }
     if (!(startup_info = create_startup_info( attr.ObjectName, process_flags, params, &pe_info, &startup_info_size )))
         goto done;
@@ -794,6 +827,20 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         free( objattr );
         free( handles );
         goto done;
+    }
+
+    if (paneport_mode)
+    {
+        /* a thread that is killed from here on leaves once the new process has a thread, or is gone */
+        enter_unix_lock();
+        if ((status = paneport_new_process( role, &new_process, &client )))
+        {
+            free( objattr );
+            free( handles );
+            free( jobs );
+            leave_unix_lock();
+            goto done;
+        }
     }
 
     /* create the socket for the new process */
@@ -827,6 +874,8 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         req->socket_fd      = socketfd[1];
         req->access         = process_access;
         req->machine        = machine;
+        req->client         = client;
+        req->role           = role;
         req->info_size      = startup_info_size;
         req->handles_size   = handles_size;
         req->jobs_size      = jobs_size;
@@ -863,6 +912,8 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         goto done;
     }
 
+    if (new_process && (status = paneport_register_process( new_process ))) goto done;
+
     if ((status = wine_server_alloc_object_attributes( thread_attr, &objattr, &attr_len ))) goto done;
 
     SERVER_START_REQ( new_thread )
@@ -884,10 +935,23 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
 
     /* create the child process */
 
-    if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info ))) goto done;
+    if (new_process)
+    {
+        /* whether it gets its thread or not, the server reports its end from now on */
+        status = paneport_spawn_process( new_process, socketfd[0], argv );
+        new_process = NULL;
+        argv = NULL;
+        socketfd[0] = -1;
+        leave_unix_lock();
+        if (status) goto done;
+    }
+    else
+    {
+        if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info ))) goto done;
 
-    close( socketfd[0] );
-    socketfd[0] = -1;
+        close( socketfd[0] );
+        socketfd[0] = -1;
+    }
 
     /* wait for the new process info to be ready */
 
@@ -951,11 +1015,14 @@ done:
     if (process_handle) NtClose( process_handle );
     if (thread_handle) NtClose( thread_handle );
     if (socketfd[0] != -1) close( socketfd[0] );
+    if (new_process) paneport_drop_process( new_process );
     if (unixdir != -1) close( unixdir );
+    free( argv );
     free( startup_info );
     free( winedebug );
     free( unix_name );
     free( nt_name.Buffer );
+    if (new_process) leave_unix_lock();
     return status;
 }
 
@@ -978,7 +1045,21 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
     SERVER_END_REQ;
     if (self)
     {
-        if (!handle) process_exiting = TRUE;
+        struct thread_data *data = get_thread_data();
+
+        if (!handle)
+        {
+            process_exiting = TRUE;
+            if (paneport_mode)
+            {
+                paneport_wake_reaper();
+                /* The program's last steps, such as its DLLs' own ends, run without the other threads:
+                 * these leave the calls that they are in first. A lock that this thread holds could keep
+                 * one of them there, so with a lock there are no last steps. */
+                if (data->lock_depth || !paneport_wait_for_threads()) abort_process( exit_code );
+            }
+        }
+        else if (data->signal_depth) mark_thread_killed( data );  /* it leaves after the handler */
         else if (process_exiting) exit_process( exit_code );
         else abort_process( exit_code );
     }
@@ -1003,6 +1084,16 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
         pvmi->PagefileUsage = info.virtual_size;
         pvmi->WorkingSetSize = info.resident_size;
         pvmi->PeakWorkingSetSize = info.resident_size_max;
+    }
+#endif
+#ifdef TASK_VM_INFO
+    if (paneport_mode)  /* the memory that the system counts as the app's own */
+    {
+        task_vm_info_data_t vm_info;
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+
+        if (task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count ) == KERN_SUCCESS)
+            pvmi->PagefileUsage = vm_info.phys_footprint;
     }
 #endif
 }
@@ -1074,6 +1165,23 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
 }
 
 #endif
+
+/***********************************************************************
+ *           fill_paneport_vm_counters
+ *
+ * The counters of a process of single-process mode. The working set is the app's, in which all of
+ * them run. What a process has of its own is the size of its views, with the pages that are only
+ * reserved, so that its private memory is no more than the app's.
+ */
+void fill_paneport_vm_counters( VM_COUNTERS_EX *pvmi, DWORD pid )
+{
+    struct wine_process_memory_stats stats;
+
+    if (!paneport_get_process_memory( pid, &stats )) return;  /* it has ended */
+    fill_vm_counters( pvmi, -1 );
+    pvmi->VirtualSize = pvmi->PeakVirtualSize = stats.bytes;
+    pvmi->PagefileUsage = pvmi->PeakPagefileUsage = min( stats.bytes, pvmi->PagefileUsage );
+}
 
 #define UNIMPLEMENTED_INFO_CLASS(c) \
     case c: \
@@ -1193,7 +1301,20 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                 else
                 {
                     memset(&pvmi, 0, sizeof(pvmi));
-                    if (handle == GetCurrentProcess()) fill_vm_counters( &pvmi, -1 );
+                    if (paneport_mode)
+                    {
+                        DWORD pid = 0;
+
+                        SERVER_START_REQ( get_process_info )
+                        {
+                            req->handle = wine_server_obj_handle( handle );
+                            if (!(ret = wine_server_call( req ))) pid = reply->pid;
+                        }
+                        SERVER_END_REQ;
+                        if (ret) break;
+                        fill_paneport_vm_counters( &pvmi, pid );
+                    }
+                    else if (handle == GetCurrentProcess()) fill_vm_counters( &pvmi, -1 );
                     else
                     {
                         SERVER_START_REQ(get_process_vm_counters)
@@ -1426,7 +1547,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         len = sizeof(ULONG_PTR);
         if (size != len) return STATUS_INFO_LENGTH_MISMATCH;
         if (handle == GetCurrentProcess())
-            *(ULONG_PTR *)info = is_old_wow64() ? (ULONG_PTR)peb : (ULONG_PTR)wow_peb;
+            *(ULONG_PTR *)info = is_old_wow64() ? (ULONG_PTR)get_process()->peb_ptr : (ULONG_PTR)wow_peb;
         else
         {
             ULONG_PTR val = 0;
@@ -1666,6 +1787,10 @@ NTSTATUS WINAPI NtWow64QueryInformationProcess64( HANDLE handle, PROCESSINFOCLAS
 NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size )
 {
     unsigned int ret = STATUS_SUCCESS;
+
+#ifdef ProcessPaneportHarnessCall
+    if (class == ProcessPaneportHarnessCall) return paneport_harness_call( info, size );
+#endif
 
     switch (class)
     {
@@ -1963,6 +2088,8 @@ NTSTATUS WINAPI NtGetNextProcess( HANDLE process, ACCESS_MASK access, ULONG attr
 NTSTATUS WINAPI NtDebugActiveProcess( HANDLE process, HANDLE debug )
 {
     unsigned int ret;
+
+    if (paneport_mode) return STATUS_NOT_SUPPORTED;  /* as for a new process */
 
     SERVER_START_REQ( debug_process )
     {

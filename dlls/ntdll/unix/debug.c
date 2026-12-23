@@ -3,6 +3,7 @@
  *
  * Copyright 2000 Alexandre Julliard
  * Changed for Paneport on 2026-11-25: in single-process mode, ends the app through the host instead of exiting after the help of WINEDEBUG.
+ * Changed for Paneport on 2026-12-22: keeps the options of WINEDEBUG for every process of single-process mode, instead of the copy in the PEB of one.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -343,7 +344,7 @@ int __cdecl __wine_dbg_header( enum __wine_debug_class cls, struct __wine_debug_
             UINT ticks = NtGetTickCount();
             pos += snprintf( pos, sizeof(info->output) - (pos - info->output), "%3u.%03u:", ticks / 1000, ticks % 1000 );
         }
-        if (TRACE_ON(pid)) pos += snprintf( pos, sizeof(info->output) - (pos - info->output), "%04x:", pid );
+        if (TRACE_ON(pid)) pos += snprintf( pos, sizeof(info->output) - (pos - info->output), "%04x:", get_process()->pid );
         if (data->tid) pos += snprintf( pos, sizeof(info->output) - (pos - info->output), "%04x:", data->tid );
     }
     if (function && cls < ARRAY_SIZE( classes ))
@@ -354,7 +355,20 @@ int __cdecl __wine_dbg_header( enum __wine_debug_class cls, struct __wine_debug_
 }
 
 /***********************************************************************
+ *		dbg_init_options
+ *
+ * Reads WINEDEBUG before two threads could do it at the same time.
+ */
+void dbg_init_options(void)
+{
+    if (nb_debug_options == -1) init_options();
+}
+
+/***********************************************************************
  *		dbg_init
+ *
+ * Copies the options to the PE side of the process. In single-process mode the Unix side keeps its
+ * own copy, since it serves every process and outlives this one.
  */
 void dbg_init(void)
 {
@@ -364,8 +378,11 @@ void dbg_init(void)
 
     options = (struct __wine_debug_channel *)((char *)peb + (is_win64 ? 2 : 1) * page_size);
     memcpy( options, debug_options, nb_debug_options * sizeof(*options) );
-    free( debug_options );
-    debug_options = options;
+    if (!paneport_mode)
+    {
+        free( debug_options );
+        debug_options = options;
+    }
     options[nb_debug_options] = default_option;
 }
 

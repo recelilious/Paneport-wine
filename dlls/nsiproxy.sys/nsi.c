@@ -3,6 +3,7 @@
  *
  * Copyright 2021 Huw Davies
  * Changed for Paneport on 2026-12-22 and 2026-12-23: answers nsi.dll inside the process in single-process mode, and leaves out change notifications in the iOS build.
+ * Changed for Paneport on 2026-12-23: reads the caller's buffer before it blocks signals.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -437,17 +438,24 @@ static NTSTATUS unix_nsi_in_process_init( void *args )
     return __wine_paneport_get_bridge() ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
 }
 
-static NTSTATUS in_process_ioctl( const struct nsiproxy_in_process_ioctl_params *params, const void *in,
+static NTSTATUS in_process_ioctl( const struct nsiproxy_in_process_ioctl_params *params, const void *user_in,
                                   void *user_out )
 {
-    void *out;
+    void *in, *out;
     sigset_t blocked, old;
     NTSTATUS status;
 
     if (!__wine_paneport_get_bridge()) return STATUS_NOT_SUPPORTED;
 
-    /* The caller's buffer may be bad, and a fault leaves this call at once, so it is written last. */
-    if (!(out = calloc( 1, max( params->out_size, 1 )))) return STATUS_NO_MEMORY;
+    /* The caller's buffers may be bad, and a fault leaves this call at once, so the one is read first and
+     * the other is written last, while no signal is blocked and no lock is held. */
+    if (!(in = malloc( max( params->in_size, 1 )))) return STATUS_NO_MEMORY;
+    memcpy( in, user_in, params->in_size );
+    if (!(out = calloc( 1, max( params->out_size, 1 ))))
+    {
+        free( in );
+        return STATUS_NO_MEMORY;
+    }
 
     /* All processes of the app share the list of interfaces and its lock, so no thread may be
      * suspended or ended while it holds that lock: the signals that do so wait. */
@@ -478,6 +486,7 @@ static NTSTATUS in_process_ioctl( const struct nsiproxy_in_process_ioctl_params 
     if (status == STATUS_SUCCESS || status == STATUS_BUFFER_OVERFLOW)
         memcpy( user_out, out, params->out_size );
     free( out );
+    free( in );
     return status;
 }
 

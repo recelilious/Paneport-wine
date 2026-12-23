@@ -3,6 +3,7 @@
  *
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, logs fatal errors and aborts, and ends the server's thread instead of exiting.
+ * Changed for Paneport on 2026-12-23: keeps a process when no descriptor is free for one that it sends.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -377,13 +378,23 @@ int receive_fd( struct process *process )
 
     ret = recvmsg( get_unix_fd( process->msg_fd ), &msghdr, 0 );
 
+    /* The table of the descriptors is full. Linux delivers the message without the descriptor then,
+     * and the request that names it fails. Where the call fails instead, the rest of the message may
+     * still be there. */
+    if (ret == -1 && (errno == EMFILE || errno == ENFILE || errno == EMSGSIZE))
+    {
+        msghdr.msg_controllen = 0;
+        ret = recv( get_unix_fd( process->msg_fd ), &data, sizeof(data), 0 );
+    }
+
     if (ret > 0)
     {
         struct cmsghdr *cmsg;
         for (cmsg = CMSG_FIRSTHDR( &msghdr ); cmsg; cmsg = CMSG_NXTHDR( &msghdr, cmsg ))
         {
             if (cmsg->cmsg_level != SOL_SOCKET) continue;
-            if (cmsg->cmsg_type == SCM_RIGHTS) fd = *(int *)CMSG_DATA(cmsg);
+            if (cmsg->cmsg_type == SCM_RIGHTS && cmsg->cmsg_len >= CMSG_LEN( sizeof(fd) ))
+                fd = *(int *)CMSG_DATA(cmsg);
         }
     }
 
@@ -392,7 +403,7 @@ int receive_fd( struct process *process )
         struct thread *thread;
 
         if (data.tid) thread = get_thread_from_id( data.tid );
-        else thread = (struct thread *)grab_object( get_process_first_thread( process ));
+        else if ((thread = get_process_first_thread( process ))) grab_object( thread );
 
         if (!thread || thread->process != process || thread->state == TERMINATED)
         {

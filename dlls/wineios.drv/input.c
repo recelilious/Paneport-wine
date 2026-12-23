@@ -45,7 +45,14 @@ static const pp_wine_bridge_t *bridge;
 static pthread_mutex_t input_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int drain_wanted;     /* a thread wants the queue looked at again, atomic */
 
-/* held down now, guarded by input_mutex: the driver releases them when events were lost */
+/* What the host gave last. A thread that is ended before it has sent all of it leaves the rest to the
+ * next one. Guarded by input_mutex, as everything below. */
+static pp_wine_input_event_t events[64];
+static UINT events_pos, events_count;
+static BOOL events_lost;     /* the host dropped events, and what is held down has yet to be released */
+static BOOL cursor_late;     /* the cursor's layer has yet to follow the mouse */
+
+/* held down now, as the server knows it: the driver releases them when events were lost */
 static BYTE keys_down[256];  /* by usage on HID page 7 */
 static BYTE buttons_down;    /* by button 1 to 5, in bits 0 to 4 */
 
@@ -118,14 +125,25 @@ static const struct key_info key_table[0xe8] =
 #undef K
 
 
-static void send_key( UINT usage, BOOL down )
+/* No window: the server sends the input to the foreground one. A hardware message does not wait for
+ * a low-level hook, so nothing here waits for a thread of the program.
+ *
+ * Returns FALSE when the server did not get the input because the thread has been ended. The thread
+ * goes on then until it gives input_mutex back, and this is what all functions below return too. */
+static BOOL send_input( UINT flags, const INPUT *input, const struct raw_mouse *raw )
+{
+    return !NtUserSendHardwareInput( NULL, flags, input, (LPARAM)raw ) || !__wine_unix_thread_killed();
+}
+
+
+static BOOL send_key( UINT usage, BOOL down )
 {
     const struct key_info *info;
     INPUT input = { .type = INPUT_KEYBOARD };
 
-    if (usage >= ARRAY_SIZE(key_table)) return;
+    if (usage >= ARRAY_SIZE(key_table)) return TRUE;
     info = &key_table[usage];
-    if (!info->vkey) return;
+    if (!info->vkey) return TRUE;
 
     TRACE_(key)( "usage %#x vkey %#x scan %#x %s\n", usage, info->vkey, info->scan, down ? "down" : "up" );
 
@@ -135,26 +153,25 @@ static void send_key( UINT usage, BOOL down )
     input.ki.dwFlags = KEYEVENTF_SCANCODE;
     if (info->scan & ~0xff) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     if (!down) input.ki.dwFlags |= KEYEVENTF_KEYUP;
-
-    /* no window: the server sends it to the foreground one. A hardware message does not wait for
-     * a low-level hook, so nothing here waits for a thread of the program. */
-    NtUserSendHardwareInput( NULL, 0, &input, 0 );
+    return send_input( 0, &input, NULL );
 }
 
-static void handle_key( const pp_wine_input_event_t *event )
+static BOOL handle_key( const pp_wine_input_event_t *event )
 {
     UINT usage = event->code;
     BOOL down = event->state != 0;
 
-    if (usage >= ARRAY_SIZE(keys_down)) return;
+    if (usage >= ARRAY_SIZE(keys_down)) return TRUE;
+    if (!send_key( usage, down )) return FALSE;
     keys_down[usage] = down;
-    send_key( usage, down );
+    return TRUE;
 }
 
 
 /* Raw input wants the device's own counts, which the server only has when the sender gives them.
- * The motion is kept by win32u until something else is sent, and sent as one message. */
-static void send_mouse( DWORD flags, int x, int y, DWORD data, const struct raw_mouse *raw )
+ * The motion is kept by win32u until something else is sent, and sent as one message. It goes with
+ * the thread when that is ended before. */
+static BOOL send_mouse( DWORD flags, int x, int y, DWORD data, const struct raw_mouse *raw )
 {
     INPUT input = { .type = INPUT_MOUSE };
 
@@ -162,10 +179,10 @@ static void send_mouse( DWORD flags, int x, int y, DWORD data, const struct raw_
     input.mi.dy = y;
     input.mi.mouseData = data;
     input.mi.dwFlags = flags;
-    NtUserSendHardwareInput( NULL, SEND_HWMSG_RAWINPUT, &input, (LPARAM)raw );
+    return send_input( SEND_HWMSG_RAWINPUT, &input, raw );
 }
 
-static void handle_mouse_button( const pp_wine_input_event_t *event )
+static BOOL handle_mouse_button( const pp_wine_input_event_t *event )
 {
     static const DWORD down_flags[] = { MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN,
                                         MOUSEEVENTF_XDOWN, MOUSEEVENTF_XDOWN };
@@ -173,19 +190,20 @@ static void handle_mouse_button( const pp_wine_input_event_t *event )
     DWORD flags, data = 0;
     UINT button = event->code;
 
-    if (!button || button > ARRAY_SIZE(down_flags)) return;
+    if (!button || button > ARRAY_SIZE(down_flags)) return TRUE;
     flags = down_flags[button - 1];
     /* every up flag is the down flag shifted by one bit */
     if (!down) flags <<= 1;
     if (button >= 4) data = button == 4 ? XBUTTON1 : XBUTTON2;
 
+    if (!send_mouse( flags, 0, 0, data, NULL )) return FALSE;
     if (down) buttons_down |= 1 << (button - 1);
     else buttons_down &= ~(1 << (button - 1));
-    send_mouse( flags, 0, 0, data, NULL );
+    return TRUE;
 }
 
-/* Returns whether a motion was sent, which has the batch end with a flush */
-static BOOL handle_mouse( const pp_wine_input_event_t *event )
+/* A motion sets *moved, which has the drain end with a flush */
+static BOOL handle_mouse( const pp_wine_input_event_t *event, BOOL *moved )
 {
     switch (event->kind)
     {
@@ -193,12 +211,12 @@ static BOOL handle_mouse( const pp_wine_input_event_t *event )
     {
         struct raw_mouse raw;
 
-        if (!event->x && !event->y) return FALSE;
+        if (!event->x && !event->y) return TRUE;
         raw.count = 1;
         raw.data[0].x = event->x;
         raw.data[0].y = event->y;
-        send_mouse( MOUSEEVENTF_MOVE, event->x, event->y, 0, &raw );
-        return TRUE;
+        *moved = TRUE;
+        return send_mouse( MOUSEEVENTF_MOVE, event->x, event->y, 0, &raw );
     }
 
     case PP_WINE_INPUT_MOUSE_POSITION:
@@ -211,43 +229,42 @@ static BOOL handle_mouse( const pp_wine_input_event_t *event )
         int y = min( max( event->y, 0 ), PP_WINE_INPUT_POSITION_MAX );
         struct iosdrv_picture picture;
 
+        *moved = TRUE;
         iosdrv_get_picture( &picture );
         iosdrv_picture_to_monitor( &picture, x / 65536.0, y / 65536.0, &x, &y );
-        send_mouse( MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, x, y, 0, NULL );
-        return TRUE;
+        return send_mouse( MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, x, y, 0, NULL );
     }
 
     case PP_WINE_INPUT_MOUSE_BUTTON:
-        handle_mouse_button( event );
-        return FALSE;
+        return handle_mouse_button( event );
 
     case PP_WINE_INPUT_MOUSE_WHEEL:
         /* 120 per notch, as the program's messages count */
-        if (event->y) send_mouse( MOUSEEVENTF_WHEEL, 0, 0, event->y, NULL );
-        if (event->x) send_mouse( MOUSEEVENTF_HWHEEL, 0, 0, event->x, NULL );
-        return FALSE;
+        if (event->y && !send_mouse( MOUSEEVENTF_WHEEL, 0, 0, event->y, NULL )) return FALSE;
+        return !event->x || send_mouse( MOUSEEVENTF_HWHEEL, 0, 0, event->x, NULL );
     }
-    return FALSE;
+    return TRUE;
 }
 
 
 /* The host dropped events, so a release may be among them: nothing may stay held down */
-static void release_all(void)
+static BOOL release_all(void)
 {
     UINT i;
 
     for (i = 0; i < ARRAY_SIZE(keys_down); i++)
     {
         if (!keys_down[i]) continue;
+        if (!send_key( i, FALSE )) return FALSE;
         keys_down[i] = 0;
-        send_key( i, FALSE );
     }
     for (i = 1; i <= 5; i++)
     {
         pp_wine_input_event_t event = { .struct_size = sizeof(event), .kind = PP_WINE_INPUT_MOUSE_BUTTON, .code = i };
 
-        if (buttons_down & (1 << (i - 1))) handle_mouse_button( &event );
+        if (buttons_down & (1 << (i - 1)) && !handle_mouse_button( &event )) return FALSE;
     }
+    return TRUE;
 }
 
 /* Whether the swapchain's window is less than the monitor, where the server keeps the pointer anyway */
@@ -288,54 +305,65 @@ static void flush_motion( BOOL *moved )
     *moved = FALSE;
 }
 
+static BOOL handle_event( const pp_wine_input_event_t *event, BOOL *moved )
+{
+    struct iosdrv_picture picture;
+
+    switch (event->kind)
+    {
+    case PP_WINE_INPUT_KEY:
+        flush_motion( moved );
+        return handle_key( event );
+    case PP_WINE_INPUT_MOUSE_BUTTON:
+    case PP_WINE_INPUT_MOUSE_WHEEL:
+        /* a click counts where the pointer is once it is back in the picture */
+        if (*moved && picture_is_part( &picture )) flush_motion( moved );
+        /* fall through */
+    case PP_WINE_INPUT_MOUSE_MOVE:
+    case PP_WINE_INPUT_MOUSE_POSITION:
+        cursor_late = TRUE;
+        return handle_mouse( event, moved );
+    }
+    return TRUE;
+}
+
 /* Takes what the host has until it has nothing, with input_mutex and the signals blocked. The host
  * reports lost events once everything that was queued before them is out, so letting go of all keys
- * after this call's events is right. A loss can come without events and with more behind it. Returns
- * whether the mouse did anything. */
+ * after this call's events is right. A loss can come without events and with more behind it.
+ *
+ * A thread that has been ended stops, and leaves the event that the server did not get and the rest
+ * where the next thread finds them. It takes nothing more from the host either. */
 static BOOL drain_input(void)
 {
-    pp_wine_input_event_t events[64];
-    BOOL moved = FALSE, mouse = FALSE;
-    struct iosdrv_picture picture;
-    uint32_t count, lost, i;
+    uint32_t count, lost;
+    BOOL moved = FALSE;
 
     for (;;)
     {
-        count = lost = 0;
-        if (bridge->drain_input( events, ARRAY_SIZE(events), &count, &lost )) break;
-
-        for (i = 0; i < count && i < ARRAY_SIZE(events); i++)
+        while (events_pos < events_count)
         {
-            switch (events[i].kind)
-            {
-            case PP_WINE_INPUT_KEY:
-                flush_motion( &moved );
-                handle_key( &events[i] );
-                break;
-            case PP_WINE_INPUT_MOUSE_MOVE:
-            case PP_WINE_INPUT_MOUSE_POSITION:
-                moved |= handle_mouse( &events[i] );
-                mouse = TRUE;
-                break;
-            case PP_WINE_INPUT_MOUSE_BUTTON:
-            case PP_WINE_INPUT_MOUSE_WHEEL:
-                /* a click counts where the pointer is once it is back in the picture */
-                if (moved && picture_is_part( &picture )) flush_motion( &moved );
-                handle_mouse( &events[i] );
-                mouse = TRUE;
-                break;
-            }
+            /* the position goes first: an event that crashed its thread would crash the next one too */
+            if (handle_event( &events[events_pos++], &moved )) continue;
+            events_pos--;
+            return FALSE;
         }
+        if (events_lost && !release_all()) return FALSE;
+        events_lost = FALSE;
+        if (__wine_unix_thread_killed()) return FALSE;
+
+        events_pos = events_count = count = lost = 0;
+        if (bridge->drain_input( events, ARRAY_SIZE(events), &count, &lost )) break;
+        if (!count && !lost) break;
+        events_count = min( count, ARRAY_SIZE(events) );
         if (lost)
         {
             WARN( "the host dropped %u events\n", (unsigned int)lost );
-            release_all();
+            events_lost = TRUE;
         }
-        if (!count && !lost) break;
     }
 
     flush_motion( &moved );
-    return mouse;
+    return TRUE;
 }
 
 
@@ -346,28 +374,43 @@ static BOOL drain_input(void)
  * during the drain is seen by the next call. Only one thread drains; the others leave a note and
  * go on, since a thread that waited for the mutex could be the one that must run a hook for the
  * drain's own thread, or the same thread again. The owner looks at the note after it unlocked, so
- * that a note left while it ended is never lost. It still has the signals blocked then: thread
- * control ends a thread with a signal, and one that was ended before the look would leave the note
- * to nobody.
+ * that a note left while it ended is never lost. It still has the signals blocked then, and counts
+ * one lock more: thread control ends a thread with a signal, a killed thread also leaves where it
+ * gives its last lock back, and one that ended before the look would leave the note to nobody.
+ *
+ * An owner that has been ended can send nothing any more. It wakes the other threads instead, and
+ * the first of them goes on where it stopped. Without another thread the events wait for the first
+ * window of the next process, as they do in the host's queue.
  *
  * The cursor's layer follows last and without input_mutex, since a present can hold iosdrv_mutex
  * for long, and the keys must not wait for that.
+ *
+ * A thread that runs on after the end of its process takes nothing: the server no longer listens to
+ * it, and the events are for the others.
  */
-void iosdrv_process_input(void)
+void iosdrv_process_input( struct iosdrv_process *process )
 {
-    BOOL mouse = FALSE;
+    BOOL mouse = FALSE, killed = FALSE;
     sigset_t old_set;
 
-    if (!bridge) return;
+    if (!bridge || iosdrv_process_ended( process )) return;
 
     __atomic_store_n( &drain_wanted, 1, __ATOMIC_SEQ_CST );
     iosdrv_block_signals( &old_set );
+    __wine_unix_lock_enter();
     do
     {
-        if (pthread_mutex_trylock( &input_mutex )) break;
-        while (__atomic_exchange_n( &drain_wanted, 0, __ATOMIC_SEQ_CST )) mouse |= drain_input();
-        pthread_mutex_unlock( &input_mutex );
-    } while (__atomic_load_n( &drain_wanted, __ATOMIC_SEQ_CST ));
+        if (!unix_mutex_trylock( &input_mutex )) break;
+        while (!killed && __atomic_exchange_n( &drain_wanted, 0, __ATOMIC_SEQ_CST )) killed = !drain_input();
+        if (!killed)
+        {
+            mouse |= cursor_late;
+            cursor_late = FALSE;
+        }
+        unix_mutex_unlock( &input_mutex );
+    } while (!killed && __atomic_load_n( &drain_wanted, __ATOMIC_SEQ_CST ));
+    if (killed) iosdrv_wake_threads();
+    __wine_unix_lock_leave();
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 
     if (mouse) iosdrv_update_cursor_position( TRUE );

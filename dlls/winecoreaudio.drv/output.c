@@ -26,7 +26,6 @@
 
 #include "config.h"
 
-#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -35,7 +34,9 @@
 #include <time.h>
 
 #include "wine/unix_paneport.h"
+#include "wine/unix_process.h"
 
+#include "audio_process.h"
 #include "output.h"
 
 /* The least time between two checks of the outputs, in nanoseconds: a device that refuses to
@@ -43,7 +44,7 @@
 #define CHECK_INTERVAL 1000000000
 
 static pthread_mutex_t output_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t bridge_once = PTHREAD_ONCE_INIT;
+static struct unix_once bridge_once = UNIX_ONCE_INIT;
 static const pp_wine_bridge_t *bridge; /* NULL outside of single-process mode */
 static struct output *outputs;
 static unsigned int output_count;
@@ -69,12 +70,12 @@ static void block_signals( sigset_t *old_set )
 static void lock_outputs( sigset_t *old_set )
 {
     block_signals( old_set );
-    pthread_mutex_lock( &output_mutex );
+    unix_mutex_lock( &output_mutex );
 }
 
 static void unlock_outputs( const sigset_t *old_set )
 {
-    pthread_mutex_unlock( &output_mutex );
+    unix_mutex_unlock( &output_mutex );
     pthread_sigmask( SIG_SETMASK, old_set, NULL );
 }
 
@@ -85,13 +86,14 @@ static int audio_active(void)
 
 /* Starts the device of an output, with the lock held. A failure is reported once, until a start
  * succeeds: the session goes on without that stream's sound until a later check or change of the
- * audio's state starts it. */
+ * audio's state starts it. A process that has ended gets no device again. */
 static OSStatus start_device( struct output *output )
 {
-    OSStatus sc = output_backend.start( output, &output->device );
+    OSStatus sc;
     char text[128];
 
-    if (sc == noErr)
+    if (audio_process_ended( output->process )) return noErr;
+    if ((sc = output_backend.start( output, &output->device )) == noErr)
     {
         output->failed = 0;
         return noErr;
@@ -113,6 +115,13 @@ static void stop_device( struct output *output )
     output->device = NULL;
 }
 
+static void remove_output( struct output *output )
+{
+    if (output->prev) output->prev->next = output->next;
+    else outputs = output->next;
+    if (output->next) output->next->prev = output->prev;
+}
+
 /* The bridge's audio handler, on the host's main thread, after each change. Every device is made
  * anew, so an interruption, a reset of the media services and a device that refused to start
  * take one path. */
@@ -120,25 +129,28 @@ static void audio_handler( uint32_t active, void *user_data )
 {
     struct output *output;
 
-    pthread_mutex_lock( &output_mutex );
+    unix_mutex_lock( &output_mutex );
     for (output = outputs; output; output = output->next)
     {
         stop_device( output );
         if (active) start_device( output );
     }
-    pthread_mutex_unlock( &output_mutex );
+    unix_mutex_unlock( &output_mutex );
 }
 
 /* Registers the handler, once and without the lock: the host waits in set_audio_handler while it
- * calls a handler, which takes the lock. The handler stays for the life of the process. */
-static void register_handler(void)
+ * calls a handler, which takes the lock. The handler stays for the life of the session. A host that
+ * refuses the handler is not asked again, so this never fails. */
+static int register_handler(void)
 {
-    if (!(bridge = __wine_paneport_get_bridge())) return;
+    if (!(bridge = __wine_paneport_get_bridge())) return 1;
     if (bridge->set_audio_handler( audio_handler, NULL ))
         bridge->log( PP_WINE_LOG_WARNING, "audio: the host takes no audio handler" );
+    return 1;
 }
 
-OSStatus output_open( const AudioStreamBasicDescription *desc, UInt32 channel_mask,
+OSStatus output_open( const struct audio_process *process,
+                      const AudioStreamBasicDescription *desc, UInt32 channel_mask,
                       UInt32 period_frames, AURenderCallback render, void *user,
                       struct output **ret )
 {
@@ -151,10 +163,11 @@ OSStatus output_open( const AudioStreamBasicDescription *desc, UInt32 channel_ma
     output->period_frames = period_frames;
     output->render = render;
     output->user = user;
+    output->process = process;
 
     block_signals( &old_set );
-    pthread_once( &bridge_once, register_handler );
-    pthread_mutex_lock( &output_mutex );
+    unix_once( &bridge_once, register_handler );
+    unix_mutex_lock( &output_mutex );
 
     output->id = ++output_count;
     /* The state is read under the lock: a change after this read calls the handler, which then
@@ -177,11 +190,37 @@ void output_close( struct output *output )
 
     lock_outputs( &old_set );
     stop_device( output );
-    if (output->prev) output->prev->next = output->next;
-    else outputs = output->next;
-    if (output->next) output->next->prev = output->prev;
+    remove_output( output );
     unlock_outputs( &old_set );
     free( output );
+}
+
+int output_end_process( const struct audio_process *process )
+{
+    struct output *output;
+
+    if (!unix_mutex_trylock( &output_mutex )) return 0;
+    for (output = outputs; output; output = output->next)
+        if (output->process == process) stop_device( output );
+    unix_mutex_unlock( &output_mutex );
+    return 1;
+}
+
+int output_free_process( const struct audio_process *process )
+{
+    struct output *output, *next;
+
+    if (!unix_mutex_trylock( &output_mutex )) return 0;
+    for (output = outputs; output; output = next)
+    {
+        next = output->next;
+        if (output->process != process) continue;
+        stop_device( output );
+        remove_output( output );
+        free( output );
+    }
+    unix_mutex_unlock( &output_mutex );
+    return 1;
 }
 
 /* Checks every output, not only the caller's: a stream that is not event-driven has no thread of

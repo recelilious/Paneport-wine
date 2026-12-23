@@ -30,10 +30,21 @@
  * signal dispositions, never sends a signal, and never calls exit or _exit: when its last
  * process ends, or when it is told to stop, it saves the registry and returns from its thread's
  * body.
+ *
+ * The last process is the last one with the role _TITLE, or a launched Dock host that ends before
+ * any such process ran. The processes that are left then are terminated, a Dock host that has made
+ * itself a system process (ProcessWineMakeProcessSystem) at last: the event that it got for that is
+ * set, and it has the time to end by itself that the initialization names. A stop treats it in the
+ * same way.
  */
 
 #ifndef __WINE_WINE_SERVER_PANEPORT_H
 #define __WINE_WINE_SERVER_PANEPORT_H
+
+/* What a process is to the session, as the PP_WINE_ROLE_ values of paneport/wine_bridge.h say. */
+#define WINE_PANEPORT_ROLE_TITLE     0  /* the server runs on for it */
+#define WINE_PANEPORT_ROLE_DOCK_HOST 1  /* it starts the title */
+#define WINE_PANEPORT_ROLE_HELPER    2  /* the title does not need it */
 
 /* What ntdll passes to the server's initialization. */
 struct wine_paneport_server_args
@@ -44,6 +55,7 @@ struct wine_paneport_server_args
                                    O_DIRECTORY; the server keeps it */
     const char  *nls_dir;       /* the folder that holds the NLS files */
     int          debug_level;   /* the server's debug level, as its -d option sets it */
+    unsigned int sign_off_ms;   /* how long a Dock host may run on when the session ends */
 
     /* Interrupts a thread of a client process as the server's SIGUSR1 (suspension, context,
      * system APCs) or SIGQUIT (termination) would, without sending a signal. tid is the thread's
@@ -56,9 +68,11 @@ struct wine_paneport_server_args
     void (*log)( int level, const char *text );
 
     /* Reports that a client process ended, with the exit code that GetExitCodeProcess gives,
-     * once its last thread is gone. process_id is its Windows process id. Runs on the server's
-     * thread, once for each process. */
-    void (*process_ended)( unsigned int process_id, unsigned int exit_code );
+     * once its last thread is gone. client is the number that connect or the new_process request
+     * gave the process, and process_id its Windows process id, or 0 when the server could not make
+     * the process. Runs on the server's thread, once for each process that connect handed over and
+     * for each that the new_process request made and that got a thread. */
+    void (*process_ended)( unsigned int client, unsigned int process_id, unsigned int exit_code );
 };
 
 /* The importance, the distance of a Mach thread's base priority from the system's default, that a
@@ -98,17 +112,21 @@ typedef int (*wine_paneport_server_init_t)( const struct wine_paneport_server_ar
 typedef void (*wine_paneport_server_run_t)( void *unused );
 
 /* Gives the server one end of a connected socket pair, for a new client process whose ntdll
- * takes the other end as its server socket. Any thread. The server takes the descriptor.
- * Returns 0, or -1 when the server has ended. */
-typedef int (*wine_paneport_server_connect_t)( int fd );
+ * takes the other end as its server socket. client is a number other than 0 that the caller gives
+ * no other process: a process may end before it has learned its Windows process id, so the server
+ * reports its end under this number. role is what the process is to the session. Any thread. The
+ * server takes the descriptor when it returns 0; it returns -1 when the server has ended, and
+ * process_ended then reports nothing. */
+typedef int (*wine_paneport_server_connect_t)( int fd, unsigned int client, unsigned int role );
 
 /* Tells the server to terminate its processes, save the registry and end. Any thread; it
  * returns at once. */
 typedef void (*wine_paneport_server_stop_t)( void );
 
-/* Terminates a client process, or every client process for a process_id of 0, with exit_code,
- * as TerminateProcess does. Any thread, such as one of the host's; it returns at once, and
- * process_ended reports the end. Returns 0, or -1 when the server has ended. */
-typedef int (*wine_paneport_server_terminate_t)( unsigned int process_id, unsigned int exit_code );
+/* Terminates the client process to which connect gave the number client, with exit_code, as
+ * TerminateProcess does. Any thread, such as one of the host's; it returns at once, and
+ * process_ended reports the end. A process that has ended already stays as it is. Returns 0, or -1
+ * when the server has ended. */
+typedef int (*wine_paneport_server_terminate_t)( unsigned int client, unsigned int exit_code );
 
 #endif /* __WINE_WINE_SERVER_PANEPORT_H */

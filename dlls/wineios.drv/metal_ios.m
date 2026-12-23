@@ -42,6 +42,7 @@
 
 #include "iosdrv_metal.h"
 #include "picture.h"
+#include "wine/unix_process.h"
 
 /* iosdrv_mutex guards everything here. This file includes no Windows header, whose names clash
  * with Apple's, so the declarations are those of iosdrv.h. */
@@ -52,7 +53,10 @@ void iosdrv_block_signals( sigset_t *old_set );
 void iosdrv_wait_for_present(void);
 void iosdrv_report_present(void);
 int iosdrv_wait( pthread_cond_t *cond, const struct timespec *deadline );
+struct iosdrv_process *iosdrv_get_process(void);
+int iosdrv_process_ended( const struct iosdrv_process *process );
 void iosdrv_compose(void);
+void iosdrv_update_overlay(void);
 void *iosdrv_layer_get(void);
 void iosdrv_layer_wait(void);
 unsigned int iosdrv_layer_request( unsigned int request, void *view, void *device, unsigned long pixel_format,
@@ -69,13 +73,16 @@ int iosdrv_view_has_layer(void);
 int iosdrv_view_owns_layer( const void *view );
 void iosdrv_wait_presents(void);
 int iosdrv_presents_pending(void);
+void iosdrv_free_views( struct iosdrv_process *process );
 
 /* A swapchain's claim on the layer. It exists only once everything that it needs does, and lasts
- * until release_view. The newest view whose top-level window is visible has the layer, so that a
- * second swapchain takes it and gives it back. The driver presents no window while one has it. */
+ * until release_view or the end of its process. The newest view whose top-level window is visible
+ * has the layer, so that a second swapchain takes it and gives it back. The driver presents no
+ * window while one has it. */
 struct view
 {
     struct view   *older;
+    struct iosdrv_process *process;  /* the swapchain's, which need not be the window's */
     void          *hwnd;          /* its top-level window */
     void          *window;        /* the swapchain's own, which can be a child of that */
     struct iosdrv_rect rect;      /* the client area of window on the monitor, empty while not known */
@@ -92,15 +99,16 @@ static struct view *views;        /* the newest first */
 
 /* A drawable that a swapchain has and whose command buffer is not complete yet. The thread that
  * took it can end before it presents it, or between the present and the commit, and then nobody
- * brings it back. The driver therefore knows whose it is, and a wait has an end, after which the
- * drawables of that time no longer count: a completion that comes later finds no entry with its
- * number. */
+ * brings it back. The driver therefore knows whose it is, the end of the thread or of its process
+ * takes such a drawable off the list, and a wait has an end, after which the drawables of that time
+ * no longer count: a completion that comes later finds no entry with its number. */
 struct present
 {
     struct present *next;
+    struct iosdrv_process *process;
     unsigned int    number;       /* never given twice, unlike the entry's address */
     pthread_t       thread;       /* the one that took the drawable, while thread_ended is not set */
-    int             presented;    /* present_drawable had it: its command buffer may be on the GPU */
+    id<MTLCommandBuffer> commands;  /* the one that presents it, or nil until a thread has asked for that */
     int             thread_ended;
 };
 
@@ -111,8 +119,7 @@ static const char number_key;
 
 /* Set to anything but NULL in a thread that took a drawable, for the key's destructor. */
 static pthread_key_t presenter_key;
-static pthread_once_t presenter_once = PTHREAD_ONCE_INIT;
-static int presenter_key_valid;
+static struct unix_once presenter_once = UNIX_ONCE_INIT;
 
 /* how long a wait lasts at most, and from when only the GPU can end it */
 static const unsigned int wait_ms = 2000, ended_wait_ms = 500;
@@ -122,7 +129,8 @@ static struct view *layer_owner(void)
 {
     struct view *view;
 
-    for (view = views; view; view = view->older) if (iosdrv_window_visible( view->hwnd )) return view;
+    for (view = views; view; view = view->older)
+        if (!iosdrv_process_ended( view->process ) && iosdrv_window_visible( view->hwnd )) return view;
     return NULL;
 }
 
@@ -149,6 +157,12 @@ int iosdrv_view_owns_layer( const void *view )
 }
 
 
+static void free_present( struct present *present )
+{
+    [present->commands release];
+    free( present );
+}
+
 /* With the lock held, as everything on presents. */
 static void finish_present( unsigned int number )
 {
@@ -158,15 +172,16 @@ static void finish_present( unsigned int number )
     {
         if (present->number != number) continue;
         *link = present->next;
-        free( present );
+        free_present( present );
         pthread_cond_broadcast( &presents_done );  /* only drawables of ended threads may be left */
         return;
     }
 }
 
-/* The destructor of presenter_key: a thread that took drawables ends, by itself or by thread
- * control, which ends it with pthread_exit wherever it is. What it did not present never comes
- * back, and what it presented comes back only if it committed the command buffer. */
+/* The destructor of presenter_key: a thread that took drawables ends, by itself or because it was
+ * ended, with pthread_exit in both cases. What it did not present never comes back, and what it
+ * presented comes back only if it committed the command buffer. ntdll still has the thread's data,
+ * which counts the lock here, but the thread has left its process. */
 static void presenter_ended( void *arg )
 {
     struct present **link, *present;
@@ -176,10 +191,10 @@ static void presenter_ended( void *arg )
     {
         if (!present->thread_ended && pthread_equal( present->thread, pthread_self() ))
         {
-            if (!present->presented)
+            if (!present->commands)
             {
                 *link = present->next;
-                free( present );
+                free_present( present );
                 continue;
             }
             present->thread_ended = 1;
@@ -190,9 +205,28 @@ static void presenter_ended( void *arg )
     iosdrv_unlock();
 }
 
-static void create_presenter_key(void)
+static int create_presenter_key(void)
 {
-    presenter_key_valid = !pthread_key_create( &presenter_key, presenter_ended );
+    return !pthread_key_create( &presenter_key, presenter_ended );
+}
+
+/* Gives up the drawables that the threads of an ended process presented without a commit. A command
+ * buffer that a thread has committed completes without the thread, and stays. */
+static void forget_presents( const struct iosdrv_process *process )
+{
+    struct present *present, **link = &presents;
+
+    while ((present = *link))
+    {
+        if (present->process != process || present->commands.status >= MTLCommandBufferStatusCommitted)
+        {
+            link = &present->next;
+            continue;
+        }
+        *link = present->next;
+        free_present( present );
+    }
+    pthread_cond_broadcast( &presents_done );
 }
 
 /* Whether the threads of all drawables that are out have ended, so that only the GPU is left. */
@@ -249,10 +283,10 @@ void iosdrv_wait_presents(void)
             struct present *present = presents;
 
             fprintf( stderr, "[wineios] gave up a drawable that was %s and whose thread %s\n",
-                     present->presented ? "presented" : "not presented",
+                     present->commands ? "presented" : "not presented",
                      present->thread_ended ? "has ended" : "still runs" );
             presents = present->next;
-            free( present );
+            free_present( present );
         }
         pthread_cond_broadcast( &presents_done );  /* another thread may wait as well */
     }
@@ -311,11 +345,13 @@ void iosdrv_update_views( void *hwnd )
 
 static void *create_view( void *window )
 {
+    struct iosdrv_process *process = iosdrv_get_process();
     struct view *view;
     void *hwnd;
 
-    if (!(hwnd = iosdrv_toplevel_window( window ))) return NULL;
+    if (!process || !(hwnd = iosdrv_toplevel_window( window ))) return NULL;
     if (!(view = calloc( 1, sizeof(*view) ))) return NULL;
+    view->process = process;
     view->hwnd = hwnd;
     view->window = window;
     view->pixel_format = MTLPixelFormatBGRA8Unorm;
@@ -327,7 +363,7 @@ static void *create_view( void *window )
     iosdrv_unlock();
     iosdrv_update_views( window );
     iosdrv_lock();
-    if (iosdrv_view_has_layer()) iosdrv_compose();  /* a window can lie above it already */
+    if (iosdrv_view_has_layer()) iosdrv_update_overlay();  /* a window can lie above it already */
     iosdrv_unlock();
     return view;
 }
@@ -349,6 +385,31 @@ static void release_view( void *handle )
     [view->device release];
     CGColorSpaceRelease( view->colorspace );
     free( view );
+}
+
+/* Frees the views that a process left, once its last thread has left, and gives up its drawables, so
+ * that the next image of another process does not wait for them. Lock held, on a thread that has no
+ * autorelease pool. */
+void iosdrv_free_views( struct iosdrv_process *process )
+{
+    struct view *view, **link = &views;
+
+    @autoreleasepool
+    {
+        forget_presents( process );
+        while ((view = *link))
+        {
+            if (view->process != process)
+            {
+                link = &view->older;
+                continue;
+            }
+            *link = view->older;
+            [view->device release];
+            CGColorSpaceRelease( view->colorspace );
+            free( view );
+        }
+    }
 }
 
 static void set_properties( void *handle, void *device, unsigned long pixel_format, double width, double height )
@@ -405,7 +466,8 @@ static int view_presents( struct view *view )
  *           next_drawable
  *
  * The layer is retained under the lock and stays until its drawable exists, and the drawable keeps
- * what it needs of it. The lock is not held while the layer makes the thread wait for a drawable.
+ * what it needs of it. The lock is not held while the layer makes the thread wait for a drawable,
+ * but it counts as held, so that a thread whose process ends still gives the layer back.
  *
  * Only the main thread sets the layer's properties (layer_ios.m). A view whose properties the
  * layer does not have waits here until the GPU is done with the layer, as the main thread never
@@ -441,9 +503,9 @@ static void *next_drawable( void *handle, struct iosdrv_metal_picture *picture )
 
     /* no thread ends inside QuartzCore, which the host's main thread uses too */
     iosdrv_block_signals( &old_set );
-    pthread_once( &presenter_once, create_presenter_key );
+    __wine_unix_lock_enter();
     /* without the key the driver would not learn of the thread's end, and waits as for one that runs */
-    if (presenter_key_valid) pthread_setspecific( presenter_key, &presenter_key );
+    if (unix_once( &presenter_once, create_presenter_key )) pthread_setspecific( presenter_key, &presenter_key );
     iosdrv_lock();
     layer = iosdrv_layer_get();
     if (!view_presents( view )) layer = nil;
@@ -462,6 +524,7 @@ static void *next_drawable( void *handle, struct iosdrv_metal_picture *picture )
     if (layer)
     {
         number = present->number = ++last_number;
+        present->process = view->process;
         present->thread = pthread_self();
         present->next = presents;
         presents = present;
@@ -498,6 +561,7 @@ static void *next_drawable( void *handle, struct iosdrv_metal_picture *picture )
             iosdrv_unlock();
         }
     }
+    __wine_unix_lock_leave();
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 
     /* nothing else paces a program whose images go nowhere: without a layer, without the layer's
@@ -517,7 +581,8 @@ static void present_drawable( void *command_buffer, void *handle, double minimum
     /* no thread ends inside Metal or QuartzCore, as in next_drawable */
     iosdrv_block_signals( &old_set );
     iosdrv_lock();
-    for (present = presents; present; present = present->next) if (present->number == number) present->presented = 1;
+    for (present = presents; present; present = present->next)
+        if (present->number == number && !present->commands) present->commands = [commands retain];
     iosdrv_unlock();
     [commands addCompletedHandler:^(id<MTLCommandBuffer> completed)
     {

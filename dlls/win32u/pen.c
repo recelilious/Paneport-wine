@@ -2,6 +2,7 @@
  * GDI pen objects
  *
  * Copyright 1993 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: frees the objects of a Windows process that has ended.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -46,12 +47,14 @@ typedef struct
 
 static INT PEN_GetObject( HGDIOBJ handle, INT count, LPVOID buffer );
 static BOOL PEN_DeleteObject( HGDIOBJ handle );
+static void PEN_FreeObject( struct gdi_obj_header *obj );
 
 static const struct gdi_obj_funcs pen_funcs =
 {
     PEN_GetObject,     /* pGetObjectW */
     NULL,              /* pUnrealizeObject */
-    PEN_DeleteObject   /* pDeleteObject */
+    PEN_DeleteObject,  /* pDeleteObject */
+    PEN_FreeObject     /* pFreeObject */
 };
 
 HPEN create_pen( INT style, INT width, COLORREF color )
@@ -259,9 +262,20 @@ static BOOL PEN_DeleteObject( HGDIOBJ handle )
     PENOBJ *pen = free_gdi_handle( handle );
 
     if (!pen) return FALSE;
+    PEN_FreeObject( &pen->obj );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           PEN_FreeObject
+ */
+static void PEN_FreeObject( struct gdi_obj_header *obj )
+{
+    PENOBJ *pen = CONTAINING_RECORD( obj, PENOBJ, obj );
+
     free_brush_pattern( &pen->pattern );
     free( pen );
-    return TRUE;
 }
 
 

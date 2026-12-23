@@ -3,6 +3,7 @@
  *
  * Copyright 1993 Alexandre Julliard
  *           1998 Huw D M Davies
+ * Changed for Paneport on 2026-12-22: frees the objects of a Windows process that has ended.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -39,12 +40,14 @@ WINE_DEFAULT_DEBUG_CHANNEL(bitmap);
 
 static INT BITMAP_GetObject( HGDIOBJ handle, INT count, LPVOID buffer );
 static BOOL BITMAP_DeleteObject( HGDIOBJ handle );
+static void BITMAP_FreeObject( struct gdi_obj_header *obj );
 
 static const struct gdi_obj_funcs bitmap_funcs =
 {
     BITMAP_GetObject,     /* pGetObjectW */
     NULL,                 /* pUnrealizeObject */
-    BITMAP_DeleteObject   /* pDeleteObject */
+    BITMAP_DeleteObject,  /* pDeleteObject */
+    BITMAP_FreeObject     /* pFreeObject */
 };
 
 
@@ -487,9 +490,20 @@ static BOOL BITMAP_DeleteObject( HGDIOBJ handle )
     BITMAPOBJ *bmp = free_gdi_handle( handle );
 
     if (!bmp) return FALSE;
+    BITMAP_FreeObject( &bmp->obj );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           BITMAP_FreeObject
+ */
+static void BITMAP_FreeObject( struct gdi_obj_header *obj )
+{
+    BITMAPOBJ *bmp = CONTAINING_RECORD( obj, BITMAPOBJ, obj );
+
     free( bmp->dib.dsBm.bmBits );
     free( bmp );
-    return TRUE;
 }
 
 
