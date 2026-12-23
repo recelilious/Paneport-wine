@@ -4,6 +4,7 @@
  * Copyright 2005 Juan Lang
  * Copyright 2008 Henri Verbeet
  * Changed for Paneport on 2026-12-22: brought back from the parent of 441ef40813cc for today's interface, iOS, own certificates and a client's ALPN.
+ * Changed for Paneport on 2026-12-23: counts the lock of a session.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -49,6 +50,7 @@
 #include "winternl.h"
 
 #include "wine/unixlib.h"
+#include "wine/unix_process.h"
 #include "wine/debug.h"
 #include "secur32_priv.h"
 
@@ -299,7 +301,7 @@ static NTSTATUS schan_handshake( void *args )
     OSStatus err;
     NTSTATUS status;
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     init_schan_buffers( &s->in, params->input );
     s->in.limit = params->input_size;
     init_schan_buffers( &s->out, params->output );
@@ -333,7 +335,7 @@ static NTSTATUS schan_handshake( void *args )
     *params->output_offset = s->out.offset;
     init_schan_buffers( &s->in, NULL );
     init_schan_buffers( &s->out, NULL );
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     return status;
 }
 
@@ -412,9 +414,9 @@ static const struct cipher_suite *get_cipher_suite(struct mac_session *s)
     OSStatus status;
     unsigned int i;
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     status = SSLGetNegotiatedCipher( s->context, &suite );
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     if (status)
     {
         WARN( "SSLGetNegotiatedCipher failed: %d\n", (int)status );
@@ -431,9 +433,9 @@ static DWORD get_protocol(struct mac_session *s, DWORD *version)
     SSLProtocol protocol;
     DWORD flags;
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     if (SSLGetNegotiatedProtocolVersion( s->context, &protocol )) protocol = kSSLProtocolUnknown;
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     switch (protocol)
     {
     case kTLSProtocol1:  *version = 0x301; flags = SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_0_SERVER; break;
@@ -564,7 +566,7 @@ static NTSTATUS schan_get_session_peer_certificate( void *args )
     ULONG *sizes = (ULONG *)params->buffer;
     BYTE *ptr;
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     if (!(chain = get_peer_chain( s )) || !(count = CFArrayGetCount( chain ))) goto done;
 
     size = count * sizeof(*sizes);
@@ -598,7 +600,7 @@ static NTSTATUS schan_get_session_peer_certificate( void *args )
     status = SEC_E_OK;
 
 done:
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     return status;
 }
 
@@ -615,7 +617,7 @@ static NTSTATUS schan_send( void *args )
         return SEC_E_INTERNAL_ERROR;
     }
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     init_schan_buffers( &s->out, params->output );
     flush_pending( s );
 
@@ -637,7 +639,7 @@ static NTSTATUS schan_send( void *args )
     *params->output_buffer_idx = s->out.current_buffer_idx;
     *params->output_offset = s->out.offset;
     init_schan_buffers( &s->out, NULL );
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     return status;
 }
 
@@ -650,7 +652,7 @@ static NTSTATUS schan_recv( void *args )
     SSLSessionState state;
     OSStatus err = noErr;
 
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     init_schan_buffers( &s->in, params->input );
     s->in.limit = params->input_size;
 
@@ -679,7 +681,7 @@ static NTSTATUS schan_recv( void *args )
     }
 
     init_schan_buffers( &s->in, NULL );
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     if (status == SEC_E_INTERNAL_ERROR) return status;
     *params->length = received;
     return status;
@@ -764,7 +766,7 @@ static NTSTATUS schan_get_application_protocol( void *args )
 
     memset( protocol, 0, sizeof(*protocol) );
     if (!s->protocols) return SEC_E_OK;
-    pthread_mutex_lock( &s->mutex );
+    unix_mutex_lock( &s->mutex );
     if (!SSLCopyALPNProtocols( s->context, &answer ) && answer && CFArrayGetCount( answer ) == 1)
         selected = CFArrayGetValueAtIndex( answer, 0 );
     if (selected && CFStringGetBytes( selected, CFRangeMake( 0, CFStringGetLength( selected ) ), kCFStringEncodingASCII,
@@ -777,7 +779,7 @@ static NTSTATUS schan_get_application_protocol( void *args )
         TRACE( "returning %s\n", wine_dbgstr_an( (const char *)protocol->ProtocolId, size ) );
     }
     if (answer) CFRelease( answer );
-    pthread_mutex_unlock( &s->mutex );
+    unix_mutex_unlock( &s->mutex );
     return SEC_E_OK;
 }
 
