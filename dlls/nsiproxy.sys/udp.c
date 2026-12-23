@@ -3,6 +3,7 @@
  *
  * Copyright 2003, 2006, 2011 Juan Lang
  * Copyright 2021 Huw Davies
+ * Changed for Paneport on 2026-12-22: frees the scopes of the addresses.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -282,6 +283,7 @@ static NTSTATUS udp_endpoint_enumerate_all( void *key_data, UINT key_size, void 
     }
 
     free( endpoints );
+    free( addr_scopes );
     return STATUS_SUCCESS;
 }
 
