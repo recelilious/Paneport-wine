@@ -252,8 +252,10 @@ static unsigned int send_request( int request_fd, const struct __server_request_
 
         /* A large request goes into the pipe in parts. If the program gave a pointer that is good for the
          * first part only, the server would wait for the rest, and the thread for its next reply, perhaps
-         * with a lock that the other processes of single-process mode need. */
-        if (paneport_mode && to_write > PIPE_BUF)
+         * with a lock that the other processes of single-process mode need. The registers that a thread
+         * sends when it is suspended are no data of the program. The thread may have been stopped inside
+         * __TRY then, whose jump buffer the check would take away. */
+        if (paneport_mode && to_write > PIPE_BUF && !get_thread_data()->jmp_buf)
         {
             for (i = 0; i < req->data_count; i++)
                 if (!virtual_check_buffer_for_read( req->data[i].ptr, req->data[i].size ))
