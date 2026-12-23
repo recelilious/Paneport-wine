@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2023 Mohamad Al-Jaf
  * Copyright (C) 2025 Vibhav Pant
+ * Changed for Paneport on 2026-12-23: the lists name the gamepads of the host's bridge.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -434,6 +435,8 @@ LSTATUS enum_device_interfaces( BOOL all, enum_objects_cb callback, void *contex
     LSTATUS err = ERROR_SUCCESS;
     HKEY root, class_key;
 
+    update_paneport_gamepads();
+
     if ((root = cache_root_key( HKEY_LOCAL_MACHINE, device_classesW, NULL )) == (HKEY)-1) return ERROR_FILE_NOT_FOUND;
 
     for (UINT i = 0; !err && !(err = RegEnumKeyW( root, i, iface.class, ARRAY_SIZE(iface.class) )); i++)
@@ -455,6 +458,7 @@ static LSTATUS enum_device_interface_list( GUID *class, DEVINSTID_W instance_id,
     LSTATUS err;
 
     if (instance_id && !*instance_id) instance_id = NULL;
+    update_paneport_gamepads();
 
     guid_string( class, iface.class, ARRAY_SIZE(iface.class) );
     if ((err = open_device_classes_key( HKEY_LOCAL_MACHINE, iface.class, KEY_ENUMERATE_SUB_KEYS, TRUE, &class_key ))) return err;
@@ -876,6 +880,8 @@ static LSTATUS enum_devices( const WCHAR *filter, const DEVPROPKEY *key, const W
         if ((device = wcschr( enumerator, '\\' ))) *device++ = 0;
         if (device && wcschr( device, '\\' )) return ERROR_NO_MORE_ITEMS;
     }
+
+    update_paneport_gamepads();
 
     root = cache_root_key( HKEY_LOCAL_MACHINE, enum_rootW, NULL );
     if (root == (HKEY)-1) return ERROR_FILE_NOT_FOUND;

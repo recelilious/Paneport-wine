@@ -1,6 +1,7 @@
 /*
  * Copyright 2021 Jacek Caban for CodeWeavers
  * Changed for Paneport on 2026-12-13: has a call that reads a gamepad slot of the host's bridge.
+ * Changed for Paneport on 2026-12-23: names the HID interface of a gamepad slot.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1304,6 +1305,28 @@ struct ntuser_paneport_gamepad
     SHORT  right_y;
 };
 C_ASSERT( sizeof(struct ntuser_paneport_gamepad) == 20 );
+
+/* What a program learns of the gamepad in a slot of Paneport's host, by any way but its state. The
+ * host cannot say which controller it is, so each is an Xbox 360 Controller for Windows. "IG_" in
+ * the path is what tells a program that XInput serves the device too. */
+#define PANEPORT_GAMEPAD_SLOTS      4
+#define PANEPORT_GAMEPAD_VENDOR_ID  0x045e
+#define PANEPORT_GAMEPAD_PRODUCT_ID 0x028e
+#define PANEPORT_GAMEPAD_PATH_LEN   96
+
+/* The path of the HID interface, without a device behind it: no program can open it. The
+ * instance is the slot alone, and nothing here tells one device or its owner from another. */
+static inline void get_paneport_gamepad_path( UINT slot, WCHAR path[PANEPORT_GAMEPAD_PATH_LEN] )
+{
+    static const char device[] = "\\\\?\\HID#VID_045E&PID_028E&IG_00#";
+    static const char hid_class[] = "#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    UINT i, len = sizeof(device) - 1;
+
+    C_ASSERT( sizeof(device) + sizeof(hid_class) <= PANEPORT_GAMEPAD_PATH_LEN );
+    for (i = 0; i < len; i++) path[i] = device[i];
+    path[len++] = '0' + slot;
+    for (i = 0; i < sizeof(hid_class); i++) path[len + i] = hid_class[i];
+}
 
 /* NtUserCallHwnd codes, not compatible with Windows */
 enum
