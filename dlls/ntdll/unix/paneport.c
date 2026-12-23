@@ -930,6 +930,12 @@ static BOOL wait_for_user_boundary( unsigned int tid )
  * the kernel: the kernel writes that call's result or restart into the trampoline's state, as
  * the trampoline expects.
  *
+ * That abort need not end the wait: Apple's select goes on through it, for one, and a thread that was
+ * on its way into a wait may enter it only afterwards. The thread then waits on with the
+ * trampoline's state in place, so each later interruption aborts the call again until the
+ * trampoline has saved the registers. It writes no state a second time: the thread's own registers
+ * stand in the trampoline's state now, and where the thread was stopped is noted already.
+ *
  * Two cases stay open. A wait that is interruptible but not abort-safe still reports
  * TH_STATE_WAITING, and its own event, such as another thread's signal of a condition, a timer
  * or a message, can end the call between the read and the write: the write then puts the
@@ -999,6 +1005,8 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
         /* a thread that still waits in the kernel leaves its wait now, for the trampoline */
         thread_abort_safely( tid );
     }
+    /* the trampoline has not saved the registers yet: the thread may still wait in the kernel */
+    else if (!thread->area) thread_abort_safely( tid );
     thread_resume( tid );
     return 1;
 
