@@ -346,6 +346,8 @@ struct process_slot
     LONG                  client;    /* the number under which the server reports its end */
     LONG                  state;     /* its WINE_PANEPORT_PROCESS_ state, or 0 before the server has it */
     LONG                  exit_code; /* once the state is _EXITED */
+    BOOL                  ending;    /* the host ended it, with end_code, before the server had it */
+    unsigned int          end_code;
     unsigned int          reaped;    /* counts the processes that were reaped, to tell the oldest */
 };
 
@@ -444,6 +446,7 @@ static struct ntdll_process *alloc_process( ULONG64 handle, unsigned int role )
         __atomic_store_n( &found->handle, 0, __ATOMIC_SEQ_CST );
         InterlockedExchange( &found->state, 0 );
         InterlockedExchange( &found->exit_code, 0 );
+        found->ending = FALSE;
         if (!++last_client) ++last_client;
         InterlockedExchange( &found->client, last_client );
         process->unix_process.slot = found - process_slots;
@@ -1704,6 +1707,25 @@ static char **make_argv( const char *program, const char *arguments, int *argc )
 
 
 /***********************************************************************
+ *           set_process_starting
+ *
+ * The server has the first thread of a new process from here on, and ends the process if the host has
+ * asked for that already.
+ */
+static void set_process_starting( struct process_slot *slot )
+{
+    BOOL ending;
+
+    mutex_lock( &process_slots_mutex );
+    /* a stop may already have ended the process */
+    InterlockedCompareExchange( &slot->state, WINE_PANEPORT_PROCESS_STARTING, 0 );
+    ending = slot->ending;
+    mutex_unlock( &process_slots_mutex );
+    if (ending) paneport_terminate_process( slot->client, slot->end_code );
+}
+
+
+/***********************************************************************
  *           connect_process
  *
  * Connects a new process to the server, which reports its end from now on, whether it starts or
@@ -1724,8 +1746,7 @@ static BOOL connect_process( struct ntdll_process *process )
         errno = ECONNREFUSED;
         return FALSE;
     }
-    /* a stop may already have ended the process */
-    InterlockedCompareExchange( &slot->state, WINE_PANEPORT_PROCESS_STARTING, 0 );
+    set_process_starting( slot );
     return TRUE;
 }
 
@@ -1955,14 +1976,12 @@ void paneport_drop_process( struct ntdll_process *process )
 NTSTATUS paneport_spawn_process( struct ntdll_process *process, int socket, char **argv )
 {
     static char loader_name[] = "wine";
-    struct process_slot *slot = get_process_slot( process );
 
     process->fd_socket = socket;
     argv[0] = loader_name;
     while (argv[process->argc]) process->argc++;
     process->argv = argv;
-    /* a stop may already have ended the process */
-    InterlockedCompareExchange( &slot->state, WINE_PANEPORT_PROCESS_STARTING, 0 );
+    set_process_starting( get_process_slot( process ) );
     return start_first_thread( process, process->start_data ) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
@@ -2064,6 +2083,27 @@ BOOL paneport_get_process_memory( DWORD pid, struct wine_process_memory_stats *s
 
 
 /***********************************************************************
+ *           end_unstarted_process
+ *
+ * The server can end no process without a thread, so the thread that starts this one sees to it.
+ * Returns FALSE once the server has the process, or when nothing is left of it.
+ */
+static BOOL end_unstarted_process( struct process_slot *slot, ULONG64 handle, unsigned int exit_code )
+{
+    BOOL ret;
+
+    mutex_lock( &process_slots_mutex );
+    if ((ret = (ReadAcquire64( &slot->handle ) == handle && !ReadAcquire( &slot->state ))))
+    {
+        slot->end_code = exit_code;
+        slot->ending = TRUE;
+    }
+    mutex_unlock( &process_slots_mutex );
+    return ret;
+}
+
+
+/***********************************************************************
  *           __wine_paneport_process_terminate
  */
 DECLSPEC_EXPORT int32_t __wine_paneport_process_terminate( uint64_t process, uint32_t exit_code )
@@ -2073,7 +2113,8 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_terminate( uint64_t process, uin
 
     if (!slot) return PP_WINE_E_INVALID_ARGUMENT;
     client = ReadAcquire( &slot->client );
-    if (!ReadAcquire( &slot->state ) || ReadAcquire64( &slot->handle ) != process) return PP_WINE_E_INVALID_ARGUMENT;
+    if (!ReadAcquire( &slot->state ) && end_unstarted_process( slot, process, exit_code )) return PP_WINE_OK;
+    if (ReadAcquire64( &slot->handle ) != process) return PP_WINE_E_INVALID_ARGUMENT;
     return paneport_terminate_process( client, exit_code ) ? PP_WINE_OK : PP_WINE_E_SYSTEM;
 }
 

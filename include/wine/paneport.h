@@ -229,7 +229,10 @@ typedef int32_t (*wine_paneport_process_launch_t)( const struct wine_paneport_la
 
 /*
  * Terminates a process of the session with an exit code, on any thread of the host, as
- * TerminateProcess does, and returns once the termination is under way.
+ * TerminateProcess does, and returns once the termination is under way. It may wait for a lock, so
+ * the host calls it without one of its own. It returns PP_WINE_E_INVALID_ARGUMENT for a process that
+ * the runtime does not know: one of which nothing is left, or one that another process starts while
+ * the bridge's register_process has not returned its handle yet, for which the host calls again.
  */
 typedef int32_t (*wine_paneport_process_terminate_t)( uint64_t process, uint32_t exit_code );
 
