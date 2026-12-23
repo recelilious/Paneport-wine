@@ -45,11 +45,13 @@ extern "C" {
 #endif
 
 /* The version of these declarations: 2 added the query of a process, 3 the session's
- * addresses, 4 the folders of a session. */
-#define WINE_PANEPORT_ENTRY_VERSION 4
+ * addresses, 4 the folders of a session, 5 sessions of 32-bit programs. */
+#define WINE_PANEPORT_ENTRY_VERSION 5
 
-/* The architecture of a session's programs. */
+/* The architecture of a session's programs. A session of 32-bit programs also runs 64-bit ones:
+ * the image decides, and the session's first program names the architecture. */
 #define WINE_PANEPORT_ARCH_X86_64 1
+#define WINE_PANEPORT_ARCH_I386   2
 
 /* A range of addresses that the host reserved for the session, with inaccessible memory,
  * before anything else could take it. */
@@ -78,7 +80,7 @@ struct wine_paneport_session
                                    passes WINE_PANEPORT_SESSION_SIZE_V2 and one of version 3
                                    WINE_PANEPORT_SESSION_SIZE_V3, and their sessions have
                                    the install layout */
-    uint32_t    architecture;   /* WINE_PANEPORT_ARCH_X86_64 */
+    uint32_t    architecture;   /* WINE_PANEPORT_ARCH_X86_64 or _I386 */
     const char *prefix_folder;  /* absolute Unix path of the prefix's folder */
     const char *environment;    /* "NAME=value" strings, each NUL-terminated, ending with an
                                    empty string; or NULL */

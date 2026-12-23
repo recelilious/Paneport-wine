@@ -7,6 +7,7 @@
 ;; Copyright (C) 2004 Chris Morgan
 ;; Copyright (C) 2004 Brian Vincent
 ;; Copyright (C) 2004 Alexandre Julliard
+;; Changed for Paneport on 2026-12-22: names the WoW64 module of FEX, libwow64fex.dll, as the emulator of 32-bit x86 programs on ARM64.
 ;;
 ;; This library is free software; you can redistribute it and/or
 ;; modify it under the terms of the GNU Lesser General Public
@@ -403,7 +404,7 @@ HKLM,%CurrentVersion%,"ProgramFilesDir (Arm)",,"C:\Program Files (Arm)"
 HKLM,%CurrentVersion%,"CommonFilesDir (Arm)",,"C:\Program Files (Arm)\Common Files"
 HKLM,Software\Microsoft\Wow64\amd64,,2,"xtajit64.dll"
 HKLM,Software\Microsoft\Wow64\arm,,2,"wowarmhw.dll"
-HKLM,Software\Microsoft\Wow64\x86,,2,"xtajit.dll"
+HKLM,Software\Microsoft\Wow64\x86,,2,"libwow64fex.dll"
 
 [CurrentVersionWow64.ntx86]
 HKLM,%CurrentVersion%,"ProgramFilesDir (x86)",,"%16422%"

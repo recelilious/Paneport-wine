@@ -2,6 +2,7 @@
  * WoW64 User functions
  *
  * Copyright 2021 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-22: translates the pointers among the numbers of window calls and messages with window32.c, and converts the parameter of NtUserGetPresentRect.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1677,6 +1678,20 @@ NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
 
     switch (code)
     {
+    case NtUserCallHwndParam_GetPresentRect:
+        {
+            struct
+            {
+                ULONG rect;
+                UINT dpi;
+            } *params32 = UlongToPtr( param );
+            struct get_window_rects_params params;
+
+            params.rect = UlongToPtr( params32->rect );
+            params.dpi = params32->dpi;
+            return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, code );
+        }
+
     case NtUserCallHwndParam_GetScrollInfo:
         {
             struct
@@ -1754,7 +1769,7 @@ NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
         }
 
     default:
-        return NtUserCallHwndParam( hwnd, param, code );
+        return NtUserCallHwndParam( hwnd, hwnd_param_32to64( param, code ), code );
     }
 }
 
@@ -1792,7 +1807,7 @@ NTSTATUS WINAPI wow64_NtUserCallOneParam( UINT *args )
     ULONG_PTR arg = get_ulong( &args );
     ULONG code = get_ulong( &args );
 
-    return NtUserCallOneParam( arg, code );
+    return NtUserCallOneParam( one_param_32to64( arg, code ), code );
 }
 
 NTSTATUS WINAPI wow64_NtUserCallTwoParam( UINT *args )
@@ -1826,6 +1841,7 @@ NTSTATUS WINAPI wow64_NtUserCallTwoParam( UINT *args )
         }
 
     default:
+        two_param_32to64( &arg1, &arg2, code );
         return NtUserCallTwoParam( arg1, arg2, code );
     }
 }
@@ -3531,6 +3547,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 {
     LRESULT ret = 0;
 
+    message_params_32to64( msg, &wparam, &lparam );
     switch (msg)
     {
     case WM_NCCREATE:
@@ -3856,7 +3873,7 @@ NTSTATUS WINAPI wow64_NtUserMessageCall( UINT *args )
             } *params32 = result_info;
             struct ime_driver_call_params params;
             if (msg == WINE_IME_POST_UPDATE) ERR( "Unexpected WINE_IME_POST_UPDATE message\n" );
-            params.himc = UlongToPtr( params32->himc );
+            params.himc = UlongToHandle( params32->himc );
             params.state = UlongToPtr( params32->state );
             params.compstr = UlongToPtr( params32->compstr );
             params.key_consumed = UlongToPtr( params32->key_consumed );
@@ -4191,7 +4208,7 @@ NTSTATUS WINAPI wow64_NtUserRegisterRawInputDevices( UINT *args )
         devices64[i].usUsagePage = devices32[i].usUsagePage;
         devices64[i].usUsage = devices32[i].usUsage;
         devices64[i].dwFlags = devices32[i].dwFlags;
-        devices64[i].hwndTarget = UlongToPtr( devices32[i].hwndTarget );
+        devices64[i].hwndTarget = UlongToHandle( devices32[i].hwndTarget );
     }
 
     return NtUserRegisterRawInputDevices( devices64, count, sizeof(*devices64) );
