@@ -9,6 +9,7 @@
  * Changed for Paneport on 2026-12-23: in single-process mode, lets a thread that is ended before it has a syscall frame go on to the dispatcher, which ends it.
  * Changed for Paneport on 2026-12-23: carries Wine's commit fede0b891ad5 by Jacek Caban, which leaves 16 bytes below the stack pointer alone.
  * Changed for Paneport on 2026-12-23: in single-process mode, has a thread that is interrupted in a system call stop at the call's end or before a callback instead of in its middle, and reads the registers of its program from its syscall frame meanwhile.
+ * Changed for Paneport on 2026-12-23: marks the spans in which a system call replaces the registers in the syscall frame, and stops an interrupted thread before them.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -386,18 +387,37 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
 
 
 /***********************************************************************
- *           stop_before_change
+ *           begin_frame_change
  *
  * A system call is about to put other registers into the calling thread's syscall frame, or to drop the
- * frame of a callback. When the server has interrupted the thread in this call, other threads may have
- * changed the registers that the program made the call with. The thread stops here then, so that the
- * changes go into those registers and not into the new ones. A new frame has no registers yet, and a
- * thread that holds a lock stops at the end of the call.
+ * frame of a callback. Until end_frame_change an interruption takes no registers from the frame, and
+ * the thread brings them itself at the end of the call.
+ *
+ * When the server has interrupted the thread in this call already, other threads may have changed the
+ * registers that the program made the call with. The thread stops here then, so that the changes go into
+ * those registers and not into the new ones. A new frame has no registers yet, and a thread that holds a
+ * lock stops at the end of the call.
  */
-static void stop_before_change( struct thread_data *data )
+static void begin_frame_change( struct thread_data *data )
 {
-    if (!get_teb_data( data )->stop || !get_syscall_frame( data )->pc) return;
-    if (data->lock_depth == data->guest_lock_depth && !is_thread_killed( data )) stop_at_return();
+    while (!data->frame_changes++)
+    {
+        __atomic_signal_fence( __ATOMIC_SEQ_CST );
+        if (!get_teb_data( data )->stop || !get_syscall_frame( data )->pc) return;
+        if (data->lock_depth != data->guest_lock_depth || is_thread_killed( data )) return;
+        data->frame_changes = 0;
+        stop_at_return();
+    }
+}
+
+
+/***********************************************************************
+ *           end_frame_change
+ */
+static void end_frame_change( struct thread_data *data )
+{
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    data->frame_changes--;
 }
 
 
@@ -416,17 +436,16 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
     {
         sigset_t old_set;
         pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+        data->frame_changes++;  /* the frame has the emulator's own registers */
+        paneport_stop_now( data );
         *cpu_area->SuspendDoorbell = 0;
         arm64_data->suspend_pending = FALSE;
         wait_suspend( context );
         status = NtSetContextThread( GetCurrentThread(), context );
+        end_frame_change( data );
         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     }
-    else
-    {
-        stop_before_change( data );
-        status = NtSetContextThread( GetCurrentThread(), context );
-    }
+    else status = NtSetContextThread( GetCurrentThread(), context );
 
     if (!status && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
         frame->restore_flags |= CONTEXT_INTEGER;
@@ -473,6 +492,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
         if (ret || !self) return ret;
     }
 
+    begin_frame_change( data );
     if (flags & CONTEXT_INTEGER)
     {
         memcpy( frame->x, context->X, sizeof(context->X[0]) * 18 );
@@ -501,6 +521,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
     }
     if (flags & CONTEXT_DEBUG_REGISTERS) FIXME( "debug registers not supported\n" );
     frame->restore_flags |= flags & ~CONTEXT_INTEGER;
+    end_frame_change( data );
     return STATUS_SUCCESS;
 }
 
@@ -582,6 +603,7 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
 
     if (!(frame = get_cpu_area( data, machine ))) return STATUS_INVALID_PARAMETER;
 
+    begin_frame_change( data );
     switch (machine)
     {
     case IMAGE_FILE_MACHINE_I386:
@@ -678,6 +700,7 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
     }
 
     }
+    end_frame_change( data );
     return STATUS_SUCCESS;
 }
 
@@ -869,7 +892,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
 
     if (flags) FIXME( "flags %#x are not supported.\n", flags );
 
-    stop_before_change( data );
+    begin_frame_change( data );
     sp = (context ? context->Sp : frame->sp) & ~15;
     stack = (struct apc_stack_layout *)sp - 1;
     if (context)
@@ -893,6 +916,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     frame->pc = (ULONG64)get_process()->pKiUserApcDispatcher;
     frame->restore_flags |= CONTEXT_CONTROL;
     syscall_frame_fixup_for_fastpath( frame );
+    end_frame_change( data );
     return status;
 }
 
@@ -915,8 +939,12 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
     struct exc_stack_layout *stack;
     NTSTATUS status;
 
-    stop_before_change( data );
-    if ((status = NtSetContextThread( GetCurrentThread(), context ))) return status;
+    begin_frame_change( data );
+    if ((status = NtSetContextThread( GetCurrentThread(), context )))
+    {
+        end_frame_change( data );
+        return status;
+    }
     stack = (struct exc_stack_layout *)(context->Sp & ~15) - 1;
     memmove( &stack->context, context, sizeof(*context) );
     memmove( &stack->rec, rec, sizeof(*rec) );
@@ -926,6 +954,7 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
     frame->sp = (ULONG64)stack;
     frame->restore_flags |= CONTEXT_CONTROL;
     syscall_frame_fixup_for_fastpath( frame );
+    end_frame_change( data );
     return status;
 }
 
@@ -1121,6 +1150,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     data->guest_lock_depth = data->lock_depth;
     status = call_user_mode_callback( sp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
     data->guest_lock_depth = guest_lock_depth;
+    data->frame_changes = 0;
     if (data->callback_refused)
     {
         /* the thread has to stop first, and may have another stack pointer then */
@@ -1141,7 +1171,7 @@ NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status 
     struct syscall_frame *frame = get_syscall_frame( data );
 
     if (!frame->prev_frame) return STATUS_NO_CALLBACK_ACTIVE;
-    stop_before_change( data );
+    begin_frame_change( data );  /* until KeUserModeCallback goes on */
     user_mode_callback_return( ret_ptr, ret_len, status, data->teb );
 }
 
@@ -1201,6 +1231,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
     {
         if (paneport_mode) paneport_fault_in_call( data, rec, &context->uc_sigmask );
         TRACE( "returning to user mode ip=%p ret=%08x\n", (void *)frame->pc, rec->ExceptionCode );
+        data->frame_changes = 0;
         REGn_sig(0, context)  = rec->ExceptionCode;
         REGn_sig(18, context) = (ULONG_PTR)data->teb;
         SP_sig(context)       = (ULONG_PTR)frame;
@@ -1602,8 +1633,9 @@ int paneport_interrupt_call( struct thread_data *data, ULONG64 sp, ULONG64 pc, s
     if (!paneport_write_memory( &teb_data->stop, &stop, sizeof(stop) )) return 0;
     if (!contexts) return WINE_PANEPORT_THREAD_IN_CALL;
 
-    /* the emulator gives the registers later, and a thread that starts or enters a callback has none yet */
-    if (in_emulator || !frame->pc) return WINE_PANEPORT_THREAD_INTERRUPTED;
+    /* the emulator gives the registers later, a thread that starts or enters a callback has none yet, and
+     * one that is about to get others brings them at the end of its call */
+    if (in_emulator || !frame->pc || data->frame_changes) return WINE_PANEPORT_THREAD_INTERRUPTED;
     if (!is_machine_64bit( machine ) && !read_wow_registers( data, &wow_context ))
         return WINE_PANEPORT_THREAD_INTERRUPTED;
 
@@ -1680,12 +1712,15 @@ static BOOL suspend_in_emulator( struct thread_data *data )
  */
 static void suspend_in_syscall(void)
 {
+    struct thread_data *data = get_thread_data();
     CONTEXT context;
 
     context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
     NtGetContextThread( GetCurrentThread(), &context );
+    data->frame_changes++;  /* the frame lacks what other threads change of the registers meanwhile */
     wait_suspend( &context );
     NtSetContextThread( GetCurrentThread(), &context );
+    end_frame_change( data );
 }
 
 
@@ -1915,7 +1950,19 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 #ifdef __APPLE__
     /* only the SIGUSR2 of syscall_dispatcher_return_slowpath sets the frame; another one may
      * find the thread anywhere inside a system call, or holding the trampoline's pc */
-    if (paneport_mode && !paneport_take_slowpath( data )) return;
+    if (paneport_mode)
+    {
+        if (!paneport_take_slowpath( data )) return;
+        /* The thread was interrupted after the dispatcher's test of its marks, and the server may have
+         * given its registers away. So it stops here, before the emulator counts as running, which
+         * would only be asked to stop. An interruption that comes later finds the signal stack. */
+        if (get_teb_data( data )->stop && !is_thread_killed( data ))
+        {
+            enter_signal_handler( data );
+            stop_at_return();
+            leave_signal_handler( data );
+        }
+    }
 #endif
 
     if (is_emulated_code( frame->pc ))
@@ -1952,17 +1999,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     sigcontext->uc_mcontext->__ns.__fpcr = frame->fpcr;
     sigcontext->uc_mcontext->__ns.__fpsr = frame->fpsr;
     memcpy( sigcontext->uc_mcontext->__ns.__v, frame->v, sizeof(frame->v) );
-    if (paneport_mode)
-    {
-        /* the thread was interrupted after the dispatcher's test of its marks */
-        if (get_teb_data( data )->stop && !is_thread_killed( data ))
-        {
-            enter_signal_handler( data );
-            usr1_handler( SIGUSR1, siginfo, sigcontext );
-            leave_signal_handler( data );
-        }
-        end_paneport_handler( data, sigcontext );
-    }
+    if (paneport_mode) end_paneport_handler( data, sigcontext );
 #endif
 }
 
@@ -2256,6 +2293,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     ctx = (CONTEXT *)((ULONG_PTR)context.Sp & ~15) - 1;
     *ctx = context;
     ctx->ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18;
+    data->frame_changes++;
     signal_set_full_context( ctx );
 
     frame->sp    = (ULONG64)ctx;
@@ -2263,6 +2301,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     frame->x[0]  = (ULONG64)ctx;
     frame->x[18] = (ULONG64)teb;
     syscall_frame_fixup_for_fastpath( frame );
+    end_frame_change( data );
 
     pthread_sigmask( SIG_UNBLOCK, &server_block_set, NULL );
 }

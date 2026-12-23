@@ -308,6 +308,7 @@ struct thread_data
     BOOL         leaving;           /* Paneport: it leaves when it gives its last lock back */
     int          signal_depth;      /* Paneport: its signal handlers that count as a lock */
     BOOL         callback_refused;  /* Paneport: the thread had to stop instead of starting a callback */
+    volatile int frame_changes;     /* Paneport: its syscall frame does not hold its program's registers now */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
