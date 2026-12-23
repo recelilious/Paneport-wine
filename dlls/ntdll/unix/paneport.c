@@ -709,8 +709,8 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
         paneport_log( PP_WINE_LOG_ERROR, "too many threads for thread control" );
 #ifdef __APPLE__
         /* the server's interruptions find no slot for the thread. The server still sets the thread's
-         * priority by the name, which libpthread's own right keeps until the thread has ended */
-        mach_port_deallocate( mach_task_self(), port );
+         * priority by the name, and whoever joins the thread gives the right back */
+        data->exit_port = port;
 #endif
     }
     if (bridge && bridge->mark_thread( PP_THREAD_MARK_GUEST ))
@@ -723,13 +723,12 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
  *
  * Undoes paneport_init_thread when the thread ends, before it closes its server pipes.
  *
- * The send right goes back once the slot is clear. An interruption that comes later finds no
- * slot for the name. One that found the slot before suspends the thread by its name, sees the
- * slot gone or owned again, and resumes whatever it suspended: libpthread's own right keeps the
- * name on this thread until the thread has ended, and a name given out again after that comes
- * with another serial.
+ * The send right stays for paneport_join_thread. An interruption that comes later finds no slot for
+ * the name. One that found the slot before suspends the thread by its name, sees the slot gone or
+ * owned again, and resumes whatever it suspended: the right keeps the name on this thread until the
+ * thread has been joined, and a name given out again after that comes with another serial.
  *
- * One gap stays open, between the end of the thread and the server's read of its closed pipes.
+ * One gap stays open, between the join of the thread and the server's read of its closed pipes.
  * Until then the server may still use the name, for an interruption that found the slot before or
  * for the thread's priority, and the name may already stand for something else: for another
  * thread, whose priority then changes or which stops for a moment, or for a port that is no
@@ -746,16 +745,52 @@ void paneport_exit_thread( struct thread_data *data )
     if (thread)
     {
 #ifdef __APPLE__
-        mach_port_t port = thread->port;
+        data->exit_port = thread->port;
 #endif
         WriteRelease( &thread->tid, 0 );
         data->paneport = NULL;
         WriteRelease( &thread->used, 0 );
-#ifdef __APPLE__
-        mach_port_deallocate( mach_task_self(), port );
-#endif
     }
     if (bridge) bridge->unmark_thread();
+}
+
+
+/***********************************************************************
+ *           paneport_join_thread
+ *
+ * Joins a thread that has left, and returns once nothing uses its memory any more.
+ *
+ * A thread ends on the kernel stack in its thread data. For a join, POSIX gives back only the stack
+ * that the thread was created with, and the first thread of a process has another one there. On
+ * Apple's systems the join of such a thread may return while the thread still runs its last steps.
+ * If its memory goes then, it faults, and the system finds no signal stack for the handler either and
+ * ends the whole Unix process with SIGILL. The right to the thread turns into a dead name when the
+ * system has ended the thread, which runs no code of the Unix process after that.
+ */
+void paneport_join_thread( struct thread_data *data )
+{
+    pthread_join( data->pthread_id, NULL );
+#ifdef __APPLE__
+    if (data->exit_port)
+    {
+        const unsigned int round = 50, patience = 2000000;  /* in microseconds */
+        mach_port_type_t type;
+        unsigned int waited = 0;
+
+        while (!mach_port_type( mach_task_self(), data->exit_port, &type ) &&
+               !(type & MACH_PORT_TYPE_DEAD_NAME) && waited < patience)
+        {
+            usleep( round );
+            waited += round;
+        }
+        if (waited)
+            paneport_log( waited < patience ? PP_WINE_LOG_INFO : PP_WINE_LOG_ERROR,
+                          "thread %04x still ran after its join, for %u us or more",
+                          (unsigned int)data->tid, waited );
+        mach_port_deallocate( mach_task_self(), data->exit_port );
+        data->exit_port = 0;
+    }
+#endif
 }
 
 
@@ -904,9 +939,11 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
  * after it, would undo that change. A thread at its user boundary waits for its suspension to
  * end, and its user state stays until it runs again. A thread in an interruptible wait reports
  * TH_STATE_WAITING too, though it is still inside its system call: paneport_interrupt_thread
- * therefore aborts an abort-safe wait first, so that the thread leaves its call and parks at its
- * boundary before its state is read. Returns FALSE when the thread did not get there in about
- * 100 ms. It waits for the kernel alone, never for a lock that the thread may hold.
+ * therefore aborts the call first, so that a thread whose wait the abort ends leaves its call and
+ * parks at its boundary before its state is read. A wait that goes on through the abort cannot be
+ * told from that here, and the thread is still in its call when this returns TRUE. Returns FALSE when
+ * the thread did not get there in about 100 ms. It waits for the kernel alone, never for a lock that
+ * the thread may hold.
  */
 static BOOL wait_for_user_boundary( unsigned int tid )
 {
@@ -936,7 +973,7 @@ static BOOL wait_for_user_boundary( unsigned int tid )
  * only for the kernel to bring the thread to its user boundary.
  *
  * The thread's system call is aborted safely right after each suspension, and the read waits
- * until the thread has reached its user boundary: an abort-safe wait then ends with the call's
+ * until the thread has reached its user boundary: a wait that the abort ends has the call's
  * result or restart written into the user state that is read, and an abort-woken thread runs
  * its kernel path to the boundary before the read, never between the read and the write. Once
  * the trampoline's state is written, the call is aborted once more, for a thread that waits in
@@ -1126,32 +1163,51 @@ static int server_interrupt_thread( unsigned int tid, int sig )
     pthread_mutex_lock( &interrupt_mutex );
     ret = paneport_interrupt_thread( tid, sig, rounds, FALSE );
     pthread_mutex_unlock( &interrupt_mutex );
+    /* the reaper repeats a SIGQUIT until the thread has left */
+    if (ret && sig == SIGQUIT) paneport_wake_reaper();
     return ret;
+}
+
+
+/***********************************************************************
+ *           paneport_is_killed
+ *
+ * Whether the server has ended a thread, for the reaper, which is another thread and leaves the
+ * thread's own marks alone. The caller keeps the thread from leaving meanwhile.
+ */
+BOOL paneport_is_killed( const struct thread_data *data )
+{
+#ifdef __APPLE__
+    const struct paneport_thread *thread = data->paneport;
+
+    return thread && ReadAcquire( &thread->killed );
+#else
+    return data->killed;
+#endif
 }
 
 
 /***********************************************************************
  *           paneport_interrupt_again
  *
- * Interrupts once more a thread that the server has ended and that has not left: its first
- * interruption may have stayed pending, or have come where the thread could not be told from one
- * that runs a call, or in a wait that goes on through a safe abort. This one cuts whatever the thread
- * waits for. Unless its whole process has ended, only a thread that was told so has. On the reaper's
- * thread; the caller keeps the thread from leaving meanwhile.
+ * Interrupts once more a thread that the server has ended, by itself or with its process, and that
+ * has not left: its first interruption may have stayed pending, or have come where the thread could
+ * not be told from one that runs a call, or in a wait that goes on through a safe abort. This one cuts
+ * whatever the thread waits for. On the reaper's thread; the caller keeps the thread from leaving
+ * meanwhile.
  */
-void paneport_interrupt_again( struct thread_data *data, BOOL ended )
+void paneport_interrupt_again( struct thread_data *data )
 {
 #ifdef __APPLE__
     struct paneport_thread *thread = data->paneport;
     LONG tid;
 
     if (!thread || !(tid = ReadAcquire( &thread->tid ))) return;
-    if (!ended && !ReadAcquire( &thread->killed )) return;
     pthread_mutex_lock( &interrupt_mutex );
     paneport_interrupt_thread( tid, SIGQUIT, 1, TRUE );
     pthread_mutex_unlock( &interrupt_mutex );
 #else
-    if (data->pthread_id && (ended || data->killed)) pthread_kill( data->pthread_id, SIGQUIT );
+    if (data->pthread_id) pthread_kill( data->pthread_id, SIGQUIT );
 #endif
 }
 

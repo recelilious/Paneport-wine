@@ -1727,10 +1727,13 @@ static int init_thread_pipe( struct thread_data *data )
     if (paneport_mode) paneport_init_thread( data, get_unix_tid() );
 
     if (server_pipe( reply_pipe ) == -1) server_protocol_perror( "pipe" );
+    data->reply_fd = reply_pipe[0];
     if (server_pipe( data->wait_fd ) == -1) server_protocol_perror( "pipe" );
+    enter_unix_lock();  /* the thread closes the end that only it knows before it leaves */
     wine_server_send_fd( reply_pipe[1] );
     wine_server_send_fd( data->wait_fd[1] );
-    data->reply_fd = reply_pipe[0];
+    if (data->leaving) close( reply_pipe[1] );
+    leave_unix_lock();
     return reply_pipe[1];
 }
 
