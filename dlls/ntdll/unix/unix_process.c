@@ -961,34 +961,72 @@ static const char *get_working_folder( const struct wine_paneport_launch *launch
 
 
 /***********************************************************************
+ *           count_wchars
+ *
+ * The WCHARs that the first bytes of a text of UTF-8 take: one for each character, two for one of
+ * four bytes, and one for each byte that belongs to no character, which the conversion replaces.
+ */
+static size_t count_wchars( const char *text, size_t size )
+{
+    const unsigned char *p = (const unsigned char *)text, *end = p + size;
+    size_t count = 0, len, i;
+
+    while (p < end)
+    {
+        if (*p < 0xc2 || *p > 0xf4) len = 1;
+        else len = *p < 0xe0 ? 2 : *p < 0xf0 ? 3 : 4;
+        for (i = 1; i < len; i++) if (p + i >= end || (p[i] & 0xc0) != 0x80) len = 1;
+        /* longer forms than needed, surrogates, and what lies past U+10FFFF */
+        if (len > 1 && ((p[0] == 0xe0 && p[1] < 0xa0) || (p[0] == 0xed && p[1] > 0x9f) ||
+                        (p[0] == 0xf0 && p[1] < 0x90) || (p[0] == 0xf4 && p[1] > 0x8f)))
+            len = 1;
+        count += len == 4 ? 2 : 1;
+        p += len;
+    }
+    return count;
+}
+
+
+/***********************************************************************
  *           check_working_folder
  *
  * Whether a program can start in the folder: it lies below the drive of the launch, by names that
- * need no resolving, and it fits into the current folder of Windows, MAX_PATH WCHARs with the
- * drive, the final backslash and the final null.
+ * Windows takes as they are, and it fits into the current folder of Windows, MAX_PATH WCHARs with
+ * the drive, the final backslash and the final null.
  */
 static BOOL check_working_folder( const char *folder )
 {
     const char *p, *name = folder;
-    size_t count = 0;
 
     if (!strcmp( folder, "." )) return TRUE;
     for (p = folder; ; p++)
     {
         if (!*p || *p == '/' || *p == '\\')
         {
-            if (p == name || (p == name + 1 && name[0] == '.') ||
-                (p == name + 2 && name[0] == '.' && name[1] == '.'))
-                return FALSE;
+            /* Windows drops a dot and a space at the end of a name, so "." and ".." are none */
+            if (p == name || p[-1] == '.' || p[-1] == ' ') return FALSE;
             if (!*p) break;
             name = p + 1;
         }
-        if (*p == ':') return FALSE;
-        /* a character of UTF-8 starts with one byte that is no continuation, and one of four
-         * bytes takes two WCHARs */
-        if ((*p & 0xc0) != 0x80) count += (*p & 0xf8) == 0xf0 ? 2 : 1;
+        else if ((unsigned char)*p < 0x20 || strchr( "<>:\"|?*", *p )) return FALSE;
     }
-    return count <= MAX_PATH - 5;
+    return count_wchars( folder, p - folder ) <= MAX_PATH - 5;
+}
+
+
+/***********************************************************************
+ *           check_own_folder
+ *
+ * Whether the folder that holds the program fits into the current folder of Windows too. Without
+ * a folder of the launch the program names its drive itself.
+ */
+static BOOL check_own_folder( const struct wine_paneport_launch *launch )
+{
+    const char *p, *end = launch->program;
+
+    for (p = launch->program; *p; p++) if (*p == '/' || *p == '\\') end = p;
+    return count_wchars( launch->program, end - launch->program ) <=
+           MAX_PATH - (launch->program_folder ? 5 : 2);
 }
 
 
@@ -1102,8 +1140,8 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
         !launch->program || !launch->program[0] ||
         (launch->program_folder && launch->program_folder[0] != '/'))
         return PP_WINE_E_INVALID_ARGUMENT;
-    if ((folder = get_working_folder( launch )) &&
-        (!launch->program_folder || !check_working_folder( folder )))
+    folder = get_working_folder( launch );
+    if (folder ? !launch->program_folder || !check_working_folder( folder ) : !check_own_folder( launch ))
         return PP_WINE_E_INVALID_ARGUMENT;
     if (!paneport_has_server()) return PP_WINE_E_SYSTEM;
 

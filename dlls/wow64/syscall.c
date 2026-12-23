@@ -2,6 +2,7 @@
  * WoW64 syscall wrapping
  *
  * Copyright 2021 Alexandre Julliard
+ * Changed for Paneport on 2026-12-23: takes an address below 4 GiB that another process left for the emulator as one of this process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1580,37 +1581,40 @@ void WINAPI Wow64ProcessPendingCrossProcessItems(void)
 
     while (entry)
     {
+        /* only a 64-bit program may give an address of the host */
+        void *addr = entry->addr >> 32 ? (void *)(ULONG_PTR)entry->addr : ULongToPtr( entry->addr );
+
         switch (entry->id)
         {
         case CrossProcessPreVirtualAlloc:
         case CrossProcessPostVirtualAlloc:
             if (!pBTCpuNotifyMemoryAlloc) break;
-            pBTCpuNotifyMemoryAlloc( (void *)entry->addr, entry->size, entry->args[0], entry->args[1],
+            pBTCpuNotifyMemoryAlloc( addr, entry->size, entry->args[0], entry->args[1],
                                      entry->id == CrossProcessPostVirtualAlloc, entry->args[2] );
             break;
         case CrossProcessPreVirtualFree:
         case CrossProcessPostVirtualFree:
             if (!pBTCpuNotifyMemoryFree) break;
-            pBTCpuNotifyMemoryFree( (void *)entry->addr, entry->size, entry->args[0],
+            pBTCpuNotifyMemoryFree( addr, entry->size, entry->args[0],
                                      entry->id == CrossProcessPostVirtualFree, entry->args[1] );
             break;
         case CrossProcessPreVirtualProtect:
         case CrossProcessPostVirtualProtect:
             if (!pBTCpuNotifyMemoryProtect) break;
-            pBTCpuNotifyMemoryProtect( (void *)entry->addr, entry->size, entry->args[0],
+            pBTCpuNotifyMemoryProtect( addr, entry->size, entry->args[0],
                                        entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
             break;
         case CrossProcessFlushCache:
             if (!pBTCpuFlushInstructionCache2) break;
-            pBTCpuFlushInstructionCache2( (void *)entry->addr, entry->size );
+            pBTCpuFlushInstructionCache2( addr, entry->size );
             break;
         case CrossProcessFlushCacheHeavy:
             if (!pBTCpuFlushInstructionCacheHeavy) break;
-            pBTCpuFlushInstructionCacheHeavy( (void *)entry->addr, entry->size );
+            pBTCpuFlushInstructionCacheHeavy( addr, entry->size );
             break;
         case CrossProcessMemoryWrite:
             if (!pBTCpuNotifyMemoryDirty) break;
-            pBTCpuNotifyMemoryDirty( (void *)entry->addr, entry->size );
+            pBTCpuNotifyMemoryDirty( addr, entry->size );
             break;
         }
         next = entry->next;
