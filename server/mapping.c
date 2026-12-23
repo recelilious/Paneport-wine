@@ -3,6 +3,7 @@
  *
  * Copyright (C) 1999 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: creates temporary files relative to the directory's fd instead of changing the current directory.
+ * Changed for Paneport on 2026-12-23: tells where the main program of a process lies, instead of where it asked to lie.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -430,6 +431,8 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
             if (get_view_nt_name( view, &name ) && (process->image = memdup( name.str, name.len )))
                 process->imagelen = name.len;
             process->image_info = view->image;
+            /* the program may lie elsewhere (virtual_map_main_module); a 32-bit one never does */
+            if (is_machine_64bit( view->image.machine )) process->image_info.base = view->base;
             list_add_head( &process->views, &view->entry );
             return 1;
         }
