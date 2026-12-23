@@ -493,23 +493,76 @@ static char *blocked_programs;   /* the programs that no process may start */
 static char *helper_programs;    /* those that run as helpers */
 
 /* The programs that Paneport's own rules name, by the name of the file alone, in lists of the same
- * form as those of the configuration. */
+ * form as those of the configuration. A # stands for a version: digits, with dots between them. */
 
 /* Steam's client, which no session runs */
 static const char steam_programs[] =
     "steam.exe\0"
     "steamwebhelper.exe\0";
 
-/* the programs that games start beside themselves to report a crash, by the names in the
- * documentation of those who make them */
+/* the programs that games start beside themselves to report a crash, by the names on the pages of
+ * those who make them (docs/design/pseudo-processes.md section 14 of Paneport's repository) */
 static const char crash_reporters[] =
-    "crashpad_handler.exe\0"
+    "BsSndRpt.exe\0"
+    "BsSndRpt64.exe\0"
+    "BugSplatMonitor.exe\0"
+    "BugSplatReporter.exe\0"
     "CrashReportClient.exe\0"
+    "CrashSender#.exe\0"
+    "crashpad_handler.exe\0"
+    "sendrpt.exe\0"
+    "sentry-crash.exe\0"
+    "Sentry.CrashReporter.exe\0"
+    "UnityCrashHandler32.exe\0"
     "UnityCrashHandler64.exe\0";
 
-/* the installers of runtimes, which run as helpers */
+/* the installers of the runtimes that games carry, which run as helpers, by the names on the pages
+ * of those who make them */
 static const char installers[] =
-    "";
+    /* Visual C++ */
+    "vc_redist.x64.exe\0"
+    "vc_redist.x86.exe\0"
+    "vcredist_x64.exe\0"
+    "vcredist_x86.exe\0"
+    /* DirectX */
+    "D3D11Install.exe\0"
+    "dxsetup.exe\0"
+    "dxwebsetup.exe\0"
+    /* the .NET Framework */
+    "dotnetfx.exe\0"
+    "dotnetfx3.exe\0"
+    "dotnetfx3_x64.exe\0"
+    "dotnetfx3setup.exe\0"
+    "dotnetfx30SP1setup.exe\0"
+    "dotnetfx35.exe\0"
+    "dotnetfx35setup.exe\0"
+    "dotNetFx40_Client_setup.exe\0"
+    "dotNetFx40_Client_x86.exe\0"
+    "dotNetFx40_Client_x86_x64.exe\0"
+    "dotNetFx40_Full_setup.exe\0"
+    "dotNetFx40_Full_x86.exe\0"
+    "dotNetFx40_Full_x86_x64.exe\0"
+    "dotNetFx40_Full_x86_x64_SC.exe\0"
+    "dotNetFx45_Full_setup.exe\0"
+    "dotNetFx45_Full_x86_x64.exe\0"
+    "NDP#-KB#-Web.exe\0"
+    "NDP#-KB#-x86-x64-AllOS-ENU.exe\0"
+    "NDP#-x86-x64-AllOS-ENU.exe\0"
+    "NetFx20SP1_x64.exe\0"
+    "NetFx20SP1_x86.exe\0"
+    /* .NET */
+    "dotnet-runtime-#-win-x64.exe\0"
+    "dotnet-runtime-#-win-x86.exe\0"
+    "windowsdesktop-runtime-#-win-x64.exe\0"
+    "windowsdesktop-runtime-#-win-x86.exe\0"
+    /* what the Unreal Engine needs */
+    "UE3Redist.exe\0"
+    "UE4PrereqSetup_x64.exe\0"
+    "UEPrereqSetup_x64.exe\0"
+    /* PhysX and Windows Media Format */
+    "PhysX-#-SystemSoftware.exe\0"
+    "PhysX_#_SystemSoftware.exe\0"
+    "wmfdist#.exe\0";
 
 /* Wine's own programs in the Windows folder for which single-process mode has no use: the prefix's
  * template, the session's start and the drivers do what they are there for. Nobody could close the
@@ -651,6 +704,24 @@ static const char *get_file_name( const char *path )
 
 
 /***********************************************************************
+ *           to_ascii_lower
+ */
+static char to_ascii_lower( char c )
+{
+    return c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c;
+}
+
+
+/***********************************************************************
+ *           is_ascii_digit
+ */
+static BOOL is_ascii_digit( char c )
+{
+    return c >= '0' && c <= '9';
+}
+
+
+/***********************************************************************
  *           is_listed_name
  *
  * Whether a list of our own, whose names are ASCII, holds the name of a file, without regard to
@@ -658,19 +729,20 @@ static const char *get_file_name( const char *path )
  */
 static BOOL is_listed_name( const char *list, const char *name )
 {
-    size_t i;
+    const char *entry, *p;
 
     for ( ; *list; list += strlen( list ) + 1)
     {
-        for (i = 0; list[i] && name[i]; i++)
+        for (entry = list, p = name; *entry; entry++)
         {
-            unsigned char a = list[i], b = name[i];
-
-            if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
-            if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
-            if (a != b) break;
+            if (*entry == '#')
+            {
+                while (is_ascii_digit( *p ) || (*p == '.' && is_ascii_digit( p[1] ))) p++;
+            }
+            else if (to_ascii_lower( *entry ) != to_ascii_lower( *p )) break;
+            else p++;
         }
-        if (!list[i] && !name[i]) return TRUE;
+        if (!*entry && !*p) return TRUE;
     }
     return FALSE;
 }
@@ -693,8 +765,7 @@ static BOOL has_option( const UNICODE_STRING *cmdline, const char *option )
         {
             WCHAR c = cmdline->Buffer[i + j];
 
-            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-            if (c != option[j]) break;
+            if (c >= 0x80 || to_ascii_lower( c ) != option[j]) break;
         }
         if (!option[j]) return TRUE;
     }
