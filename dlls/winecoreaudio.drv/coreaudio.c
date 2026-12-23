@@ -8,6 +8,7 @@
  * Changed for Paneport on 2026-12-05: the render callback of the virtual device takes no lock.
  * Changed for Paneport on 2026-12-05: an event-driven stream of the virtual device has at least 100 ms of buffer.
  * Changed for Paneport on 2026-12-05: the outputs of the virtual device are checked for polling streams too.
+ * Changed for Paneport on 2026-12-22: a stream belongs to a Windows process, which takes it along at its end.
  * Changed for Paneport on 2026-12-23: carries Wine's commit 5a66c3e86945 by Paul Gofman, which lets the time of a position not overflow.
  *
  * This library is free software; you can redistribute it and/or
@@ -80,8 +81,10 @@
 #include "devpkey.h"
 #include "wine/debug.h"
 #include "wine/unixlib.h"
+#include "wine/unix_process.h"
 
 #include "unixlib.h"
+#include "audio_process.h"
 #include "output.h"
 
 #if !TARGET_OS_IPHONE && (!defined(MAC_OS_VERSION_12_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_12_0)
@@ -92,6 +95,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
 
 struct coreaudio_stream
 {
+    struct audio_process *process; /* whose stream it is */
+    struct list entry;     /* in the process's list */
+
     os_unfair_lock lock;
     AudioComponentInstance unit;
     AudioConverterRef converter;
@@ -124,7 +130,55 @@ struct coreaudio_stream
     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
 };
 
-static ULONG_PTR zero_bits = 0;
+#define zero_bits (get_audio_process()->zero_bits)
+
+/* Held to change the list of a process's streams, and to go through it at the process's end. */
+static pthread_mutex_t streams_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* The state of a process, made at the first call. Two threads of the process can come here at once. */
+static struct audio_process *make_process(struct unix_process *process)
+{
+    void **slot = &process->libs[UNIX_PROCESS_AUDIO], *other = NULL;
+    struct audio_process *state;
+
+    if((state = __atomic_load_n(slot, __ATOMIC_ACQUIRE))) return state;
+    if(!(state = calloc(1, sizeof(*state)))) return NULL;
+    list_init(&state->streams);
+    if(!midi_init_process(state)){
+        free(state);
+        return NULL;
+    }
+    if(__atomic_compare_exchange_n(slot, &other, state, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return state;
+    midi_reap_process(state, UNIX_PROCESS_REAP_FREE);
+    free(state);
+    return other;
+}
+
+struct audio_process *get_audio_process(void)
+{
+    return make_process(get_unix_process());
+}
+
+/* ntdll calls this for a process that loads the driver. A process that came here without it gets its
+ * state from its first call that needs it. */
+DECLSPEC_EXPORT int __wine_unix_process_init(struct unix_process *process)
+{
+    return make_process(process) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+
+static void add_stream(struct coreaudio_stream *stream)
+{
+    unix_mutex_lock(&streams_mutex);
+    list_add_tail(&stream->process->streams, &stream->entry);
+    unix_mutex_unlock(&streams_mutex);
+}
+
+static void remove_stream(struct coreaudio_stream *stream)
+{
+    unix_mutex_lock(&streams_mutex);
+    list_remove(&stream->entry);
+    unix_mutex_unlock(&streams_mutex);
+}
 
 static NTSTATUS unix_not_implemented(void *args)
 {
@@ -468,7 +522,7 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
     struct coreaudio_stream *stream = user;
     UINT32 copied = 0;
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     if(stream->playing)
         copied = take_frames(stream, data->mBuffers[0].mData, nframes);
@@ -477,7 +531,7 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
         silence_buffer(stream, ((BYTE *)data->mBuffers[0].mData) + copied * stream->fmt->nBlockAlign,
                        nframes - copied);
 
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
 
     return noErr;
 }
@@ -541,7 +595,7 @@ static OSStatus ca_capture_cb(void *user, AudioUnitRenderActionFlags *flags,
     OSStatus sc;
     UINT32 cap_wri_offs_frames;
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     cap_wri_offs_frames = (stream->cap_offs_frames + stream->cap_held_frames) % stream->cap_bufsize_frames;
 
@@ -562,7 +616,7 @@ static OSStatus ca_capture_cb(void *user, AudioUnitRenderActionFlags *flags,
 
     sc = AudioUnitRender(stream->unit, flags, ts, bus, nframes, &list);
     if(sc != noErr){
-        os_unfair_lock_unlock(&stream->lock);
+        unix_unfair_unlock(&stream->lock);
         return sc;
     }
 
@@ -582,7 +636,7 @@ static OSStatus ca_capture_cb(void *user, AudioUnitRenderActionFlags *flags,
         }
     }
 
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
     return noErr;
 }
 
@@ -914,11 +968,12 @@ static NTSTATUS hal_create_stream(void *args)
 
     params->result = S_OK;
 
-    if (!(stream = calloc(1, sizeof(*stream)))) {
+    if (!get_audio_process() || !(stream = calloc(1, sizeof(*stream)))) {
         params->result = E_OUTOFMEMORY;
         return STATUS_SUCCESS;
     }
 
+    stream->process = get_audio_process();
     stream->fmt = clone_format(params->fmt);
     if(!stream->fmt){
         params->result = E_OUTOFMEMORY;
@@ -1012,6 +1067,7 @@ end:
         free(stream->fmt);
         free(stream);
     } else {
+        add_stream(stream);
         *params->channel_count = params->fmt->nChannels;
         *params->stream = (stream_handle)(UINT_PTR)stream;
     }
@@ -1021,21 +1077,9 @@ end:
 
 #endif /* !TARGET_OS_IPHONE */
 
-static NTSTATUS unix_release_stream( void *args )
+/* Frees what a stream holds beside its output and the two buffers that are memory of its process. */
+static void free_stream(struct coreaudio_stream *stream)
 {
-    struct release_stream_params *params = args;
-    struct coreaudio_stream *stream = handle_get_stream(params->stream);
-    SIZE_T size;
-
-    if(stream->timer_thread){
-        stream->please_quit = TRUE;
-        NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
-        NtClose(stream->timer_thread);
-    }
-
-    if(stream->output) output_close(stream->output);
-    free(stream->volumes);
-
     if(stream->unit){
         AudioOutputUnitStop(stream->unit);
         AudioComponentInstanceDispose(stream->unit);
@@ -1045,18 +1089,42 @@ static NTSTATUS unix_release_stream( void *args )
     free(stream->resamp_buffer);
     free(stream->wrap_buffer);
     free(stream->cap_buffer);
-    if(stream->local_buffer){
-        size = 0;
-        NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer,
-                            &size, MEM_RELEASE);
-    }
-    if(stream->tmp_buffer){
-        size = 0;
-        NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer,
-                            &size, MEM_RELEASE);
-    }
+    free(stream->volumes);
     free(stream->fmt);
     free(stream);
+}
+
+static NTSTATUS unix_release_stream( void *args )
+{
+    struct release_stream_params *params = args;
+    struct coreaudio_stream *stream = handle_get_stream(params->stream);
+    BYTE *local_buffer, *tmp_buffer;
+    SIZE_T size;
+
+    if(stream->timer_thread){
+        stream->please_quit = TRUE;
+        NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
+        NtClose(stream->timer_thread);
+    }
+
+    /* the end of the process finds a stream in the list only, so this thread must not end between
+     * here and the last step: the count of a lock keeps it */
+    __wine_unix_lock_enter();
+    remove_stream(stream);
+
+    if(stream->output) output_close(stream->output);
+    local_buffer = stream->local_buffer;
+    tmp_buffer = stream->tmp_buffer;
+    free_stream(stream);
+    if(local_buffer){
+        size = 0;
+        NtFreeVirtualMemory(GetCurrentProcess(), (void **)&local_buffer, &size, MEM_RELEASE);
+    }
+    if(tmp_buffer){
+        size = 0;
+        NtFreeVirtualMemory(GetCurrentProcess(), (void **)&tmp_buffer, &size, MEM_RELEASE);
+    }
+    __wine_unix_lock_leave();
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -1463,9 +1531,9 @@ static NTSTATUS unix_get_buffer_size(void *args)
     struct get_buffer_size_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
     *params->frames = stream->bufsize_frames;
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -1532,7 +1600,7 @@ static NTSTATUS hal_get_latency(void *args)
     AudioObjectPropertyAddress addr;
     OSStatus sc;
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     addr.mScope = get_scope(stream->flow);
     addr.mSelector = kAudioDevicePropertyLatency;
@@ -1542,14 +1610,14 @@ static NTSTATUS hal_get_latency(void *args)
     sc = AudioObjectGetPropertyData(stream->dev_id, &addr, 0, NULL, &size, &latency);
     if(sc != noErr){
         WARN("Couldn't get _Latency property: %x\n", (int)sc);
-        os_unfair_lock_unlock(&stream->lock);
+        unix_unfair_unlock(&stream->lock);
         params->result = osstatus_to_hresult(sc);
         return STATUS_SUCCESS;
     }
 
     params->result = ca_get_max_stream_latency(stream, &stream_latency);
     if(FAILED(params->result)){
-        os_unfair_lock_unlock(&stream->lock);
+        unix_unfair_unlock(&stream->lock);
         return STATUS_SUCCESS;
     }
 
@@ -1558,7 +1626,7 @@ static NTSTATUS hal_get_latency(void *args)
      * the period time */
     *params->latency = muldiv(latency, 10000000, stream->fmt->nSamplesPerSec) + stream->period;
 
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -1576,9 +1644,9 @@ static NTSTATUS unix_get_current_padding(void *args)
     struct get_current_padding_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
     *params->padding = get_current_padding_nolock(stream);
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
     /* a stream that is not event-driven has no timer thread, which would check its output */
     if(stream->output) output_check();
     params->result = S_OK;
@@ -1595,10 +1663,11 @@ static void unix_timer_loop(void *args)
     NtQueryPerformanceCounter(&last, NULL);
     next.QuadPart = last.QuadPart + stream->period;
 
-    while(!stream->please_quit){
+    /* a thread that has been ended gets no delay any more, and would run this loop without a rest */
+    while(!stream->please_quit && !__wine_unix_thread_killed()){
         NtSetEvent(stream->event, NULL);
         if(stream->output) output_check();
-        NtDelayExecution(FALSE, &delay);
+        if(NtDelayExecution(FALSE, &delay)) break;
         NtQueryPerformanceCounter(&last, NULL);
 
         adjust = next.QuadPart - last.QuadPart;
@@ -1618,7 +1687,7 @@ static NTSTATUS unix_start(void *args)
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
     static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     if((stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && !stream->event)
         params->result = AUDCLNT_E_EVENTHANDLE_NOT_SET;
@@ -1629,7 +1698,7 @@ static NTSTATUS unix_start(void *args)
         params->result = S_OK;
     }
 
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
     if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
 
     return STATUS_SUCCESS;
@@ -1640,7 +1709,7 @@ static NTSTATUS unix_stop(void *args)
     struct stop_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     if(!stream->playing)
         params->result = S_FALSE;
@@ -1652,7 +1721,7 @@ static NTSTATUS unix_stop(void *args)
         params->result = S_OK;
     }
 
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
 
     return STATUS_SUCCESS;
 }
@@ -1662,7 +1731,7 @@ static NTSTATUS unix_reset(void *args)
     struct reset_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     if(stream->playing)
         params->result = AUDCLNT_E_NOT_STOPPED;
@@ -1681,7 +1750,7 @@ static NTSTATUS unix_reset(void *args)
         params->result = S_OK;
     }
 
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
     return STATUS_SUCCESS;
 }
 
@@ -1692,7 +1761,7 @@ static NTSTATUS unix_get_render_buffer(void *args)
     SIZE_T size;
     UINT32 pad;
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     pad = get_current_padding_nolock(stream);
 
@@ -1737,7 +1806,7 @@ static NTSTATUS unix_get_render_buffer(void *args)
     params->result = S_OK;
 
 end:
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
 
     return STATUS_SUCCESS;
 }
@@ -1748,7 +1817,7 @@ static NTSTATUS unix_release_render_buffer(void *args)
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
     BYTE *buffer;
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     if(!params->written_frames){
         stream->getbuf_last = 0;
@@ -1781,7 +1850,7 @@ static NTSTATUS unix_release_render_buffer(void *args)
         params->result = S_OK;
     }
 
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
 
     return STATUS_SUCCESS;
 }
@@ -1794,7 +1863,7 @@ static NTSTATUS unix_get_capture_buffer(void *args)
     LARGE_INTEGER stamp;
     SIZE_T size;
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     if(stream->getbuf_last){
         params->result = AUDCLNT_E_OUT_OF_ORDER;
@@ -1838,7 +1907,7 @@ static NTSTATUS unix_get_capture_buffer(void *args)
     params->result = S_OK;
 
 end:
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
     return STATUS_SUCCESS;
 }
 
@@ -1847,7 +1916,7 @@ static NTSTATUS unix_release_capture_buffer(void *args)
     struct release_capture_buffer_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     if(!params->done){
         stream->getbuf_last = 0;
@@ -1865,7 +1934,7 @@ static NTSTATUS unix_release_capture_buffer(void *args)
         params->result = S_OK;
     }
 
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
 
     return STATUS_SUCCESS;
 }
@@ -1875,7 +1944,7 @@ static NTSTATUS unix_get_next_packet_size(void *args)
     struct get_next_packet_size_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     capture_resample(stream);
 
@@ -1884,7 +1953,7 @@ static NTSTATUS unix_get_next_packet_size(void *args)
     else
         *params->frames = 0;
 
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
 
     params->result = S_OK;
     return STATUS_SUCCESS;
@@ -1902,7 +1971,7 @@ static NTSTATUS unix_get_position(void *args)
         return STATUS_SUCCESS;
     }
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
 
     *params->pos = stream->written_frames - stream->held_frames;
 
@@ -1914,7 +1983,7 @@ static NTSTATUS unix_get_position(void *args)
         *params->qpctime = stamp.QuadPart;
     }
 
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
 
     if(stream->output) output_check();
 
@@ -2065,7 +2134,7 @@ static NTSTATUS unix_set_event_handle(void *args)
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
     HRESULT hr = S_OK;
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
     if(!stream->unit && !stream->output)
         hr = AUDCLNT_E_DEVICE_INVALIDATED;
     else if(!(stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK))
@@ -2074,7 +2143,7 @@ static NTSTATUS unix_set_event_handle(void *args)
         hr = HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
     else
         stream->event = params->event;
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
 
     params->result = hr;
     return STATUS_SUCCESS;
@@ -2154,11 +2223,12 @@ static NTSTATUS virtual_create_stream(void *args)
         return STATUS_SUCCESS;
     }
 
-    if(!(stream = calloc(1, sizeof(*stream)))){
+    if(!get_audio_process() || !(stream = calloc(1, sizeof(*stream)))){
         params->result = E_OUTOFMEMORY;
         return STATUS_SUCCESS;
     }
 
+    stream->process = get_audio_process();
     stream->flow = params->flow;
     stream->flags = params->flags;
     stream->share = params->share;
@@ -2204,8 +2274,8 @@ static NTSTATUS virtual_create_stream(void *args)
         mask = ((WAVEFORMATEXTENSIBLE *)stream->fmt)->dwChannelMask;
 
     /* as with a device, the output runs from here on and plays silence until the stream starts */
-    if(output_open(&stream->dev_desc, mask, stream->period_frames, virtual_render_cb, stream,
-                   &stream->output) != noErr){
+    if(output_open(stream->process, &stream->dev_desc, mask, stream->period_frames, virtual_render_cb,
+                   stream, &stream->output) != noErr){
         WARN("Couldn't open the output\n");
         params->result = AUDCLNT_E_ENDPOINT_CREATE_FAILED;
     }
@@ -2220,6 +2290,7 @@ end:
         free(stream->fmt);
         free(stream);
     }else{
+        add_stream(stream);
         *params->channel_count = params->fmt->nChannels;
         *params->stream = (stream_handle)(UINT_PTR)stream;
     }
@@ -2286,10 +2357,10 @@ static NTSTATUS virtual_set_volumes(void *args)
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
     UINT32 i;
 
-    os_unfair_lock_lock(&stream->lock);
+    unix_unfair_lock(&stream->lock);
     for(i = 0; i < stream->fmt->nChannels; ++i)
         stream->volumes[i] = params->master_volume * params->session_volumes[i] * params->volumes[i];
-    os_unfair_lock_unlock(&stream->lock);
+    unix_unfair_unlock(&stream->lock);
 
     return STATUS_SUCCESS;
 }
@@ -2306,10 +2377,18 @@ static NTSTATUS unix_get_endpoint_ids(void *args)
 
 static NTSTATUS unix_create_stream(void *args)
 {
+    NTSTATUS status;
+
+    /* as in unix_release_stream: the thread must not end between the start of a stream's device
+     * and the stream's place in the list */
+    __wine_unix_lock_enter();
 #if !TARGET_OS_IPHONE
-    if(!output_available()) return hal_create_stream(args);
+    if(!output_available()) status = hal_create_stream(args);
+    else
 #endif
-    return virtual_create_stream(args);
+    status = virtual_create_stream(args);
+    __wine_unix_lock_leave();
+    return status;
 }
 
 static NTSTATUS unix_get_mix_format(void *args)
@@ -2406,6 +2485,57 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
 
 C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
 
+/* At a process's end its timer threads leave at their next look, a period later at most. Once it has
+ * ended for Windows, its streams stop as well. */
+static int stop_streams(struct audio_process *process, BOOL ended)
+{
+    struct coreaudio_stream *stream;
+    int ret = 1;
+
+    if(!unix_mutex_trylock(&streams_mutex)) return 0;
+    LIST_FOR_EACH_ENTRY(stream, &process->streams, struct coreaudio_stream, entry){
+        stream->please_quit = TRUE;
+        if(!ended) continue;
+        stream->playing = FALSE;
+        /* as in unix_stop, but this does not wait for a pull that saw the stream playing */
+        if(atomic_load(&stream->pulling)) ret = 0;
+        if(stream->unit) AudioOutputUnitStop(stream->unit);
+    }
+    unix_mutex_unlock(&streams_mutex);
+    return ret;
+}
+
+/***********************************************************************
+ *           __wine_unix_process_reap
+ *
+ * Only a program's release of its audio client ends a stream, and one that is killed releases
+ * nothing. The streams fall silent when the process has ended for Windows. Their memory stays until
+ * its last thread has left, which may still be in the driver with a stream's address. No device may
+ * run after the last step: a pull reads the stream's buffer, which is memory of the process and goes
+ * with it.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_reap(struct unix_process *process, enum unix_process_reap step)
+{
+    struct audio_process *state = __atomic_load_n(&process->libs[UNIX_PROCESS_AUDIO], __ATOMIC_ACQUIRE);
+    struct coreaudio_stream *stream, *next;
+    int ret;
+
+    if(!state) return 1;
+    if(step != UNIX_PROCESS_REAP_FREE){
+        if(step == UNIX_PROCESS_REAP_ENDED) __atomic_store_n(&state->ended, 1, __ATOMIC_RELEASE);
+        ret = stop_streams(state, step == UNIX_PROCESS_REAP_ENDED);
+        if(ret && step == UNIX_PROCESS_REAP_ENDED) ret = output_end_process(state);
+        return midi_reap_process(state, step) && ret;
+    }
+
+    if(!output_free_process(state) || !midi_reap_process(state, step)) return 0;
+    LIST_FOR_EACH_ENTRY_SAFE(stream, next, &state->streams, struct coreaudio_stream, entry)
+        free_stream(stream);
+    process->libs[UNIX_PROCESS_AUDIO] = NULL;
+    free(state);
+    return 1;
+}
+
 #ifdef _WIN64
 
 typedef UINT PTR32;
@@ -2414,6 +2544,7 @@ static NTSTATUS unix_wow64_process_attach(void *args)
 {
     SYSTEM_BASIC_INFORMATION info;
 
+    if(!get_audio_process()) return STATUS_NO_MEMORY;
     NtQuerySystemInformation(SystemEmulationBasicInformation, &info, sizeof(info), NULL);
     zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
     return STATUS_SUCCESS;

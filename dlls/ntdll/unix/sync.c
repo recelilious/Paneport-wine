@@ -5,6 +5,7 @@
  * Copyright 1997, 1999 Alexandre Julliard
  * Copyright 1999, 2000 Juergen Schmied
  * Copyright 2003 Eric Pouech
+ * Changed for Paneport on 2026-12-22: keeps the keyed event, the cache of in-process synchronization objects and the request for a timer resolution in the record of the process.
  * Changed for Paneport on 2026-12-23: in single-process mode, waits on an address for most of a long sleep, which the server can interrupt on Apple's systems too.
  *
  * This library is free software; you can redistribute it and/or
@@ -75,8 +76,6 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 
-HANDLE keyed_event = 0;
-int inproc_device_fd = -1;
 
 static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
 {
@@ -106,6 +105,25 @@ static inline ULONGLONG monotonic_counter(void)
 #endif
     gettimeofday( &now, 0 );
     return ticks_from_time_t( now.tv_sec ) + now.tv_usec * 10 - server_start_time;
+}
+
+/***********************************************************************
+ *           begin_parked_wait
+ *
+ * Before a wait of the thread that the server does not know. In single-process mode the thread may be
+ * ended in place in such a wait when it holds no lock of the Unix libraries. Returns FALSE when the
+ * thread has been ended and holds one: it must not wait, and leaves when it gives the lock back.
+ */
+BOOL begin_parked_wait( struct thread_data *data )
+{
+    /* a signal that ends the thread comes either before the test, or while the wait may be ended */
+    WriteNoFence( &data->parked, TRUE );
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    if (!is_thread_killed( data )) return TRUE;
+    end_parked_wait( data );
+    if (!data->lock_depth) abort_thread( 0 );
+    data->leaving = TRUE;
+    return FALSE;
 }
 
 #ifdef __linux__
@@ -544,10 +562,6 @@ struct inproc_sync
 };
 
 #define INPROC_SYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct inproc_sync))
-#define INPROC_SYNC_CACHE_ENTRIES     128
-
-static struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
-static struct inproc_sync inproc_sync_cache_initial_block[INPROC_SYNC_CACHE_BLOCK_SIZE];
 
 static inline unsigned int inproc_sync_handle_to_index( HANDLE handle, unsigned int *entry )
 {
@@ -564,7 +578,7 @@ static BOOL is_pseudo_handle( HANDLE handle )
 static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync *sync )
 {
     unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
-    struct inproc_sync *cache;
+    struct inproc_sync *cache, **inproc_sync_cache = get_process()->inproc_sync_cache;
     int refcount;
 
     /* don't cache pseudo-handles; waiting on them is pointless anyway */
@@ -578,14 +592,10 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync 
 
     if (!inproc_sync_cache[entry])  /* do we need to allocate a new block of entries? */
     {
-        if (!entry) inproc_sync_cache[0] = inproc_sync_cache_initial_block;
-        else
-        {
-            static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync);
-            void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
-            if (ptr == MAP_FAILED) return sync;
-            inproc_sync_cache[entry] = ptr;
-        }
+        static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync);
+        void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+        if (ptr == MAP_FAILED) return sync;
+        inproc_sync_cache[entry] = ptr;
     }
 
     cache = &inproc_sync_cache[entry][idx];
@@ -638,10 +648,33 @@ static void release_inproc_sync( struct inproc_sync *sync )
     if (!ref) close( fd );
 }
 
+/***********************************************************************
+ *           sync_reap_process
+ *
+ * Closes the synchronization objects that a process kept open when it ended, in single-process mode.
+ */
+void sync_reap_process( struct ntdll_process *process )
+{
+    unsigned int entry, idx;
+
+    for (entry = 0; entry < INPROC_SYNC_CACHE_ENTRIES; entry++)
+    {
+        struct inproc_sync *cache = process->inproc_sync_cache[entry];
+
+        if (!cache) continue;
+        for (idx = 0; idx < INPROC_SYNC_CACHE_BLOCK_SIZE; idx++)
+            if (cache[idx].refcount) close( cache[idx].fd );
+        munmap( cache, INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(*cache) );
+        process->inproc_sync_cache[entry] = NULL;
+    }
+    if (process->inproc_fd != -1) close( process->inproc_fd );
+    process->inproc_fd = -1;
+}
+
 static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
 {
     unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
-    struct inproc_sync *cache;
+    struct inproc_sync *cache, **inproc_sync_cache = get_process()->inproc_sync_cache;
 
     if (entry >= INPROC_SYNC_CACHE_ENTRIES || !inproc_sync_cache[entry]) return NULL;
 
@@ -2459,6 +2492,7 @@ static BOOL sleep_for( timeout_t left )
  */
 NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
+    struct thread_data *data = get_thread_data();
     unsigned int status = STATUS_SUCCESS;
 
     /* if alertable, we need to query the server */
@@ -2473,7 +2507,12 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 
     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
     {
-        for (;;) sleep_for( TIMEOUT_INFINITE );
+        while (begin_parked_wait( data ))
+        {
+            sleep_for( TIMEOUT_INFINITE );
+            end_parked_wait( data );
+        }
+        return STATUS_THREAD_IS_TERMINATING;
     }
     else
     {
@@ -2493,10 +2532,15 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 
         for (;;)
         {
+            BOOL done;
+
             NtQuerySystemTime( &now );
             diff = (when - now.QuadPart + 9) / 10;
             if (diff <= 0) break;
-            if (sleep_for( diff )) break;
+            if (!begin_parked_wait( data )) return STATUS_THREAD_IS_TERMINATING;
+            done = sleep_for( diff );
+            end_parked_wait( data );
+            if (done) break;
         }
     }
     return STATUS_SUCCESS;
@@ -2586,7 +2630,7 @@ NTSTATUS WINAPI NtQueryTimerResolution( ULONG *min_res, ULONG *max_res, ULONG *c
  */
 NTSTATUS WINAPI NtSetTimerResolution( ULONG res, BOOLEAN set, ULONG *current_res )
 {
-    static BOOL has_request = FALSE;
+    struct ntdll_process *process = get_process();
 
     TRACE( "(%u,%u,%p), semi-stub!\n", res, set, current_res );
 
@@ -2601,9 +2645,9 @@ NTSTATUS WINAPI NtSetTimerResolution( ULONG res, BOOLEAN set, ULONG *current_res
     /* Just keep track of whether this process requested a specific timer
      * resolution.
      */
-    if (!has_request && !set)
+    if (!process->timer_resolution_requested && !set)
         return STATUS_TIMER_RESOLUTION_NOT_SET;
-    has_request = set;
+    process->timer_resolution_requested = set;
 
     return STATUS_SUCCESS;
 }
@@ -2718,7 +2762,7 @@ NTSTATUS WINAPI NtWaitForKeyedEvent( HANDLE handle, const void *key,
 
     TRACE( "handle %p, key %p, alertable %u, timeout %s\n", handle, key, alertable, debugstr_timeout(timeout) );
 
-    if (!handle) handle = keyed_event;
+    if (!handle) handle = get_process()->keyed_event;
     if ((ULONG_PTR)key & 1) return STATUS_INVALID_PARAMETER_1;
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.keyed_event.op     = SELECT_KEYED_EVENT_WAIT;
@@ -2739,7 +2783,7 @@ NTSTATUS WINAPI NtReleaseKeyedEvent( HANDLE handle, const void *key,
 
     TRACE( "handle %p, key %p, alertable %u, timeout %s\n", handle, key, alertable, debugstr_timeout(timeout) );
 
-    if (!handle) handle = keyed_event;
+    if (!handle) handle = get_process()->keyed_event;
     if ((ULONG_PTR)key & 1) return STATUS_INVALID_PARAMETER_1;
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.keyed_event.op     = SELECT_KEYED_EVENT_RELEASE;
@@ -2944,7 +2988,7 @@ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORM
     if (status == STATUS_USER_APC)
     {
         status = NtDelayExecution( TRUE, NULL );
-        assert( status == STATUS_USER_APC );
+        assert( status == STATUS_USER_APC || status == STATUS_THREAD_IS_TERMINATING );
         goto done;
     }
     if (!timeout || timeout->QuadPart) status = server_wait_for_object( wait_handle, alertable, timeout );
@@ -3621,7 +3665,8 @@ static LONGLONG update_timeout( ULONGLONG end )
  */
 NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEGER *timeout )
 {
-    union tid_alert_entry *entry = get_tid_alert_entry( ULongToHandle(get_thread_data()->tid) );
+    struct thread_data *data = get_thread_data();
+    union tid_alert_entry *entry = get_tid_alert_entry( ULongToHandle(data->tid) );
 
     TRACE( "%p %s\n", address, debugstr_timeout( timeout ) );
 
@@ -3641,8 +3686,16 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
                 end = get_absolute_timeout( timeout );
         }
 
-        while (!InterlockedExchange( futex, 0 ))
+        while (begin_parked_wait( data ))
         {
+            if (InterlockedExchange( futex, 0 ))
+            {
+                end_parked_wait( data );
+                if (!is_thread_killed( data )) return STATUS_ALERTED;
+                /* a new thread may have the id of one that has been ended, and the alert is for that one */
+                NtAlertThreadByThreadId( ULongToHandle(data->tid) );
+                break;
+            }
             if (timeout)
             {
                 LONGLONG timeleft = update_timeout( end );
@@ -3655,9 +3708,13 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
             else
                 ret = futex_wait( futex, 0, NULL );
 
-            if (ret == -1 && errno == ETIMEDOUT) return STATUS_TIMEOUT;
+            if (ret == -1 && errno == ETIMEDOUT)
+            {
+                end_parked_wait( data );
+                return STATUS_TIMEOUT;
+            }
         }
-        return STATUS_ALERTED;
+        return STATUS_THREAD_IS_TERMINATING;
     }
 #elif defined(HAVE_KQUEUE)
     {

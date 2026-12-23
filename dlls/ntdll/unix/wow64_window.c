@@ -27,10 +27,11 @@
  * pointer of the process becomes a host address and back.
  *
  * The window is reserved when the main image turns out to be a 32-bit one, right before it is
- * mapped, and stays for the life of the process. All of it is inaccessible until the memory
- * manager maps something there, and so are 64 KiB on each side, so that an access that runs over
- * an end of the window faults and never reaches memory that is not the process's. The lowest
- * 64 KiB stay unmapped, as on Windows.
+ * mapped, and stays for the life of the process. In single-process mode each 32-bit process has a
+ * window of its own, whose addresses go back when the process has ended. All of it is
+ * inaccessible until the memory manager maps something there, and so are 64 KiB on each side, so
+ * that an access that runs over an end of the window faults and never reaches memory that is not
+ * the process's. The lowest 64 KiB stay unmapped, as on Windows.
  *
  * The memory manager speaks host addresses, with one exception that this file resolves: limits,
  * and the bases of images, come as addresses of the process, because they are read from a file
@@ -55,13 +56,6 @@
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(virtual);
-
-/* the host address of the current process's window, or 0 when the process has none */
-ULONG_PTR user_space_wow_base = 0;
-
-#ifdef _WIN64
-static ULONG64 guest_reservation;  /* the window's handle in the host's table, in single-process mode */
-#endif
 
 
 /***********************************************************************
@@ -94,9 +88,10 @@ static BOOL needs_window(void)
 NTSTATUS wow64_window_reserve(void)
 {
 #ifdef _WIN64
+    struct ntdll_process *process = get_process();
     ULONG_PTR base;
 
-    if (user_space_wow_base || !needs_window()) return STATUS_SUCCESS;
+    if (process->wow_base || !needs_window()) return STATUS_SUCCESS;
     if (!(base = virtual_take_window( limit_4g, 0x10000 )))
     {
         ERR( "no 4 GiB of free addresses at a multiple of 4 GiB for a 32-bit process\n" );
@@ -104,9 +99,9 @@ NTSTATUS wow64_window_reserve(void)
                              "addresses at a multiple of 4 GiB, which a 32-bit program needs" );
         return STATUS_NO_MEMORY;
     }
-    if (paneport_mode && !paneport_add_guest_reservation( base, limit_4g, &guest_reservation ))
+    if (paneport_mode && !paneport_add_guest_reservation( base, limit_4g, &process->wow_reservation ))
         return STATUS_NO_MEMORY;
-    user_space_wow_base = base;
+    process->wow_base = base;
     TRACE( "the window of the 32-bit process is %p-%p\n", (void *)base, (void *)(base + limit_4g) );
     paneport_window_log( FALSE, "wow64 window: base 0x%llx size 0x%llx", (unsigned long long)base,
                          (unsigned long long)limit_4g );
@@ -119,14 +114,16 @@ NTSTATUS wow64_window_reserve(void)
  *           wow64_window_drop
  *
  * Forgets the window of a process whose main image has a 32-bit header but runs as a 64-bit one,
- * as a .NET program for any CPU does. The addresses stay reserved.
+ * as a .NET program for any CPU does. The addresses stay reserved, for that process. The end of a
+ * process of single-process mode takes its window away here too, on a thread of no process, before
+ * the memory manager gives the addresses back.
  */
-void wow64_window_drop(void)
+void wow64_window_drop( struct ntdll_process *process )
 {
 #ifdef _WIN64
-    if (!user_space_wow_base) return;
-    if (paneport_mode) paneport_remove_guest_reservation( guest_reservation );
-    user_space_wow_base = 0;
+    if (!process->wow_base) return;
+    if (paneport_mode) paneport_remove_guest_reservation( process->wow_reservation );
+    process->wow_base = 0;
 #endif
 }
 
@@ -196,7 +193,12 @@ void wow64_window_map_shared_data(void)
     }
     if (!status) return;
     ERR( "failed to map the shared user data for the 32-bit process: %08x\n", status );
-    if (paneport_mode) paneport_fatal( "the shared user data could not be mapped for the 32-bit program" );
-    exit(1);
+    if (paneport_mode)
+    {
+        /* the other processes go on */
+        paneport_window_log( TRUE, "wow64 window: the shared user data could not be mapped (%08x)", status );
+        NtTerminateProcess( GetCurrentProcess(), status );
+    }
+    else exit(1);
 #endif
 }

@@ -112,7 +112,7 @@ struct lookup_slot
 struct lookup_cache
 {
     pthread_mutex_t    mutex;
-    pthread_once_t     once;
+    struct unix_once   once;
     BOOL               enabled;           /* set once, by init_cache */
     ULONGLONG          tick;              /* use counter of the table */
     size_t             bytes;             /* sizes of the listings that are stored */
@@ -122,7 +122,7 @@ struct lookup_cache
 static struct lookup_cache lookup_cache_table =
 {
     .mutex = PTHREAD_MUTEX_INITIALIZER,
-    .once = PTHREAD_ONCE_INIT,
+    .once = UNIX_ONCE_INIT,
 };
 
 /* the pass that makes a listing collects records here, outside the lock */
@@ -138,11 +138,12 @@ struct lookup_builder
 enum build_result { BUILD_OK, BUILD_REFUSED, BUILD_TOO_BIG, BUILD_FAILED };
 
 
-static void init_cache(void)
+static int init_cache(void)
 {
     const char *value = getenv( "PANEPORT_LOOKUP_CACHE" );
 
     lookup_cache_table.enabled = !(value && !strcmp( value, "0" ));
+    return TRUE;
 }
 
 
@@ -153,7 +154,7 @@ static void init_cache(void)
  */
 BOOL lookup_cache_enabled(void)
 {
-    pthread_once( &lookup_cache_table.once, init_cache );
+    unix_once( &lookup_cache_table.once, init_cache );
     return lookup_cache_table.enabled;
 }
 

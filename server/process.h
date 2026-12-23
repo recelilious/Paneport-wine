@@ -2,6 +2,8 @@
  * Wine server processes
  *
  * Copyright (C) 1999 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: keeps the number that ntdll gave a process.
+ * Changed for Paneport on 2026-12-23: declares get_program_address and get_process_address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -90,6 +92,8 @@ struct process
     struct list          rawinput_entry;  /* entry in the rawinput process list */
     struct list          kernel_object;   /* list of kernel object pointers */
     struct pe_image_info image_info;      /* main exe image info */
+    unsigned int         client;          /* Paneport: the number that ntdll gave the process, or 0 */
+    unsigned int         role;            /* Paneport: what the process is to the session */
 };
 
 /* process functions */
@@ -109,6 +113,8 @@ extern struct debug_obj *get_debug_obj( struct process *process, obj_handle_t ha
 extern int process_set_debugger( struct process *process, struct thread *thread );
 extern void debugger_detach( struct process *process, struct debug_obj *debug_obj );
 extern int set_process_debug_flag( struct process *process, int flag );
+extern client_ptr_t get_program_address( struct process *process, client_ptr_t addr );
+extern client_ptr_t get_process_address( struct process *process, client_ptr_t addr );
 
 extern void add_process_thread( struct process *process,
                                 struct thread *thread );

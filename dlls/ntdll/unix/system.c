@@ -5,6 +5,7 @@
  *
  * Changed for Paneport on 2026-11-30: builds for iOS, where IOKit's registry and power sources are not available, with the generic firmware table and no battery.
  * Changed for Paneport on 2026-12-04: in single-process mode, the performance information reports the physical memory that the host derives from the app's memory limit, and no swap.
+ * Changed for Paneport on 2026-12-22: keeps the execution state in the record of the process, reads the processor once for all processes, draws a cookie for each, and counts the memory of a process of single-process mode by its own views.
  * Changed for Paneport on 2026-12-23: the ID registers of the processor on Apple's systems, from the features that the system reports.
  *
  * This library is free software; you can redistribute it and/or
@@ -1657,9 +1658,9 @@ static void init_tsc_frequency(void)
 
 #endif
 
-static pthread_once_t logical_proc_init_once = PTHREAD_ONCE_INIT;
+static struct unix_once logical_proc_init_once = UNIX_ONCE_INIT;
 
-static void init_logical_proc_info(void)
+static int init_logical_proc_info(void)
 {
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *p;
     unsigned numa_node_count = 0;
@@ -1705,6 +1706,7 @@ static void init_logical_proc_info(void)
         numa_info.ActiveProcessorsGroupAffinity[0].Mask = system_cpu_mask;
     }
     numa_info.HighestNodeNumber = numa_node_count - 1;
+    return TRUE;  /* a failure is final too */
 }
 
 static void read_dev_urandom( void *buf, ULONG len )
@@ -1763,6 +1765,14 @@ void init_cpu_info(void)
     FIXME("Detecting the number of processors is not supported.\n");
 #endif
     init_cpu_model();
+}
+
+
+/******************************************************************
+ *		init_process_cookie
+ */
+void init_process_cookie(void)
+{
     get_random( &process_cookie, sizeof(process_cookie) );
 }
 
@@ -2202,7 +2212,7 @@ static void create_smbios_processors( struct smbios_buffer *buf )
     WORD proc_handle;
 #endif
 
-    pthread_once( &logical_proc_init_once, init_logical_proc_info );
+    unix_once( &logical_proc_init_once, init_logical_proc_info );
     strcpy( name, cpu_name );
     for (i = strlen(name); i > 0 && name[i - 1] == ' '; i--) name[i - 1] = 0;
 
@@ -3266,6 +3276,7 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
         if (match_tz_info( tzi, &reg_tzi ))
         {
             cached_tzi = *tzi = reg_tzi;
+            if (is_thread_killed( get_thread_data() )) current_year = -1;
             mutex_unlock( &timezone_mutex );
             return;
         }
@@ -3273,6 +3284,8 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
     }
     find_reg_tz_info(tzi, current_year + 1900);
     cached_tzi = *tzi;
+    /* the server did not answer a thread that has been ended, so the next caller asks again */
+    if (is_thread_killed( get_thread_data() )) current_year = -1;
     mutex_unlock( &timezone_mutex );
 }
 
@@ -3356,7 +3369,8 @@ C_ASSERT( sizeof(struct process_info) <= sizeof(SYSTEM_PROCESS_INFORMATION) );
             nt_process->SessionId = server_process->session_id;
             nt_process->HandleCount = server_process->handle_count;
             get_thread_times( server_process->unix_pid, -1, &nt_process->KernelTime, &nt_process->UserTime );
-            fill_vm_counters( &nt_process->vmCounters, server_process->unix_pid );
+            if (paneport_mode) fill_paneport_vm_counters( &nt_process->vmCounters, server_process->pid );
+            else fill_vm_counters( &nt_process->vmCounters, server_process->unix_pid );
         }
 
         pos = (pos + 7) & ~7;
@@ -3806,7 +3820,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         SYSTEM_NUMA_INFORMATION *ret_info = info;
         ULONG data_size;
 
-        pthread_once( &logical_proc_init_once, init_logical_proc_info );
+        unix_once( &logical_proc_init_once, init_logical_proc_info );
 
         len = sizeof(ULONG);
         if (size < len)
@@ -3932,7 +3946,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
     }
 
     case SystemLogicalProcessorInformation:  /* 73 */
-        pthread_once( &logical_proc_init_once, init_logical_proc_info );
+        unix_once( &logical_proc_init_once, init_logical_proc_info );
         if (!logical_proc_info)
         {
             ret = STATUS_NOT_IMPLEMENTED;
@@ -4190,7 +4204,7 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
 
     TRACE( "(0x%08x,%p,%u,%p,%u,%p) stub\n", class, query, query_len, info, size, ret_size );
 
-    pthread_once( &logical_proc_init_once, init_logical_proc_info );
+    unix_once( &logical_proc_init_once, init_logical_proc_info );
 
     switch (class)
     {
@@ -4912,10 +4926,10 @@ NTSTATUS WINAPI NtInitiatePowerAction( POWER_ACTION action, SYSTEM_POWER_STATE s
  */
 NTSTATUS WINAPI NtSetThreadExecutionState( EXECUTION_STATE new_state, EXECUTION_STATE *old_state )
 {
-    static EXECUTION_STATE current = ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_USER_PRESENT;
+    struct ntdll_process *process = get_process();
 
     WARN( "(0x%x, %p): stub, harmless.\n", new_state, old_state );
-    *old_state = current;
-    if (!(current & ES_CONTINUOUS) || (new_state & ES_CONTINUOUS)) current = new_state;
+    *old_state = process->execution_state;
+    if (!(*old_state & ES_CONTINUOUS) || (new_state & ES_CONTINUOUS)) process->execution_state = new_state;
     return STATUS_SUCCESS;
 }

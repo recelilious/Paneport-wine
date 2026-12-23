@@ -4,8 +4,8 @@
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the server socket from the launch, makes each thread one that thread control can interrupt, skips the task port and the host's main thread, reports the start, and closes a process's descriptors at its end.
  * Changed for Paneport on 2026-11-30: builds for iOS, which has no bootstrap server to send the task port to.
- * Changed for Paneport on 2026-12-22: closes the launch's standard handles too when a process ends before it took them.
- * Changed for Paneport on 2026-12-23: waits for the server in single-process mode in a call that thread control can end.
+ * Changed for Paneport on 2026-12-22: keeps the connection to the server and the cache of descriptors in the record of the process, which the reaper closes at the process's end in single-process mode, and sets the signals of the server's calls and the machine once.
+ * Changed for Paneport on 2026-12-23: fails only the call when no descriptor is free for one that the server sends, and in single-process mode waits for the server in a call that thread control can end, sends no large request whose data cannot be read, and lets a thread that holds a lock go on until it gives that back when a reply went to a bad pointer.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -32,6 +32,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #ifdef HAVE_LWP_H
 #include <lwp.h>
@@ -48,6 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -84,6 +86,8 @@
 #include "wine/server.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+
+#undef peb  /* a member of the server's requests has this name; the record has the process's PEB */
 #include "ddk/wdm.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(server);
@@ -101,15 +105,12 @@ static const char *server_dir;
 unsigned int supported_machines_count = 0;
 USHORT supported_machines[8] = { 0 };
 USHORT native_machine = 0;
-BOOL process_exiting = FALSE;
 
 timeout_t server_start_time = 0;  /* time of server startup */
 
 sigset_t server_block_set;  /* signals to block during server calls */
-static int fd_socket = -1;  /* socket to exchange file descriptors with the server */
 static int initial_cwd = -1;
 static pid_t server_pid;
-pthread_mutex_t fd_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* atomically exchange a 64-bit value */
 static inline LONG64 interlocked_xchg64( LONG64 *dest, LONG64 val )
@@ -201,9 +202,30 @@ static DECLSPEC_NORETURN void server_protocol_perror( const char *err )
 
 
 /***********************************************************************
+ *           server_ended_thread
+ *
+ * The server has ended the calling thread, and a call or a wait of the thread fails for that. The
+ * thread leaves here, unless it holds a lock of the Unix libraries in single-process mode, where
+ * the threads of other processes take the same locks. Then the call returns this status, and the
+ * thread leaves when it gives its last lock back. After a call of a signal handler the thread goes
+ * on where the signal came, until a call of its own fails.
+ */
+static unsigned int server_ended_thread( int exit_code )
+{
+    struct thread_data *data = get_thread_data();
+
+    if (!paneport_mode || !data->lock_depth) abort_thread( exit_code );
+    mark_thread_killed( data );
+    if (!data->signal_depth) data->leaving = TRUE;
+    return STATUS_THREAD_IS_TERMINATING;
+}
+
+
+/***********************************************************************
  *           send_request
  *
- * Send a request to the server.
+ * Send a request to the server. The signals are blocked, but in single-process mode the interruption
+ * of a thread that has been ended cuts a call all the same (paneport_interrupt_thread).
  */
 static unsigned int send_request( int request_fd, const struct __server_request_info *req )
 {
@@ -216,6 +238,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         {
             ssize_t ret = write( request_fd, write_ptr, to_write );
             if (ret == to_write) return STATUS_SUCCESS;
+            if (ret < 0 && errno == EINTR) continue;
             if (ret < 0) break;
             to_write -= ret;
             write_ptr += ret;
@@ -226,6 +249,18 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         data_size_t to_write = sizeof(req->u.req) + req->u.req.request_header.request_size;
         struct iovec vec[__SERVER_MAX_DATA+1];
         unsigned int i, j;
+
+        /* A large request goes into the pipe in parts. If the program gave a pointer that is good for the
+         * first part only, the server would wait for the rest, and the thread for its next reply, perhaps
+         * with a lock that the other processes of single-process mode need. The registers that a thread
+         * sends when it is suspended are no data of the program. The thread may have been stopped inside
+         * __TRY then, whose jump buffer the check would take away. */
+        if (paneport_mode && to_write > PIPE_BUF && !get_thread_data()->jmp_buf)
+        {
+            for (i = 0; i < req->data_count; i++)
+                if (!virtual_check_buffer_for_read( req->data[i].ptr, req->data[i].size ))
+                    return STATUS_ACCESS_VIOLATION;
+        }
 
         vec[0].iov_base = (void *)&req->u.req;
         vec[0].iov_len = sizeof(req->u.req);
@@ -239,6 +274,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         {
             ssize_t ret = writev( request_fd, vec, i + 1 );
             if (ret == to_write) return STATUS_SUCCESS;
+            if (ret < 0 && errno == EINTR) continue;
             if (ret < 0) break;
             to_write -= ret;
             for (j = 0; j < i + 1; j++)
@@ -258,9 +294,54 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         }
     }
 
-    if (errno == EPIPE) abort_thread(0);
+    if (errno == EPIPE || request_fd == -1) return server_ended_thread( 0 );
     if (errno == EFAULT) return STATUS_ACCESS_VIOLATION;
     server_protocol_perror( "write" );
+}
+
+
+/***********************************************************************
+ *           skip_reply_data
+ *
+ * Takes the data of a reply that the caller's buffer cannot take, because it is a bad pointer of the
+ * program: the call fails then, and the next one finds its own reply. A system may have taken some
+ * of the data for the read that failed and not say so, and the server may still be sending a large
+ * reply. Less than the whole is there then, and nobody can tell where the next reply would start.
+ */
+static BOOL skip_reply_data( int reply_fd, size_t size )
+{
+    char buffer[1024];
+    int ret, left;
+
+    if (ioctl( reply_fd, FIONREAD, &left ) == -1 || left < size) return FALSE;
+    while (size)
+    {
+        if ((ret = read( reply_fd, buffer, min( size, sizeof(buffer) ))) > 0) size -= ret;
+        else if (!ret || errno != EINTR) return FALSE;
+    }
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           lose_server
+ *
+ * A reply went to a bad pointer of the program, and nobody can tell any more where the next one
+ * starts, so the calling thread has to end. One that holds a lock in single-process mode does so when
+ * it gives that back. It closes its request pipe, for which the server ends it, and until then its
+ * requests fail like those of any ended thread.
+ */
+static unsigned int lose_server(void)
+{
+    struct thread_data *data = get_thread_data();
+
+    fprintf( stderr, "wine client error:%x: read: %s\n", GetCurrentThreadId(), strerror( EFAULT ) );
+    if (paneport_mode && data->lock_depth)
+    {
+        close( data->request_fd );
+        data->request_fd = -1;
+    }
+    return server_ended_thread( 1 );
 }
 
 
@@ -269,7 +350,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
  *
  * Read data from the reply buffer; helper for wait_reply.
  */
-static void read_reply_data( int reply_fd, void *buffer, size_t size )
+static unsigned int read_reply_data( int reply_fd, void *buffer, size_t size )
 {
     int ret;
 
@@ -277,17 +358,18 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
     {
         if ((ret = read( reply_fd, buffer, size )) > 0)
         {
-            if (!(size -= ret)) return;
+            if (!(size -= ret)) return STATUS_SUCCESS;
             buffer = (char *)buffer + ret;
             continue;
         }
         if (!ret) break;
         if (errno == EINTR) continue;
         if (errno == EPIPE) break;
+        if (errno == EFAULT) return skip_reply_data( reply_fd, size ) ? STATUS_ACCESS_VIOLATION : lose_server();
         server_protocol_perror("read");
     }
     /* the server closed the connection; time to die... */
-    abort_thread(0);
+    return server_ended_thread( 0 );
 }
 
 
@@ -298,9 +380,11 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
  */
 static inline unsigned int wait_reply( int reply_fd, struct __server_request_info *req )
 {
-    read_reply_data( reply_fd, &req->u.reply, sizeof(req->u.reply) );
-    if (req->u.reply.reply_header.reply_size)
-        read_reply_data( reply_fd, req->reply_data, req->u.reply.reply_header.reply_size );
+    unsigned int ret;
+
+    if ((ret = read_reply_data( reply_fd, &req->u.reply, sizeof(req->u.reply) ))) return ret;
+    if (req->u.reply.reply_header.reply_size &&
+        (ret = read_reply_data( reply_fd, req->reply_data, req->u.reply.reply_header.reply_size ))) return ret;
     return req->u.reply.reply_header.error;
 }
 
@@ -314,8 +398,14 @@ unsigned int server_call_unlocked( void *req_ptr )
     struct __server_request_info * const req = req_ptr;
     unsigned int ret;
 
-    if ((ret = send_request( data->request_fd, req ))) return ret;
-    return wait_reply( data->reply_fd, req );
+    if (!(ret = send_request( data->request_fd, req ))) ret = wait_reply( data->reply_fd, req );
+    if (ret == STATUS_THREAD_IS_TERMINATING && data->killed)
+    {
+        /* callers read the reply of a failed call too */
+        memset( &req->u.reply, 0, sizeof(req->u.reply) );
+        req->u.reply.reply_header.error = ret;
+    }
+    return ret;
 }
 
 
@@ -368,6 +458,24 @@ void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigse
 
 
 /***********************************************************************
+ *              put_select_reply
+ *
+ * Put a reply that is not for this wait back in the pipe; helper for wait_select_reply.
+ */
+static void put_select_reply( int wait_fd[2], const struct wake_up_reply *reply )
+{
+    for (;;)
+    {
+        int ret = write( wait_fd[1], reply, sizeof(*reply) );
+        if (ret == sizeof(*reply)) return;
+        if (ret >= 0) server_protocol_error( "partial wakeup write %d\n", ret );
+        if (errno == EINTR) continue;
+        server_protocol_perror("wakeup write");
+    }
+}
+
+
+/***********************************************************************
  *              wait_select_reply
  *
  * Wait for a reply on the waiting pipe of the current thread.
@@ -393,19 +501,19 @@ static int wait_select_reply( int wait_fd[2], void *cookie )
         ret = read( wait_fd[0], &reply, sizeof(reply) );
         if (ret == sizeof(reply))
         {
-            if (!reply.cookie) abort_thread( reply.signaled );  /* thread got killed */
+            if (!reply.cookie)  /* thread got killed */
+            {
+                signaled = server_ended_thread( reply.signaled );
+                /* the server sends this once: the thread's other waits below this one, which a signal
+                 * interrupted, find it here */
+                put_select_reply( wait_fd, &reply );
+                return signaled;
+            }
             if (wine_server_get_ptr(reply.cookie) == cookie) return reply.signaled;
             /* we stole another reply, wait for the real one */
             signaled = wait_select_reply( wait_fd, cookie );
             /* and now put the wrong one back in the pipe */
-            for (;;)
-            {
-                ret = write( wait_fd[1], &reply, sizeof(reply) );
-                if (ret == sizeof(reply)) break;
-                if (ret >= 0) server_protocol_error( "partial wakeup write %d\n", ret );
-                if (errno == EINTR) continue;
-                server_protocol_perror("wakeup write");
-            }
+            put_select_reply( wait_fd, &reply );
             return signaled;
         }
         if (ret >= 0) server_protocol_error( "partial wakeup read %d\n", ret );
@@ -704,7 +812,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             (ULONG_PTR)func == call->create_thread.func && (ULONG_PTR)arg == call->create_thread.arg)
         {
             /* FIXME: hack for debugging 32-bit process without a 64-bit ntdll */
-            if (is_old_wow64() && func == (void *)0x7ffe1000) func = pDbgUiRemoteBreakin;
+            if (is_old_wow64() && func == (void *)0x7ffe1000) func = get_process()->pDbgUiRemoteBreakin;
             attr->TotalLength = sizeof(buffer);
             attr->Attributes[0].Attribute    = PS_ATTRIBUTE_CLIENT_ID;
             attr->Attributes[0].Size         = sizeof(id);
@@ -808,7 +916,7 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
                 size = offsetof( union select_op, signal_and_wait.signal );
         }
         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
-        if (signaled) break;
+        if (signaled || (ret == STATUS_THREAD_IS_TERMINATING && data->killed)) break;
 
         ret = wait_select_reply( data->wait_fd, &cookie );
     }
@@ -1007,10 +1115,14 @@ void CDECL wine_server_send_fd( int fd )
 
     for (;;)
     {
-        if ((ret = sendmsg( fd_socket, &msghdr, 0 )) == sizeof(data)) return;
+        if ((ret = sendmsg( get_process()->fd_socket, &msghdr, 0 )) == sizeof(data)) return;
         if (ret >= 0) server_protocol_error( "partial write %d\n", ret );
         if (errno == EINTR) continue;
-        if (errno == EPIPE) abort_thread(0);
+        if (errno == EPIPE)
+        {
+            server_ended_thread( 0 );  /* the request that names the descriptor fails too */
+            return;
+        }
         server_protocol_perror( "sendmsg" );
     }
 }
@@ -1019,7 +1131,8 @@ void CDECL wine_server_send_fd( int fd )
 /***********************************************************************
  *           receive_fd
  *
- * Receive a file descriptor passed from the server.
+ * Receive a file descriptor passed from the server. Returns -1 without one when the table of the
+ * descriptors is full, which every process shares in single-process mode.
  */
 int wine_server_receive_fd( obj_handle_t *handle )
 {
@@ -1041,13 +1154,16 @@ int wine_server_receive_fd( obj_handle_t *handle )
 
     for (;;)
     {
-        if ((ret = recvmsg( fd_socket, &msghdr, MSG_CMSG_CLOEXEC )) > 0)
+        if ((ret = recvmsg( get_process()->fd_socket, &msghdr, MSG_CMSG_CLOEXEC )) > 0)
         {
             struct cmsghdr *cmsg;
             for (cmsg = CMSG_FIRSTHDR( &msghdr ); cmsg; cmsg = CMSG_NXTHDR( &msghdr, cmsg ))
             {
                 if (cmsg->cmsg_level != SOL_SOCKET) continue;
-                if (cmsg->cmsg_type == SCM_RIGHTS) fd = *(int *)CMSG_DATA(cmsg);
+                if (cmsg->cmsg_type == SCM_RIGHTS)
+                {
+                    if (cmsg->cmsg_len >= CMSG_LEN( sizeof(fd) )) fd = *(int *)CMSG_DATA(cmsg);
+                }
 #ifdef SCM_CREDENTIALS
                 else if (cmsg->cmsg_type == SCM_CREDENTIALS)
                 {
@@ -1062,10 +1178,20 @@ int wine_server_receive_fd( obj_handle_t *handle )
         if (!ret) break;
         if (errno == EINTR) continue;
         if (errno == EPIPE) break;
+        if (errno == EMFILE || errno == ENFILE || errno == EMSGSIZE)
+        {
+            /* The table is full. Linux delivers the message without the descriptor then. Where the
+             * call fails instead, the rest of the message may still be there, and the next receipt
+             * must not take it for its own. */
+            do ret = recv( get_process()->fd_socket, handle, sizeof(*handle), MSG_DONTWAIT );
+            while (ret == -1 && errno == EINTR);
+            return -1;
+        }
         server_protocol_perror("recvmsg");
     }
     /* the server closed the connection; time to die... */
-    abort_thread(0);
+    server_ended_thread( 0 );
+    return -1;
 }
 
 
@@ -1087,10 +1213,6 @@ union fd_cache_entry
 C_ASSERT( sizeof(union fd_cache_entry) == sizeof(LONG64) );
 
 #define FD_CACHE_BLOCK_SIZE  (65536 / sizeof(union fd_cache_entry))
-#define FD_CACHE_ENTRIES     128
-
-static union fd_cache_entry *fd_cache[FD_CACHE_ENTRIES];
-static union fd_cache_entry fd_cache_initial_block[FD_CACHE_BLOCK_SIZE];
 
 static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
 {
@@ -1109,7 +1231,7 @@ static BOOL add_fd_to_cache( HANDLE handle, int fd, enum server_fd_type type,
                             unsigned int access, unsigned int options )
 {
     unsigned int entry, idx = handle_to_index( handle, &entry );
-    union fd_cache_entry cache;
+    union fd_cache_entry cache, **fd_cache = get_process()->fd_cache;
 
     if (entry >= FD_CACHE_ENTRIES)
     {
@@ -1119,14 +1241,10 @@ static BOOL add_fd_to_cache( HANDLE handle, int fd, enum server_fd_type type,
 
     if (!fd_cache[entry])  /* do we need to allocate a new block of entries? */
     {
-        if (!entry) fd_cache[0] = fd_cache_initial_block;
-        else
-        {
-            void *ptr = anon_mmap_alloc( FD_CACHE_BLOCK_SIZE * sizeof(union fd_cache_entry),
-                                         PROT_READ | PROT_WRITE );
-            if (ptr == MAP_FAILED) return FALSE;
-            fd_cache[entry] = ptr;
-        }
+        void *ptr = anon_mmap_alloc( FD_CACHE_BLOCK_SIZE * sizeof(union fd_cache_entry),
+                                     PROT_READ | PROT_WRITE );
+        if (ptr == MAP_FAILED) return FALSE;
+        fd_cache[entry] = ptr;
     }
 
     /* store fd+1 so that 0 can be used as the unset value */
@@ -1147,7 +1265,7 @@ static inline NTSTATUS get_cached_fd( HANDLE handle, int *fd, enum server_fd_typ
                                       unsigned int *access, unsigned int *options )
 {
     unsigned int entry, idx = handle_to_index( handle, &entry );
-    union fd_cache_entry cache;
+    union fd_cache_entry cache, **fd_cache = get_process()->fd_cache;
 
     if (entry >= FD_CACHE_ENTRIES || !fd_cache[entry]) return STATUS_INVALID_HANDLE;
 
@@ -1171,6 +1289,7 @@ static inline NTSTATUS get_cached_fd( HANDLE handle, int *fd, enum server_fd_typ
 static int remove_fd_from_cache( HANDLE handle )
 {
     unsigned int entry, idx = handle_to_index( handle, &entry );
+    union fd_cache_entry **fd_cache = get_process()->fd_cache;
     int fd = -1;
 
     if (entry < FD_CACHE_ENTRIES && fd_cache[entry])
@@ -1223,6 +1342,7 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
                                     !add_fd_to_cache( handle, fd, reply->type,
                                                       reply->access, reply->options ));
                 }
+                else if (get_thread_data()->killed) ret = STATUS_THREAD_IS_TERMINATING;
                 else ret = STATUS_TOO_MANY_OPENED_FILES;
             }
             else if (reply->cacheable)
@@ -1616,6 +1736,43 @@ static int init_thread_pipe( struct thread_data *data )
 
 
 /***********************************************************************
+ *           first_server_call
+ *
+ * Perform the first server call of a thread. Until it returns, the thread itself holds the end of
+ * the reply pipe that the server would close to end the thread, so in single-process mode the other
+ * end of its request pipe tells the thread that the server has ended it.
+ */
+static unsigned int first_server_call( void *req_ptr, int reply_pipe )
+{
+    struct __server_request_info * const req = req_ptr;
+    struct thread_data *data = get_thread_data();
+    struct pollfd reply = { .fd = data->reply_fd, .events = POLLIN };
+    struct pollfd request = { .fd = data->request_fd, .events = POLLOUT };
+    sigset_t old_set;
+    unsigned int ret;
+
+    if (!paneport_mode) return wine_server_call( req_ptr );
+
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+    enter_unix_lock();  /* so that the thread closes the pipe before it leaves */
+    if (!(ret = send_request( data->request_fd, req )))
+    {
+        while (poll( &reply, 1, 20 ) <= 0)
+        {
+            if (poll( &request, 1, 0 ) <= 0 || !(request.revents & (POLLERR | POLLHUP))) continue;
+            if (poll( &reply, 1, 0 ) <= 0) ret = server_ended_thread( 0 );
+            break;
+        }
+        if (!ret) ret = wait_reply( data->reply_fd, req );
+    }
+    if (data->killed) close( reply_pipe );
+    leave_unix_lock();
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+    return ret;
+}
+
+
+/***********************************************************************
  *           init_teb_data
  */
 static void init_teb_data( struct thread_data *data )
@@ -1623,7 +1780,8 @@ static void init_teb_data( struct thread_data *data )
     struct teb_data *teb_data = get_teb_data( data );
 
     teb_data->syscall_table = KeServiceDescriptorTable;
-    teb_data->syscall_trace = TRACE_ON(syscall);
+    teb_data->syscall_trace = TRACE_ON(syscall) || paneport_check_locks;
+    teb_data->killed = data->killed;
 }
 
 
@@ -1634,24 +1792,53 @@ static void init_teb_data( struct thread_data *data )
  */
 void process_exit_wrapper( int status )
 {
-    close( fd_socket );
+    close( get_process()->fd_socket );
     exit( status );
 }
 
 
 /***********************************************************************
- *           paneport_close_process_fds
+ *           server_drop_process_fds
+ *
+ * Puts /dev/null in the place of each cached descriptor of a process that has ended, so that its
+ * files and sockets close now, though one of its threads is still inside a call. The numbers stay
+ * taken until server_reap_process, because that thread may use one. Returns FALSE when a thread
+ * uses the cache. On the reaper's thread.
+ */
+BOOL server_drop_process_fds( struct ntdll_process *process )
+{
+    static int null_fd = -1;  /* stays open for the session */
+    union fd_cache_entry cache, **fd_cache = process->fd_cache;
+    unsigned int entry, idx;
+
+    if (null_fd == -1 && (null_fd = open( "/dev/null", O_RDWR | O_CLOEXEC )) == -1) return TRUE;
+    if (!unix_mutex_trylock( &process->fd_mutex )) return FALSE;
+    for (entry = 0; entry < FD_CACHE_ENTRIES; entry++)
+    {
+        if (!fd_cache[entry]) continue;
+        for (idx = 0; idx < FD_CACHE_BLOCK_SIZE; idx++)
+        {
+            cache.data = InterlockedCompareExchange64( &fd_cache[entry][idx].data, 0, 0 );
+            if (cache.s.type != FD_TYPE_INVALID) dup2( null_fd, cache.s.fd - 1 );
+        }
+    }
+    unix_mutex_unlock( &process->fd_mutex );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           server_reap_process
  *
  * Paneport's single-process mode, where the host's process goes on after a Windows process:
- * closes what the process kept of the server's descriptors, its cached handles' descriptors
- * and its server socket, so that their other ends see the end, as when a process exits. A
- * process that ends before it wrapped its standard handles, such as one whose program can't be
- * started, still has the launch's descriptors, and the host waits for its pipes to close.
+ * closes what a process that has ended kept of the server's descriptors, its cached handles'
+ * descriptors and at last its server socket, so that their other ends see the end, as when a
+ * process exits. On the reaper, once no thread of the process is left that could use a number.
  */
-void paneport_close_process_fds(void)
+void server_reap_process( struct ntdll_process *process )
 {
+    union fd_cache_entry cache, **fd_cache = process->fd_cache;
     unsigned int entry, idx;
-    union fd_cache_entry cache;
 
     for (entry = 0; entry < FD_CACHE_ENTRIES; entry++)
     {
@@ -1661,10 +1848,39 @@ void paneport_close_process_fds(void)
             cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
             if (cache.s.type != FD_TYPE_INVALID) close( cache.s.fd - 1 );
         }
+        munmap( fd_cache[entry], FD_CACHE_BLOCK_SIZE * sizeof(union fd_cache_entry) );
+        fd_cache[entry] = NULL;
     }
-    paneport_close_std_fds();
-    close( fd_socket );
-    fd_socket = -1;
+    if (process->fd_socket != -1) close( process->fd_socket );
+    process->fd_socket = -1;
+}
+
+
+/***********************************************************************
+ *           init_server_signals
+ *
+ * The signals that a system call blocks, and those that the Unix process ignores.
+ */
+static int init_server_signals(void)
+{
+    struct sigaction sig_act;
+
+    sigemptyset( &server_block_set );
+    sigaddset( &server_block_set, SIGALRM );
+    sigaddset( &server_block_set, SIGIO );
+    sigaddset( &server_block_set, SIGINT );
+    sigaddset( &server_block_set, SIGHUP );
+    sigaddset( &server_block_set, SIGQUIT );
+    sigaddset( &server_block_set, SIGUSR1 );
+    sigaddset( &server_block_set, SIGUSR2 );
+    sigaddset( &server_block_set, SIGCHLD );
+
+    /* ignore SIGPIPE so that we get an EPIPE error instead  */
+    sig_act.sa_handler = SIG_IGN;
+    sig_act.sa_flags   = 0;
+    sigemptyset( &sig_act.sa_mask );
+    sigaction( SIGPIPE, &sig_act, NULL );
+    return TRUE;
 }
 
 
@@ -1680,20 +1896,20 @@ void server_init_process( struct thread_data *data )
     obj_handle_t version;
     unsigned int i;
     int ret, reply_pipe;
-    struct sigaction sig_act;
+    USHORT machines[ARRAY_SIZE(supported_machines)];
+    struct ntdll_process *process = data->process;
+    static struct unix_once signals_once = UNIX_ONCE_INIT;
 
     server_pid = -1;
     if (paneport_mode)
     {
-        /* the launch connected to the server's thread already */
-        fd_socket = paneport_server_socket;
-        paneport_server_socket = -1;
+        /* the process's creator connected it to the server's thread already */
     }
     else if (env_socket)
     {
-        fd_socket = atoi( env_socket );
-        if (fcntl( fd_socket, F_SETFD, FD_CLOEXEC ) == -1)
-            fatal_perror( "Bad server socket %d", fd_socket );
+        process->fd_socket = atoi( env_socket );
+        if (fcntl( process->fd_socket, F_SETFD, FD_CLOEXEC ) == -1)
+            fatal_perror( "Bad server socket %d", process->fd_socket );
         unsetenv( "WINESERVERSOCKET" );
     }
     else
@@ -1705,29 +1921,22 @@ void server_init_process( struct thread_data *data )
         if (arch && strcmp( arch, "win32" ) && strcmp( arch, "win64" ) && strcmp( arch, "wow64" ))
             fatal_error( "WINEARCH set to invalid value '%s', it must be win32, win64, or wow64.\n", arch );
 
-        fd_socket = server_connect();
+        process->fd_socket = server_connect();
     }
 
     /* setup the signal mask */
-    sigemptyset( &server_block_set );
-    sigaddset( &server_block_set, SIGALRM );
-    sigaddset( &server_block_set, SIGIO );
-    sigaddset( &server_block_set, SIGINT );
-    sigaddset( &server_block_set, SIGHUP );
-    sigaddset( &server_block_set, SIGQUIT );
-    sigaddset( &server_block_set, SIGUSR1 );
-    sigaddset( &server_block_set, SIGUSR2 );
-    sigaddset( &server_block_set, SIGCHLD );
+    unix_once( &signals_once, init_server_signals );
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
 
     /* receive the first thread request fd on the main socket */
-    data->request_fd = wine_server_receive_fd( &version );
+    if ((data->request_fd = wine_server_receive_fd( &version )) == -1)
+        server_protocol_error( "no descriptor is free for the requests\n" );
 
 #ifdef SO_PASSCRED
     /* now that we hopefully received the server_pid, disable SO_PASSCRED */
     {
         int enable = 0;
-        setsockopt( fd_socket, SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable) );
+        setsockopt( process->fd_socket, SOL_SOCKET, SO_PASSCRED, &enable, sizeof(enable) );
     }
 #endif
 
@@ -1743,12 +1952,6 @@ void server_init_process( struct thread_data *data )
     if (server_pid != -1) prctl( 0x59616d61 /* PR_SET_PTRACER */, server_pid );
 #endif
 
-    /* ignore SIGPIPE so that we get an EPIPE error instead  */
-    sig_act.sa_handler = SIG_IGN;
-    sig_act.sa_flags   = 0;
-    sigemptyset( &sig_act.sa_mask );
-    sigaction( SIGPIPE, &sig_act, NULL );
-
     reply_pipe = init_thread_pipe( data );
 
     SERVER_START_REQ( init_first_thread )
@@ -1759,16 +1962,22 @@ void server_init_process( struct thread_data *data )
         req->wait_fd     = data->wait_fd[1];
         req->debug_level = (TRACE_ON(server) != 0);
         req->page_size   = get_host_page_size();
-        wine_server_set_reply( req, supported_machines, sizeof(supported_machines) );
-        if (!(ret = wine_server_call( req )))
+        wine_server_set_reply( req, machines, sizeof(machines) );
+        if (!(ret = first_server_call( req, reply_pipe )))
         {
             obj_handle_t handle;
-            pid               = reply->pid;
-            data->tid         = reply->tid;
-            session_id        = reply->session_id;
-            startup_info_size = reply->info_size;
-            server_start_time = reply->server_start;
-            supported_machines_count = wine_server_reply_size( reply ) / sizeof(*supported_machines);
+            process->pid               = reply->pid;
+            process->session_id        = reply->session_id;
+            process->startup_info_size = reply->info_size;
+            data->tid                  = reply->tid;
+            /* what the server tells of itself, which is the same for every process */
+            if (!__atomic_load_n( &supported_machines_count, __ATOMIC_ACQUIRE ))
+            {
+                server_start_time = reply->server_start;
+                memcpy( supported_machines, machines, wine_server_reply_size( reply ) );
+                __atomic_store_n( &supported_machines_count,
+                                  wine_server_reply_size( reply ) / sizeof(*supported_machines), __ATOMIC_RELEASE );
+            }
             if (reply->inproc_device)
             {
                 inproc_device_fd = wine_server_receive_fd( &handle );
@@ -1785,7 +1994,7 @@ void server_init_process( struct thread_data *data )
         fatal_error( "'%s' is a 64-bit installation, it cannot be used with a 32-bit wineserver.\n",
                      config_dir );
 
-    native_machine = supported_machines[0];
+    if (!native_machine) native_machine = supported_machines[0];  /* the same for every process */
     if (is_machine_64bit( native_machine ))
     {
         if (arch && !strcmp( arch, "win32" ))
@@ -1841,7 +2050,7 @@ void server_init_process_done(void)
     SERVER_START_REQ( init_process_done )
     {
         req->teb = wine_server_client_ptr( teb64 ? (void *)teb64 : (void *)data->teb );
-        req->peb = teb64 ? teb64->Peb : wine_server_client_ptr( peb );
+        req->peb = teb64 ? teb64->Peb : wine_server_client_ptr( data->process->peb_ptr );
         status = wine_server_call( req );
         data->suspend = reply->suspend;
     }
@@ -1849,7 +2058,7 @@ void server_init_process_done(void)
 
     assert( !status );
     if (paneport_mode) paneport_process_started();
-    signal_start_thread( main_image_info.TransferAddress, peb, data->teb );
+    signal_start_thread( main_image_info.TransferAddress, data->process->peb_ptr, data->teb );
 }
 
 
@@ -1874,7 +2083,7 @@ void server_init_thread( struct thread_data *data )
         req->reply_fd  = reply_pipe;
         req->wait_fd   = data->wait_fd[1];
         if (data->teb) req->entry = wine_server_client_ptr( data->start );
-        wine_server_call( req );
+        first_server_call( req, reply_pipe );
         data->suspend = reply->suspend;
     }
     SERVER_END_REQ;
@@ -1979,6 +2188,11 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE 
     }
     SERVER_END_REQ;
 
+    if (fd != -1 && ret == STATUS_THREAD_IS_TERMINATING)  /* the thread leaves at the end of the section */
+    {
+        close( fd );
+        fd = -1;
+    }
     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
 
     if (fd != -1) close( fd );
@@ -2044,12 +2258,17 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
     }
     SERVER_END_REQ;
 
+    if (fd != -1 && ret == STATUS_THREAD_IS_TERMINATING)  /* the thread leaves at the end of the section */
+    {
+        close( fd );
+        fd = -1;
+    }
     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
 
     if (fd != -1) close( fd );
 
     if (ret != STATUS_INVALID_HANDLE || !handle) return ret;
-    if (!peb || !peb->BeingDebugged) return ret;
+    if (!get_process()->peb_ptr || !get_process()->peb_ptr->BeingDebugged) return ret;
     if (!NtQueryInformationProcess( NtCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL) && port)
     {
         struct thread_data *data = get_thread_data();

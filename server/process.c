@@ -3,6 +3,8 @@
  *
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, never sends SIGKILL, reports the end of each process to the host, and terminates processes for the host.
+ * Changed for Paneport on 2026-12-22: names a process that the host ends by the number that ntdll gave it, since the process may not have learned its id yet, and ends the server at once when it is told to stop and no process runs.
+ * Changed for Paneport on 2026-12-23: moves the address that a 32-bit program gives for another process's memory into that process's window, and gives up the processes without a thread when the programs end before the Dock host.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -65,6 +67,7 @@
 #include "user.h"
 #include "security.h"
 #include "paneport.h"
+#include "wine/server_paneport.h"
 
 /* process object */
 
@@ -511,6 +514,39 @@ static void set_process_startup_state( struct process *process, enum startup_sta
     }
 }
 
+/* whether the server runs on for a process; in single-process mode it does not for a helper, nor for
+ * the Dock host, which starts the title */
+static int is_user_process( const struct process *process )
+{
+    return !process->is_system && process->role == WINE_PANEPORT_ROLE_TITLE;
+}
+
+/* whether a Dock host runs that wants to know of the shutdown, since it asked for the event */
+static int has_waiting_dock_host(void)
+{
+    struct process *process;
+
+    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+        if (process->role == WINE_PANEPORT_ROLE_DOCK_HOST && process->is_system) return 1;
+    return 0;
+}
+
+/* terminate every process but the Dock host */
+static void kill_programs(void)
+{
+    struct process *process;
+
+restart:
+    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+    {
+        if (process->role == WINE_PANEPORT_ROLE_DOCK_HOST) continue;
+        terminate_process( process, NULL, 1 );
+        goto restart;
+    }
+    /* one that the Dock host has just made is not in the list yet: it gets no thread any more */
+    drop_unstarted_processes();
+}
+
 /* callback for server shutdown */
 static void server_shutdown_timeout( void *arg )
 {
@@ -525,6 +561,20 @@ static void server_shutdown_timeout( void *arg )
     case 1:  /* signal system processes to exit */
         if (debug_level) fprintf( stderr, "wineserver: shutting down\n" );
         if (shutdown_event) set_event( shutdown_event );
+        if (paneport_mode)
+        {
+            timeout_t timeout = 0;
+
+            /* the Dock host may sign off; nothing else that runs still has something to do */
+            if (has_waiting_dock_host())
+            {
+                timeout = paneport_sign_off_timeout();
+                kill_programs();
+            }
+            shutdown_timeout = add_timeout_user( timeout, server_shutdown_timeout, NULL );
+            close_master_socket( timeout + 2 * -TICKS_PER_SEC );
+            break;
+        }
         shutdown_timeout = add_timeout_user( 2 * -TICKS_PER_SEC, server_shutdown_timeout, NULL );
         close_master_socket( 4 * -TICKS_PER_SEC );
         break;
@@ -544,17 +594,24 @@ void shutdown_master_socket(void)
         remove_timeout_user( shutdown_timeout );
         shutdown_timeout = NULL;
     }
-    close_master_socket( 2 * -TICKS_PER_SEC );  /* for SIGKILL timeouts */
+    /* for SIGKILL timeouts; in single-process mode no process waits for one */
+    close_master_socket( paneport_mode && !running_processes ? 0 : 2 * -TICKS_PER_SEC );
 }
 
 /* final cleanup once we are sure a process is really dead */
 static void process_died( struct process *process )
 {
     if (debug_level) fprintf( stderr, "%04x: *process killed*\n", process->id );
-    if (!process->is_system)
+    if (is_user_process( process ))
     {
         if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
             shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
+    }
+    else if (process->role == WINE_PANEPORT_ROLE_DOCK_HOST && !user_processes && shutdown_stage < 2)
+    {
+        /* it ended before it started a title, or it has signed off: there is nothing to wait for */
+        if (shutdown_timeout) remove_timeout_user( shutdown_timeout );
+        shutdown_timeout = add_timeout_user( 0, server_shutdown_timeout, NULL );
     }
     release_object( process );
     if (!--running_processes && shutdown_stage) close_master_socket( 0 );
@@ -644,6 +701,8 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->rawinput_mouse  = NULL;
     process->rawinput_kbd    = NULL;
     memset( &process->image_info, 0, sizeof(process->image_info) );
+    process->client          = 0;
+    process->role            = WINE_PANEPORT_ROLE_TITLE;
     list_init( &process->rawinput_entry );
     list_init( &process->kernel_object );
     list_init( &process->thread_list );
@@ -904,24 +963,31 @@ static void kill_all_processes(void)
     }
 }
 
-/* terminate a process as TerminateProcess from another process does, or every process for id 0 */
-void terminate_process_from_id( process_id_t id, int exit_code )
+/* terminate a process as TerminateProcess from another process does; one that ntdll knows by its
+ * number, since it may not have learned the id yet, and does nothing when it has ended */
+void terminate_client_process( unsigned int client, int exit_code )
 {
     struct process *process;
-    struct list *ptr;
 
-    if (!id)
+    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
     {
-        while ((ptr = list_head( &process_list )))
-        {
-            process = LIST_ENTRY( ptr, struct process, entry );
-            terminate_process( process, NULL, exit_code );
-        }
+        if (process->client != client) continue;
+        terminate_process( process, NULL, exit_code );
+        break;
+    }
+}
+
+/* end the session, as the host asks: at once, but for a Dock host that wants to sign off */
+void stop_paneport_session(void)
+{
+    if (shutdown_stage > 1 || !has_waiting_dock_host())
+    {
+        shutdown_master_socket();
         return;
     }
-    if (!(process = get_process_from_id( id ))) return;
-    terminate_process( process, NULL, exit_code );
-    release_object( process );
+    if (shutdown_stage) return;  /* the Dock host signs off already */
+    if (shutdown_timeout) remove_timeout_user( shutdown_timeout );
+    server_shutdown_timeout( NULL );
 }
 
 /* kill all processes being attached to a console renderer */
@@ -979,9 +1045,10 @@ void add_process_thread( struct process *process, struct thread *thread )
     {
         list_add_tail( &process_list, &process->entry );
         running_processes++;
-        if (!process->is_system)
+        if (is_user_process( process ))
         {
-            if (!user_processes++ && shutdown_timeout)
+            /* single-process mode takes no process back into a session that is ending */
+            if (!user_processes++ && shutdown_timeout && !(paneport_mode && shutdown_stage))
             {
                 remove_timeout_user( shutdown_timeout );
                 shutdown_timeout = NULL;
@@ -1044,6 +1111,32 @@ void resume_process( struct process *process )
     }
 }
 
+/* give up a process that never got a thread; nothing else ends it, since it and its startup info
+ * hold a reference to each other, and its handles would keep its creator's files open */
+static int drop_unstarted_process( struct process *process )
+{
+    if (process->startup_state != STARTUP_IN_PROGRESS || !list_empty( &process->thread_list )) return 0;
+    grab_object( process );
+    process->is_terminating = 1;
+    close_process_handles( process );
+    set_process_startup_state( process, STARTUP_ABORTED );
+    release_object( process );
+    return 1;
+}
+
+/* the same for all of them, at the end of the session */
+void drop_unstarted_processes(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < used_ptid_entries; i++)
+    {
+        struct object *obj = ptid_entries[i].ptr;
+
+        if (obj && obj->ops == &process_ops) drop_unstarted_process( (struct process *)obj );
+    }
+}
+
 /* kill a process on the spot */
 void kill_process( struct process *process, int violent_death )
 {
@@ -1051,6 +1144,7 @@ void kill_process( struct process *process, int violent_death )
     {
         release_object( process->msg_fd );
         process->msg_fd = NULL;
+        if (drop_unstarted_process( process )) return;  /* its creator is gone, or gave it up */
     }
 
     if (process->sigkill_timeout) return;  /* already waiting for it to die */
@@ -1101,6 +1195,32 @@ void enum_processes( int (*cb)(struct process*, void*), void *user )
         struct process *process = LIST_ENTRY( ptr, struct process, entry );
         if ((cb)(process, user)) break;
     }
+}
+
+/* get the host address of address 0 of a 32-bit process that has a window (wine/wow64window.h), in
+ * which its 64-bit PEB lies too, or 0 for a process whose addresses are the host's */
+static client_ptr_t get_process_window( struct process *process )
+{
+    return is_wow64_process( process ) ? process->peb & ~(client_ptr_t)0xffffffff : 0;
+}
+
+/* get an address or a limit in another process as the program of the current thread gave it. That of
+ * a 32-bit program comes here as an address of its own window, like every pointer that it passes.
+ * Only for a 64-bit target in a Unix process of its own it stays, since that may have memory there. */
+client_ptr_t get_program_address( struct process *process, client_ptr_t addr )
+{
+    client_ptr_t window = get_process_window( current->process );
+
+    if (!window || (addr & ~(client_ptr_t)0xffffffff) != window) return addr;
+    if (!paneport_mode && !get_process_window( process )) return addr;
+    return addr - window;
+}
+
+/* get the host address of an address in another process that the program of the current thread gave */
+client_ptr_t get_process_address( struct process *process, client_ptr_t addr )
+{
+    addr = get_program_address( process, addr );
+    return addr && addr <= 0xffffffff ? get_process_window( process ) + addr : addr;
 }
 
 /* set the debugged flag in the process PEB */
@@ -1297,6 +1417,11 @@ DECL_HANDLER(new_process)
 
     process->machine = req->machine;
     process->startup_info = (struct startup_info *)grab_object( info );
+    if (paneport_mode)
+    {
+        process->client = req->client;
+        process->role = req->role;
+    }
 
     job = parent->job;
     while (job)
@@ -1751,7 +1876,7 @@ DECL_HANDLER(read_process_memory)
         char *buffer = mem_alloc( len );
         if (buffer)
         {
-            if (read_process_memory( process, req->addr, len, buffer ))
+            if (read_process_memory( process, get_process_address( process, req->addr ), len, buffer ))
                 set_reply_data_ptr( buffer, len );
             else
                 free( buffer );
@@ -1769,7 +1894,8 @@ DECL_HANDLER(write_process_memory)
     {
         data_size_t len = get_req_data_size();
         reply->written = 0;
-        if (len) write_process_memory( process, req->addr, len, get_req_data(), &reply->written );
+        if (len) write_process_memory( process, get_process_address( process, req->addr ), len,
+                                       get_req_data(), &reply->written );
         release_object( process );
     }
 }
@@ -1811,10 +1937,12 @@ DECL_HANDLER(make_process_system)
 
     if (!process->is_system)
     {
+        int user_process = is_user_process( process );
+
         LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
             release_thread_desktop( thread, 0 );
         process->is_system = 1;
-        if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
+        if (user_process && !--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
             shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
     }
     release_object( process );

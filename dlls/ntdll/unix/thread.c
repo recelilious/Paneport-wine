@@ -4,6 +4,7 @@
  * Copyright 1996, 2003 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, a process's end closes its descriptors and ends its last thread instead of the host's process.
  * Changed for Paneport on 2026-12-04: the last chance of NtRaiseException names the exception and its first parameters in every case.
+ * Changed for Paneport on 2026-12-22: counts the threads of each process, leaves the join of a killed thread and what an ended process leaves to the reaper in single-process mode, and no longer closes the process's descriptors at its last thread's end.
  * Changed for Paneport on 2026-12-22: in single-process mode, a thread that sets its own priority gets the class of service that fits.
  *
  * This library is free software; you can redistribute it and/or
@@ -83,8 +84,6 @@
 WINE_DEFAULT_DEBUG_CHANNEL(thread);
 WINE_DECLARE_DEBUG_CHANNEL(seh);
 WINE_DECLARE_DEBUG_CHANNEL(threadname);
-
-static LONG nb_threads = 1;
 
 static inline int get_unix_exit_code( NTSTATUS status )
 {
@@ -1119,7 +1118,11 @@ static void contexts_from_server( CONTEXT *context, struct context_data server_c
 static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
 {
     struct thread_data *data = get_thread_data();
-    if (paneport_mode) paneport_exit_thread( data );
+    if (paneport_mode)
+    {
+        paneport_thread_left( data );
+        paneport_exit_thread( data );
+    }
     close( data->alert_fd );
     close( data->wait_fd[0] );
     close( data->wait_fd[1] );
@@ -1321,10 +1324,12 @@ static NTSTATUS spawn_thread( struct thread_data *data )
     pthread_attr_setstack( &attr, get_kernel_stack( data ), kernel_stack_size );
     pthread_attr_setguardsize( &attr, 0 );
     pthread_attr_setscope( &attr, PTHREAD_SCOPE_SYSTEM ); /* force creating a kernel thread */
-    InterlockedIncrement( &nb_threads );
+    InterlockedIncrement( &data->process->nb_threads );
+    if (paneport_mode) paneport_add_thread( data );
     if (pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data ))
     {
-        InterlockedDecrement( &nb_threads );
+        if (paneport_mode) paneport_remove_thread( data );
+        InterlockedDecrement( &data->process->nb_threads );
         status = STATUS_NO_MEMORY;
     }
     pthread_attr_destroy( &attr );
@@ -1438,8 +1443,14 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
 
     if (!access) access = THREAD_ALL_ACCESS;
 
+    /* a thread that is ended from here on leaves once the new thread runs, or nothing is left of it */
+    enter_unix_lock();
+
     if ((status = create_server_thread( handle, &data, access, attr, start, param, flags, FALSE )))
+    {
+        leave_unix_lock();
         return status;
+    }
 
     if ((status = virtual_alloc_teb( data ))) goto done;
     teb = data->teb;
@@ -1463,9 +1474,9 @@ done:
         NtClose( *handle );
         close( data->request_fd );
         virtual_free_thread_data( data );
-        return status;
     }
-    if (attr_list) status = update_attr_list( attr_list, *handle, &teb->ClientId, teb );
+    leave_unix_lock();
+    if (!status && attr_list) status = update_attr_list( attr_list, *handle, &teb->ClientId, teb );
     return status;
 }
 
@@ -1480,17 +1491,18 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
     NTSTATUS status;
     ULONG flags = THREAD_CREATE_FLAGS_BYPASS_PROCESS_FREEZE;
 
-    if ((status = create_server_thread( handle, &data, access, attr, start, param, flags, TRUE )))
-        return status;
-
-    if ((status = spawn_thread( data )))
+    enter_unix_lock();  /* as in NtCreateThreadEx */
+    if (!(status = create_server_thread( handle, &data, access, attr, start, param, flags, TRUE )))
     {
-        NtClose( *handle );
-        virtual_free_thread_data( data );
-        return status;
+        if (id) *id = make_client_id( data->process->pid, data->tid );
+        if ((status = spawn_thread( data )))
+        {
+            NtClose( *handle );
+            close( data->request_fd );
+            virtual_free_thread_data( data );
+        }
     }
-
-    if (id) *id = make_client_id( pid, data->tid );
+    leave_unix_lock();
     return status;
 }
 
@@ -1500,9 +1512,34 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
  */
 void abort_thread( int status )
 {
+    struct thread_data *data = get_thread_data();
+
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
-    if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+    /* only a broken connection to the server gets here so: the other processes need the lock */
+    if (paneport_mode && data->lock_depth) paneport_fatal( "a thread that holds a lock lost its server" );
+    if (InterlockedDecrement( &data->process->nb_threads ) <= 0) abort_process( status );
+    data->aborted = TRUE;
     pthread_exit_wrapper( status );
+}
+
+
+/***********************************************************************
+ *           leave_killed_thread
+ *
+ * Takes the calling thread out in single-process mode, instead of going back to its program: the
+ * server has ended the thread, or the thread ends itself. One that still holds a lock of the Unix
+ * libraries is in a callback that runs under the lock. The callback returns with an error then, and
+ * the thread leaves when it gives its last lock back.
+ */
+void leave_killed_thread(void)
+{
+    struct thread_data *data = get_thread_data();
+
+    mark_thread_killed( data );
+    if (!data->lock_depth) abort_thread( 0 );
+    data->leaving = TRUE;
+    if (data->teb) NtCallbackReturn( NULL, 0, STATUS_THREAD_IS_TERMINATING );
+    paneport_fatal( "a thread that has ended holds a lock outside of a callback" );
 }
 
 
@@ -1513,8 +1550,13 @@ void abort_process( int status )
 {
     if (paneport_mode)
     {
-        /* the host's process goes on; the server reports the process's end with its exit code */
-        paneport_close_process_fds();
+        if (get_thread_data()->lock_depth) leave_killed_thread();
+        /* the host's process goes on: the server reports the process's end with its exit code, and
+         * the reaper takes away what the process leaves, once its last thread is gone. A thread that
+         * is on its way out must not be ended again. */
+        pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+        process_exiting = TRUE;
+        paneport_wake_reaper();
         pthread_exit_wrapper( status );
     }
     _exit( get_unix_exit_code( status ));
@@ -1526,16 +1568,18 @@ void abort_process( int status )
  */
 static DECLSPEC_NORETURN void exit_thread( int status )
 {
-    static void *prev_data;
+    struct ntdll_process *process = get_process();
     struct thread_data *data;
+
+    if (paneport_mode && get_thread_data()->lock_depth) leave_killed_thread();
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
 
-    if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
+    if (InterlockedDecrement( &process->nb_threads ) <= 0) exit_process( status );
 
-    if ((data = InterlockedExchangePointer( &prev_data, get_thread_data() )))
+    if ((data = InterlockedExchangePointer( &process->prev_thread_data, get_thread_data() )))
     {
-        if (data->pthread_id)
+        if (data->pthread_id && (!paneport_mode || paneport_claim_thread( data )))
         {
             pthread_join( data->pthread_id, NULL );
             virtual_free_thread_data( data );
@@ -2113,7 +2157,7 @@ static void set_native_thread_name( HANDLE handle, const UNICODE_STRING *name )
     if (NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL ))
         return;
 
-    if (HandleToULong( info.ClientId.UniqueProcess ) != pid )
+    if (HandleToULong( info.ClientId.UniqueProcess ) != get_process()->pid )
     {
         static int once;
         if (!once++) FIXME("cross-process native thread naming not supported\n");
@@ -2172,7 +2216,7 @@ static BOOL is_process_wow64( const CLIENT_ID *id )
     ULONG_PTR info;
     BOOL ret = FALSE;
 
-    if (id->UniqueProcess == ULongToHandle(pid)) return is_old_wow64();
+    if (id->UniqueProcess == ULongToHandle( get_process()->pid )) return is_old_wow64();
     if (!NtOpenProcess( &handle, PROCESS_QUERY_LIMITED_INFORMATION, NULL, id ))
     {
         if (!NtQueryInformationProcess( handle, ProcessWow64Information, &info, sizeof(info), NULL ))

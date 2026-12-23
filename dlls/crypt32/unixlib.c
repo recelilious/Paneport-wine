@@ -2,6 +2,7 @@
  * Copyright 2019 Hans Leidekker for CodeWeavers
  * Changed for Paneport on 2026-12-22: leaves out the Mac's trust settings in the iOS build, which has no such interface.
  * Changed for Paneport on 2026-12-22: asks the host whether it trusts a chain.
+ * Changed for Paneport on 2026-12-23: gives every process of a session all certificates of the host, and closes a file of them once.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -47,6 +48,7 @@
 #include "bcrypt.h"
 #include "crypt32_private.h"
 #include "wine/debug.h"
+#include "wine/unix_process.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(crypt);
 
@@ -708,7 +710,47 @@ struct root_cert
     BYTE        data[1];
 };
 
-static struct list root_cert_list = LIST_INIT(root_cert_list);
+/* What a process has here, in its record (wine/unix_process.h). Each process reads the host's
+ * certificates for itself, and rootstore.c lets one thread of the session do so at a time. */
+struct crypt32_process
+{
+    struct list root_certs;         /* those that the process has not taken yet */
+    BOOL        root_certs_loaded;
+};
+
+static struct crypt32_process *get_crypt32_process(void)
+{
+    return get_unix_process()->libs[UNIX_PROCESS_CRYPT32];
+}
+
+#define root_cert_list (get_crypt32_process()->root_certs)
+
+DECLSPEC_EXPORT int __wine_unix_process_init( struct unix_process *process )
+{
+    struct crypt32_process *state;
+
+    if (!(state = calloc( 1, sizeof(*state) ))) return STATUS_NO_MEMORY;
+    list_init( &state->root_certs );
+    process->libs[UNIX_PROCESS_CRYPT32] = state;
+    return STATUS_SUCCESS;
+}
+
+/***********************************************************************
+ *           __wine_unix_process_reap
+ *
+ * A process that ended while it read the certificates leaves the rest of them.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_reap( struct unix_process *process, enum unix_process_reap step )
+{
+    struct crypt32_process *state = process->libs[UNIX_PROCESS_CRYPT32];
+    struct root_cert *cert, *next;
+
+    if (!state || step != UNIX_PROCESS_REAP_FREE) return 1;
+    LIST_FOR_EACH_ENTRY_SAFE( cert, next, &state->root_certs, struct root_cert, entry ) free( cert );
+    process->libs[UNIX_PROCESS_CRYPT32] = NULL;
+    free( state );
+    return 1;
+}
 
 static BYTE *add_cert( SIZE_T size )
 {
@@ -832,7 +874,10 @@ static BOOL base64_to_cert( const char *str )
     return TRUE;
 }
 
-/* Reads the file fd, and imports any certificates in it into store. */
+/* Reads the file fd, and imports any certificates in it into store.
+ * Closes fd, which the stream takes over. A second close could hit a
+ * descriptor that another thread has opened under this number since.
+ */
 static void import_certs_from_file( int fd )
 {
     FILE *fp = fdopen(fd, "r");
@@ -841,7 +886,11 @@ static void import_certs_from_file( int fd )
     struct DynamicBuffer saved_cert = { 0, 0, NULL };
     int num_certs = 0;
 
-    if (!fp) return;
+    if (!fp)
+    {
+        close(fd);
+        return;
+    }
     TRACE("\n");
     while (fgets(line, sizeof(line), fp))
     {
@@ -931,7 +980,10 @@ static void import_certs_from_path(LPCSTR path, BOOL allow_dir)
         if (fstat(fd, &st) == 0)
         {
             if (S_ISREG(st.st_mode))
+            {
                 import_certs_from_file(fd);
+                return;
+            }
             else if (S_ISDIR(st.st_mode))
             {
                 if (allow_dir)
@@ -1004,12 +1056,12 @@ static void load_root_certs(void)
 static NTSTATUS enum_root_certs( void *args )
 {
     struct enum_root_certs_params *params = args;
-    static BOOL loaded;
+    struct crypt32_process *process = get_crypt32_process();
     struct list *ptr;
     struct root_cert *cert;
 
-    if (!loaded) load_root_certs();
-    loaded = TRUE;
+    if (!process->root_certs_loaded) load_root_certs();
+    process->root_certs_loaded = TRUE;
 
     if (!(ptr = list_head( &root_cert_list ))) return STATUS_NO_MORE_ENTRIES;
     cert = LIST_ENTRY( ptr, struct root_cert, entry );

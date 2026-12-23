@@ -2,6 +2,7 @@
  * i386 signal handling routines
  *
  * Copyright 1999 Alexandre Julliard
+ * Changed for Paneport on 2026-12-22: finds the entry points of the PE ntdll in the record of the process.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1529,7 +1530,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     }
 
     ESP_sig(sigcontext) = (DWORD)stack;
-    EIP_sig(sigcontext) = (DWORD)pKiUserExceptionDispatcher;
+    EIP_sig(sigcontext) = (DWORD)get_process()->pKiUserExceptionDispatcher;
     /* clear single-step, direction, and align check flag */
     EFL_sig(sigcontext) &= ~(0x100|0x400|0x40000);
     CS_sig(sigcontext)  = get_cs();
@@ -1570,7 +1571,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
     stack->alertable = TRUE;
     frame->ebp = stack->context.Ebp;
     frame->esp = (ULONG)stack;
-    frame->eip = (ULONG)pKiUserApcDispatcher;
+    frame->eip = (ULONG)get_process()->pKiUserApcDispatcher;
     return status;
 }
 
@@ -1580,7 +1581,7 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
  */
 void call_raise_user_exception_dispatcher( struct thread_data *data )
 {
-    get_syscall_frame(data)->eip = (DWORD)pKiRaiseUserExceptionDispatcher;
+    get_syscall_frame(data)->eip = (DWORD)get_process()->pKiRaiseUserExceptionDispatcher;
 }
 
 
@@ -1617,7 +1618,7 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
     }
 
     frame->esp = (ULONG)stack;
-    frame->eip = (ULONG)pKiUserExceptionDispatcher;
+    frame->eip = (ULONG)get_process()->pKiUserExceptionDispatcher;
     return STATUS_SUCCESS;
 }
 
@@ -1756,7 +1757,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     stack->len  = len;
     stack->esp  = frame->esp;
     memcpy( stack->args_data, args, len );
-    return call_user_mode_callback( esp, ret_ptr, ret_len, pKiUserCallbackDispatcher, data->teb );
+    return call_user_mode_callback( esp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
 }
 
 
@@ -2150,9 +2151,9 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 
     init_handler( sigcontext );
 
-    if (!p__wine_ctrl_routine) return;
+    if (!get_process()->p__wine_ctrl_routine) return;
     if (!NtCreateThreadEx( &handle, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(),
-                           p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
+                           get_process()->p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
         NtClose( handle );
 }
 
@@ -2471,7 +2472,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     context.Eax    = (DWORD)entry;
     context.Ebx    = (DWORD)arg;
     context.Esp    = (DWORD)teb->Tib.StackBase - 16;
-    context.Eip    = (DWORD)pRtlUserThreadStart;
+    context.Eip    = (DWORD)get_process()->pRtlUserThreadStart;
     context.FloatSave.ControlWord = 0x27f;
     ((XSAVE_FORMAT *)context.ExtendedRegisters)->ControlWord = 0x27f;
     ((XSAVE_FORMAT *)context.ExtendedRegisters)->MxCsr = 0x1f80;
@@ -2498,7 +2499,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     *(--stack) = (DWORD)ctx;
     *(--stack) = 0xdeadbabe;
     frame->esp = (DWORD)stack;
-    frame->eip = (DWORD)pLdrInitializeThunk;
+    frame->eip = (DWORD)get_process()->pLdrInitializeThunk;
 
     pthread_sigmask( SIG_UNBLOCK, &server_block_set, NULL );
 }

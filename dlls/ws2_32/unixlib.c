@@ -7,6 +7,8 @@
  * Copyright (C) 2005 Marcus Meissner
  * Copyright (C) 2006-2008 Kai Blin
  *
+ * Changed for Paneport on 2026-12-22: the locks go through the counted functions of wine/unix_process.h.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -98,6 +100,7 @@
 #include "wsipx.h"
 #include "af_irda.h"
 #include "wine/debug.h"
+#include "wine/unix_process.h"
 
 #include "ws2_32_private.h"
 
@@ -170,10 +173,11 @@ static const int ip_protocol_map[][2] =
 
 #undef MAP
 
-static pthread_once_t hash_init_once = PTHREAD_ONCE_INIT;
+static struct unix_once hash_init_once = UNIX_ONCE_INIT;
 static BYTE byte_hash[256];
 
-static void init_hash(void)
+/* A failure leaves an order that is as constant as any other, so there is no second try. */
+static int init_hash(void)
 {
     unsigned i, index;
     NTSTATUS status;
@@ -187,7 +191,7 @@ static void init_hash(void)
     if (!(buf = malloc( buf_len )))
     {
         ERR( "No memory.\n" );
-        return;
+        return 1;
     }
 
     for (i = 0; i < sizeof(byte_hash) - 1; ++i)
@@ -197,7 +201,7 @@ static void init_hash(void)
         {
             ERR( "Failed to get random bytes.\n" );
             free( buf );
-            return;
+            return 1;
         }
         index = i + buf[i % buf_len] % (sizeof(byte_hash) - i);
         tmp = byte_hash[index];
@@ -205,6 +209,7 @@ static void init_hash(void)
         byte_hash[i] = tmp;
     }
     free( buf );
+    return 1;
 }
 
 static void hash_random( BYTE *d, const BYTE *s, unsigned int len )
@@ -922,18 +927,18 @@ static NTSTATUS unix_gethostbyaddr( void *args )
         return ret;
     }
 #else
-    pthread_mutex_lock( &host_mutex );
+    unix_mutex_lock( &host_mutex );
 
     if (!(unix_host = gethostbyaddr( addr, params->len, unix_family )))
     {
         ret = (h_errno < 0 ? errno_from_unix( errno ) : host_errno_from_unix( h_errno ));
-        pthread_mutex_unlock( &host_mutex );
+        unix_mutex_unlock( &host_mutex );
         return ret;
     }
 
     ret = hostent_from_unix( unix_host, params->host, params->size );
 
-    pthread_mutex_unlock( &host_mutex );
+    unix_mutex_unlock( &host_mutex );
     return ret;
 #endif
 }
@@ -961,7 +966,7 @@ static void sort_addrs_hashed( struct hostent *host )
     unsigned int i, j;
     char *tmp;
 
-    pthread_once( &hash_init_once, init_hash );
+    unix_once( &hash_init_once, init_hash );
 
     for (i = 0; host->h_addr_list[i]; ++i)
     {
@@ -1021,19 +1026,19 @@ static NTSTATUS unix_gethostbyname( void *args )
     struct hostent *unix_host;
     int ret;
 
-    pthread_mutex_lock( &host_mutex );
+    unix_mutex_lock( &host_mutex );
 
     if (!(unix_host = gethostbyname( params->name )))
     {
         ret = (h_errno < 0 ? errno_from_unix( errno ) : host_errno_from_unix( h_errno ));
-        pthread_mutex_unlock( &host_mutex );
+        unix_mutex_unlock( &host_mutex );
         return ret;
     }
 
     sort_addrs_hashed( unix_host );
     ret = hostent_from_unix( unix_host, params->host, params->size );
 
-    pthread_mutex_unlock( &host_mutex );
+    unix_mutex_unlock( &host_mutex );
     return ret;
 }
 #endif

@@ -2,6 +2,7 @@
  * Vulkan display driver loading
  *
  * Copyright (c) 2017 Roderick Colenbrander
+ * Changed for Paneport on 2026-12-22: takes its locks through the counted functions, and loads the driver's functions again when the first thread ended meanwhile.
  * Changed for Paneport on 2026-12-22: compares mapped memory with the window of a 32-bit process, and widens global handles as handles.
  *
  * This library is free software; you can redistribute it and/or
@@ -350,6 +351,7 @@ static uint64_t vulkan_instance_client_handle_from_host( struct vulkan_instance 
     struct rb_entry *entry;
     uint64_t result = 0;
 
+    __wine_unix_lock_enter();
     pthread_rwlock_rdlock( &impl->objects_lock );
     if ((entry = rb_get( &impl->objects, &host_handle )))
     {
@@ -357,6 +359,7 @@ static uint64_t vulkan_instance_client_handle_from_host( struct vulkan_instance 
         result = object->client_handle;
     }
     pthread_rwlock_unlock( &impl->objects_lock );
+    __wine_unix_lock_leave();
     return result;
 }
 
@@ -365,9 +368,11 @@ static void vulkan_instance_insert_object( struct vulkan_instance *instance, str
     struct instance *impl = CONTAINING_RECORD( instance, struct instance, obj );
     if (impl->objects.compare)
     {
+        __wine_unix_lock_enter();
         pthread_rwlock_wrlock( &impl->objects_lock );
         rb_put( &impl->objects, &obj->host_handle, &obj->entry );
         pthread_rwlock_unlock( &impl->objects_lock );
+        __wine_unix_lock_leave();
     }
 }
 
@@ -376,9 +381,11 @@ static void vulkan_instance_remove_object( struct vulkan_instance *instance, str
     struct instance *impl = CONTAINING_RECORD( instance, struct instance, obj );
     if (impl->objects.compare)
     {
+        __wine_unix_lock_enter();
         pthread_rwlock_wrlock( &impl->objects_lock );
         rb_remove( &impl->objects, &obj->entry );
         pthread_rwlock_unlock( &impl->objects_lock );
+        __wine_unix_lock_leave();
     }
 }
 
@@ -3071,48 +3078,47 @@ static const struct vulkan_driver_funcs nulldrv_funcs =
     .p_map_device_extensions = nulldrv_map_device_extensions,
 };
 
-static void vulkan_driver_init(void)
+static int vulkan_driver_init(void)
 {
+    const struct vulkan_driver_funcs *funcs = driver_funcs;
     UINT status;
 
-    if ((status = user_driver->pVulkanInit( WINE_VULKAN_DRIVER_VERSION, vulkan_handle, &driver_funcs )) &&
-        status != STATUS_NOT_IMPLEMENTED)
-    {
-        ERR( "Failed to initialize the driver vulkan functions, status %#x\n", status );
-        return;
-    }
+    status = user_driver->pVulkanInit( WINE_VULKAN_DRIVER_VERSION, vulkan_handle, &funcs );
+    /* the display driver may have to be loaded for this, which a thread that is being ended cannot do */
+    if (__wine_unix_thread_killed()) return FALSE;
 
     if (status == STATUS_NOT_IMPLEMENTED) driver_funcs = &nulldrv_funcs;
+    else if (status) ERR( "Failed to initialize the driver vulkan functions, status %#x\n", status );
+    else driver_funcs = funcs;
+    return TRUE;
 }
 
-static void vulkan_driver_load(void)
+static const struct vulkan_driver_funcs *vulkan_driver_load(void)
 {
-    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
-    pthread_once( &init_once, vulkan_driver_init );
+    static struct unix_once init_once = UNIX_ONCE_INIT;
+
+    /* the lazy functions still stand in driver_funcs after a failure, and would call themselves */
+    return unix_once( &init_once, vulkan_driver_init ) ? driver_funcs : &nulldrv_funcs;
 }
 
 static VkResult lazydrv_vulkan_surface_create( struct client_surface *client, const struct vulkan_instance *instance, VkSurfaceKHR *surface )
 {
-    vulkan_driver_load();
-    return driver_funcs->p_vulkan_surface_create( client, instance, surface );
+    return vulkan_driver_load()->p_vulkan_surface_create( client, instance, surface );
 }
 
 static VkBool32 lazydrv_get_physical_device_presentation_support( struct vulkan_physical_device *physical_device, uint32_t queue )
 {
-    vulkan_driver_load();
-    return driver_funcs->p_get_physical_device_presentation_support( physical_device, queue );
+    return vulkan_driver_load()->p_get_physical_device_presentation_support( physical_device, queue );
 }
 
 static void lazydrv_map_instance_extensions( struct vulkan_instance_extensions *extensions )
 {
-    vulkan_driver_load();
-    return driver_funcs->p_map_instance_extensions( extensions );
+    vulkan_driver_load()->p_map_instance_extensions( extensions );
 }
 
 static void lazydrv_map_device_extensions( struct vulkan_device_extensions *extensions )
 {
-    vulkan_driver_load();
-    return driver_funcs->p_map_device_extensions( extensions );
+    vulkan_driver_load()->p_map_device_extensions( extensions );
 }
 
 static const struct vulkan_driver_funcs lazydrv_funcs =
@@ -3123,7 +3129,8 @@ static const struct vulkan_driver_funcs lazydrv_funcs =
     .p_map_device_extensions = lazydrv_map_device_extensions,
 };
 
-static void vulkan_init_once(void)
+/* a host without Vulkan is a result too; only a thread that is being ended leaves this to the next */
+static int vulkan_init_once(void)
 {
     struct vulkan_instance_extensions extensions = {0};
     VkExtensionProperties *properties = NULL;
@@ -3136,7 +3143,7 @@ static void vulkan_init_once(void)
 #else
     ERR( "Wine was built without Vulkan support.\n" );
 #endif
-    if (!vulkan_handle) return;
+    if (!vulkan_handle) return TRUE;
 
 #define LOAD_FUNCPTR( f )                                                                          \
     if (!(p_##f = dlsym( vulkan_handle, #f )))                                                     \
@@ -3144,14 +3151,14 @@ static void vulkan_init_once(void)
         ERR( "Failed to find " #f "\n" );                                                          \
         dlclose( vulkan_handle );                                                                  \
         vulkan_handle = NULL;                                                                      \
-        return;                                                                                    \
+        return TRUE;                                                                               \
     }
 
     LOAD_FUNCPTR( vkGetDeviceProcAddr );
     LOAD_FUNCPTR( vkGetInstanceProcAddr );
 #undef LOAD_FUNCPTR
 
-    driver_funcs = &lazydrv_funcs;
+    if (!driver_funcs) driver_funcs = &lazydrv_funcs;  /* in a second run the driver's can be there */
     vulkan_funcs.p_vkGetInstanceProcAddr = p_vkGetInstanceProcAddr;
     vulkan_funcs.p_vkGetDeviceProcAddr = p_vkGetDeviceProcAddr;
 
@@ -3196,6 +3203,7 @@ static void vulkan_init_once(void)
 failed:
     if (res) ERR( "Failed to initialize instance extensions, res %d\n", res );
     free( properties );
+    return !__wine_unix_thread_killed();
 }
 
 /***********************************************************************
@@ -3203,7 +3211,7 @@ failed:
  */
 const struct vulkan_funcs *__wine_get_vulkan_driver( UINT version )
 {
-    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
+    static struct unix_once init_once = UNIX_ONCE_INIT;
 
     if (version != WINE_VULKAN_DRIVER_VERSION)
     {
@@ -3211,8 +3219,7 @@ const struct vulkan_funcs *__wine_get_vulkan_driver( UINT version )
         return NULL;
     }
 
-    pthread_once( &init_once, vulkan_init_once );
-    if (!vulkan_handle) return NULL;
+    if (!unix_once( &init_once, vulkan_init_once ) || !vulkan_handle) return NULL;
     return &vulkan_funcs;
 }
 

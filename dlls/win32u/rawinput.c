@@ -3,6 +3,7 @@
  *
  * Copyright 2012 Henri Verbeet
  * Copyright 2018 Zebediah Figura for CodeWeavers
+ * Changed for Paneport on 2026-12-22: keeps the raw input devices of each Windows process apart, frees them at its end, and counts the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -61,10 +62,9 @@ struct device
     struct hid_preparsed_data *data;
 };
 
-static RAWINPUTDEVICE *registered_devices;
-static unsigned int registered_device_count;
-static struct list devices = LIST_INIT( devices );
-static pthread_mutex_t rawinput_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define registered_devices      (get_win32u_process()->rawinput.registered)
+#define registered_device_count (get_win32u_process()->rawinput.registered_count)
+#define rawinput_mutex          (get_win32u_process()->rawinput.lock)
 
 static struct device *add_device( HKEY key, DWORD type )
 {
@@ -125,7 +125,7 @@ static struct device *add_device( HKEY key, DWORD type )
         goto fail;
     }
 
-    LIST_FOR_EACH_ENTRY( device, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY( device, &get_win32u_process()->rawinput.devices, struct device, entry )
     {
         if (device->handle == UlongToHandle( handle ))
         {
@@ -207,7 +207,7 @@ static struct device *add_device( HKEY key, DWORD type )
     device->handle = ULongToHandle(handle);
     device->info = info;
     device->data = preparsed;
-    list_add_tail( &devices, &device->entry );
+    list_add_tail( &get_win32u_process()->rawinput.devices, &device->entry );
 
     return device;
 
@@ -283,16 +283,16 @@ static void enumerate_devices( DWORD type, const WCHAR *class )
 
 static void rawinput_update_device_list( BOOL force )
 {
+    unsigned int *last_check = &get_win32u_process()->rawinput.last_check;
     unsigned int ticks = NtGetTickCount();
-    static unsigned int last_check;
     struct device *device, *next;
 
     TRACE( "\n" );
 
-    if (ticks - last_check <= 2000 && !force) return;
-    last_check = ticks;
+    if (ticks - *last_check <= 2000 && !force) return;
+    *last_check = ticks;
 
-    LIST_FOR_EACH_ENTRY_SAFE( device, next, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY_SAFE( device, next, &get_win32u_process()->rawinput.devices, struct device, entry )
     {
         list_remove( &device->entry );
         NtClose( device->file );
@@ -305,17 +305,30 @@ static void rawinput_update_device_list( BOOL force )
     enumerate_devices( RIM_TYPEHID, guid_devinterface_hidW );
 }
 
+/* free the lists of a process that has ended, whose file handles are closed already */
+void free_process_rawinput( struct win32u_process *process )
+{
+    struct device *device, *next;
+
+    LIST_FOR_EACH_ENTRY_SAFE( device, next, &process->rawinput.devices, struct device, entry )
+    {
+        free( device->data );
+        free( device );
+    }
+    free( process->rawinput.registered );
+}
+
 static struct device *find_device_from_handle( HANDLE handle, BOOL refresh )
 {
     struct device *device;
 
-    LIST_FOR_EACH_ENTRY( device, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY( device, &get_win32u_process()->rawinput.devices, struct device, entry )
         if (device->handle == handle) return device;
     if (!refresh) return NULL;
 
     rawinput_update_device_list( TRUE );
 
-    LIST_FOR_EACH_ENTRY( device, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY( device, &get_win32u_process()->rawinput.devices, struct device, entry )
         if (device->handle == handle) return device;
 
     return NULL;
@@ -343,11 +356,11 @@ UINT WINAPI NtUserGetRawInputDeviceList( RAWINPUTDEVICELIST *device_list, UINT *
         return ~0u;
     }
 
-    pthread_mutex_lock( &rawinput_mutex );
+    unix_mutex_lock( &rawinput_mutex );
 
     rawinput_update_device_list( FALSE );
 
-    LIST_FOR_EACH_ENTRY( device, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY( device, &get_win32u_process()->rawinput.devices, struct device, entry )
     {
         if (*device_count < ++count || !device_list) continue;
         device_list->hDevice = device->handle;
@@ -355,7 +368,7 @@ UINT WINAPI NtUserGetRawInputDeviceList( RAWINPUTDEVICELIST *device_list, UINT *
         device_list++;
     }
 
-    pthread_mutex_unlock( &rawinput_mutex );
+    unix_mutex_unlock( &rawinput_mutex );
 
     if (!device_list)
     {
@@ -397,11 +410,11 @@ UINT WINAPI NtUserGetRawInputDeviceInfo( HANDLE handle, UINT command, void *data
         return ~0u;
     }
 
-    pthread_mutex_lock( &rawinput_mutex );
+    unix_mutex_lock( &rawinput_mutex );
 
     if (!(device = find_device_from_handle( handle, TRUE )))
     {
-        pthread_mutex_unlock( &rawinput_mutex );
+        unix_mutex_unlock( &rawinput_mutex );
         RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
         return ~0u;
     }
@@ -434,7 +447,7 @@ UINT WINAPI NtUserGetRawInputDeviceInfo( HANDLE handle, UINT command, void *data
         break;
     }
 
-    pthread_mutex_unlock( &rawinput_mutex );
+    unix_mutex_unlock( &rawinput_mutex );
 
     if (!data)
         return 0;
@@ -574,7 +587,7 @@ BOOL process_rawinput_message( MSG *msg, UINT hw_id, const struct hardware_msg_d
         BOOL refresh = msg->wParam == GIDC_ARRIVAL;
         struct device *device;
 
-        pthread_mutex_lock( &rawinput_mutex );
+        unix_mutex_lock( &rawinput_mutex );
         if ((device = find_device_from_handle( UlongToHandle( msg_data->rawinput.device ), refresh )))
         {
             if (msg->wParam == GIDC_REMOVAL)
@@ -585,7 +598,7 @@ BOOL process_rawinput_message( MSG *msg, UINT hw_id, const struct hardware_msg_d
                 free( device );
             }
         }
-        pthread_mutex_unlock( &rawinput_mutex );
+        unix_mutex_unlock( &rawinput_mutex );
     }
     else
     {
@@ -605,7 +618,7 @@ static void post_device_notifications( const RAWINPUTDEVICE *filter )
     ULONG usages = MAKELONG( filter->usUsagePage, filter->usUsage );
     struct device *device;
 
-    LIST_FOR_EACH_ENTRY( device, &devices, struct device, entry )
+    LIST_FOR_EACH_ENTRY( device, &get_win32u_process()->rawinput.devices, struct device, entry )
     {
         switch (device->info.dwType)
         {
@@ -695,18 +708,18 @@ BOOL WINAPI NtUserRegisterRawInputDevices( const RAWINPUTDEVICE *devices, UINT d
             FIXME( "Unhandled flags %#x for device %u.\n", devices[i].dwFlags, i );
     }
 
-    pthread_mutex_lock( &rawinput_mutex );
+    unix_mutex_lock( &rawinput_mutex );
 
     if (!registered_device_count && !device_count)
     {
-        pthread_mutex_unlock( &rawinput_mutex );
+        unix_mutex_unlock( &rawinput_mutex );
         return TRUE;
     }
 
     size = (SIZE_T)device_size * (registered_device_count + device_count);
     if (!(new_registered_devices = realloc( registered_devices, size )))
     {
-        pthread_mutex_unlock( &rawinput_mutex );
+        unix_mutex_unlock( &rawinput_mutex );
         RtlSetLastWin32Error( ERROR_OUTOFMEMORY );
         return FALSE;
     }
@@ -719,7 +732,7 @@ BOOL WINAPI NtUserRegisterRawInputDevices( const RAWINPUTDEVICE *devices, UINT d
     if (!(device_count = registered_device_count)) server_devices = NULL;
     else if (!(server_devices = malloc( device_count * sizeof(*server_devices) )))
     {
-        pthread_mutex_unlock( &rawinput_mutex );
+        unix_mutex_unlock( &rawinput_mutex );
         RtlSetLastWin32Error( ERROR_OUTOFMEMORY );
         return FALSE;
     }
@@ -740,7 +753,7 @@ BOOL WINAPI NtUserRegisterRawInputDevices( const RAWINPUTDEVICE *devices, UINT d
 
     free( server_devices );
 
-    pthread_mutex_unlock( &rawinput_mutex );
+    unix_mutex_unlock( &rawinput_mutex );
 
     return ret;
 }
@@ -760,14 +773,14 @@ UINT WINAPI NtUserGetRegisteredRawInputDevices( RAWINPUTDEVICE *devices, UINT *d
         return ~0u;
     }
 
-    pthread_mutex_lock( &rawinput_mutex );
+    unix_mutex_lock( &rawinput_mutex );
 
     capacity = *device_count * device_size;
     *device_count = registered_device_count;
     size = (SIZE_T)device_size * *device_count;
     if (devices && capacity >= size) memcpy( devices, registered_devices, size );
 
-    pthread_mutex_unlock( &rawinput_mutex );
+    unix_mutex_unlock( &rawinput_mutex );
 
     if (!devices) return 0;
 

@@ -8,6 +8,7 @@
  * Copyright 2021       Huw Davies
  *
  * Changed for Paneport on 2026-12-05: builds on macOS only; coremidi_ios.c is its form on iOS.
+ * Changed for Paneport on 2026-12-22: keeps its state for each Windows process, which takes it along at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -92,9 +93,11 @@
 #include "audioclient.h"
 #include "wine/debug.h"
 #include "wine/unixlib.h"
+#include "wine/unix_process.h"
 
 #include "coreaudio.h"
 #include "unixlib.h"
+#include "audio_process.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(midi);
 
@@ -125,27 +128,40 @@ struct midi_src
     UINT startTime;
 };
 
-static MIDIClientRef midi_client;
-static MIDIPortRef midi_out_port, midi_in_port;
-static UINT num_dests, num_srcs;
-static struct midi_dest *dests;
-static struct midi_src *srcs;
-
-static pthread_mutex_t midi_in_mutex = PTHREAD_MUTEX_INITIALIZER;
-
 #define NOTIFY_BUFFER_SIZE 64 + 1 /* + 1 for the sentinel */
-static pthread_mutex_t notify_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t notify_cond = PTHREAD_COND_INITIALIZER;
-static BOOL notify_quit;
-static struct notify_context notify_buffer[NOTIFY_BUFFER_SIZE];
-static struct notify_context *notify_read, *notify_write;
+
+/* What belongs to one Windows process, each of which has a client of CoreMIDI of its own. The
+ * functions that a thread of CoreMIDI runs get it as an argument: such a thread belongs to no
+ * process. */
+struct midi_process
+{
+    MIDIClientRef midi_client;
+    MIDIPortRef midi_out_port, midi_in_port;
+    UINT num_dests, num_srcs;
+    struct midi_dest *dests;
+    struct midi_src *srcs;
+
+    pthread_mutex_t midi_in_mutex;
+    BOOL ended; /* nobody writes into a buffer of the process any more; guarded by midi_in_mutex */
+
+    pthread_mutex_t notify_mutex;
+    pthread_cond_t notify_cond;
+    BOOL notify_quit;
+    struct notify_context notify_buffer[NOTIFY_BUFFER_SIZE];
+    struct notify_context *notify_read, *notify_write;
+};
 
 #define MAX_MIDI_SYNTHS 1
 
-static void midi_in_lock(BOOL lock)
+static struct midi_process *get_midi_process(void)
 {
-    if (lock) pthread_mutex_lock(&midi_in_mutex);
-    else pthread_mutex_unlock(&midi_in_mutex);
+    return get_audio_process()->midi;
+}
+
+static void midi_in_lock(struct midi_process *midi, BOOL lock)
+{
+    if (lock) unix_mutex_lock(&midi->midi_in_mutex);
+    else unix_mutex_unlock(&midi->midi_in_mutex);
 }
 
 static void set_in_notify(struct notify_context *notify, struct midi_src *src, WORD dev_id, WORD msg,
@@ -168,47 +184,47 @@ static void set_in_notify(struct notify_context *notify, struct midi_src *src, W
  * read position in order to allow detection of the full vs empty
  * state.
  */
-static struct notify_context *notify_buffer_next(struct notify_context *notify)
+static struct notify_context *notify_buffer_next(struct midi_process *midi, struct notify_context *notify)
 {
-    if (++notify >= notify_buffer + ARRAY_SIZE(notify_buffer))
-        notify = notify_buffer;
+    if (++notify >= midi->notify_buffer + ARRAY_SIZE(midi->notify_buffer))
+        notify = midi->notify_buffer;
 
     return notify;
 }
 
-static void notify_buffer_add(struct notify_context *notify)
+static void notify_buffer_add(struct midi_process *midi, struct notify_context *notify)
 {
-    struct notify_context *next = notify_buffer_next(notify_write);
+    struct notify_context *next = notify_buffer_next(midi, midi->notify_write);
 
-    if (next == notify_read) /* buffer is full - we can't issue a WARN() in a non-Win32 thread */
-        notify_read = notify_buffer_next(notify_read); /* drop the oldest notification */
-    *notify_write = *notify;
-    notify_write = next;
+    if (next == midi->notify_read) /* buffer is full - we can't issue a WARN() in a non-Win32 thread */
+        midi->notify_read = notify_buffer_next(midi, midi->notify_read); /* drop the oldest notification */
+    *midi->notify_write = *notify;
+    midi->notify_write = next;
 }
 
-static BOOL notify_buffer_empty(void)
+static BOOL notify_buffer_empty(struct midi_process *midi)
 {
-    return notify_read == notify_write;
+    return midi->notify_read == midi->notify_write;
 }
 
-static BOOL notify_buffer_remove(struct notify_context *notify)
+static BOOL notify_buffer_remove(struct midi_process *midi, struct notify_context *notify)
 {
-    if (notify_buffer_empty()) return FALSE;
+    if (notify_buffer_empty(midi)) return FALSE;
 
-    *notify = *notify_read;
-    notify_read = notify_buffer_next(notify_read);
+    *notify = *midi->notify_read;
+    midi->notify_read = notify_buffer_next(midi, midi->notify_read);
     return TRUE;
 }
 
-static void notify_post(struct notify_context *notify)
+static void notify_post(struct midi_process *midi, struct notify_context *notify)
 {
-    pthread_mutex_lock(&notify_mutex);
+    unix_mutex_lock(&midi->notify_mutex);
 
-    if (notify) notify_buffer_add(notify);
-    else notify_quit = TRUE;
-    pthread_cond_signal(&notify_cond);
+    if (notify) notify_buffer_add(midi, notify);
+    else midi->notify_quit = TRUE;
+    pthread_cond_signal(&midi->notify_cond);
 
-    pthread_mutex_unlock(&notify_mutex);
+    unix_mutex_unlock(&midi->notify_mutex);
 }
 
 /*
@@ -223,7 +239,7 @@ static uint64_t get_time_ms(void)
     return mach_absolute_time() / 1000000 * timebase.numer / timebase.denom;
 }
 
-static void process_sysex_packet(struct midi_src *src, MIDIPacket *packet)
+static void process_sysex_packet(struct midi_process *midi, struct midi_src *src, MIDIPacket *packet)
 {
     unsigned int pos = 0, len = packet->length, copy_len;
     UINT current_time = get_time_ms() - src->startTime;
@@ -231,9 +247,9 @@ static void process_sysex_packet(struct midi_src *src, MIDIPacket *packet)
 
     src->state |= 2;
 
-    midi_in_lock(TRUE);
+    midi_in_lock(midi, TRUE);
 
-    while (len)
+    while (len && !midi->ended)
     {
         MIDIHDR *hdr = src->lpQueueHdr;
         if (!hdr) break;
@@ -251,15 +267,15 @@ static void process_sysex_packet(struct midi_src *src, MIDIPacket *packet)
             hdr->dwFlags &= ~MHDR_INQUEUE;
             hdr->dwFlags |= MHDR_DONE;
             set_in_notify(&notify, src, src->wDevID, MIM_LONGDATA, (UINT_PTR)hdr, current_time);
-            notify_post(&notify);
+            notify_post(midi, &notify);
             src->state &= ~2;
         }
     }
 
-    midi_in_lock(FALSE);
+    midi_in_lock(midi, FALSE);
 }
 
-static void process_small_packet(struct midi_src *src, MIDIPacket *packet)
+static void process_small_packet(struct midi_process *midi, struct midi_src *src, MIDIPacket *packet)
 {
     UINT current_time = get_time_ms() - src->startTime, data;
     struct notify_context notify;
@@ -286,44 +302,111 @@ static void process_small_packet(struct midi_src *src, MIDIPacket *packet)
             break;
         }
         set_in_notify(&notify, src, src->wDevID, MIM_DATA, data, current_time);
-        notify_post(&notify);
+        notify_post(midi, &notify);
     }
 }
 
 static void midi_in_read_proc(const MIDIPacketList *pktlist, void *refCon, void *connRefCon)
 {
+    struct midi_process *midi = refCon;
     MIDIPacket *packet = (MIDIPacket *)pktlist->packet;
     WORD dev_id = *(WORD *)connRefCon;
     struct midi_src *src;
     unsigned int i;
 
-    if (dev_id >= num_srcs) return;
-    src = srcs + dev_id;
+    if (dev_id >= midi->num_srcs) return;
+    src = midi->srcs + dev_id;
     if (src->state < 1) /* input not started */
         return;
 
     for (i = 0; i < pktlist->numPackets; ++i)
     {
         if (packet->data[0] == 0xf0 || src->state & 2)
-            process_sysex_packet(src, packet);
+            process_sysex_packet(midi, src, packet);
         else
-            process_small_packet(src, packet);
+            process_small_packet(midi, src, packet);
 
         packet = MIDIPacketNext(packet);
     }
 }
 
+int midi_init_process(struct audio_process *process)
+{
+    struct midi_process *midi;
+
+    if (!(midi = calloc(1, sizeof(*midi)))) return 0;
+    pthread_mutex_init(&midi->midi_in_mutex, NULL);
+    pthread_mutex_init(&midi->notify_mutex, NULL);
+    pthread_cond_init(&midi->notify_cond, NULL);
+    process->midi = midi;
+    return 1;
+}
+
+int midi_reap_process(struct audio_process *process, enum unix_process_reap step)
+{
+    struct midi_process *midi = process->midi;
+    UINT i;
+
+    if (step == UNIX_PROCESS_REAP_STOP)
+    {
+        /* the notify_wait thread leaves */
+        if (!unix_mutex_trylock(&midi->notify_mutex)) return 0;
+        midi->notify_quit = TRUE;
+        pthread_cond_signal(&midi->notify_cond);
+        unix_mutex_unlock(&midi->notify_mutex);
+        return 1;
+    }
+
+    /* the queued buffers of the inputs are memory of the process */
+    if (!unix_mutex_trylock(&midi->midi_in_mutex)) return 0;
+    midi->ended = TRUE;
+    unix_mutex_unlock(&midi->midi_in_mutex);
+    if (step == UNIX_PROCESS_REAP_ENDED) return 1;
+
+    if (midi->midi_client) MIDIClientDispose(midi->midi_client);
+    for (i = 0; i < midi->num_dests; i++)
+    {
+        if (!midi->dests[i].graph) continue;
+        AUGraphStop(midi->dests[i].graph);
+        DisposeAUGraph(midi->dests[i].graph);
+    }
+    free(midi->srcs);
+    free(midi->dests);
+    pthread_mutex_destroy(&midi->midi_in_mutex);
+    pthread_mutex_destroy(&midi->notify_mutex);
+    pthread_cond_destroy(&midi->notify_cond);
+    free(midi);
+    return 1;
+}
+
+/* from here on, for the threads of a process */
+#define midi_client (get_midi_process()->midi_client)
+#define midi_out_port (get_midi_process()->midi_out_port)
+#define midi_in_port (get_midi_process()->midi_in_port)
+#define num_dests (get_midi_process()->num_dests)
+#define num_srcs (get_midi_process()->num_srcs)
+#define dests (get_midi_process()->dests)
+#define srcs (get_midi_process()->srcs)
+
 NTSTATUS unix_midi_init(void *args)
 {
     CFStringRef name = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("wineMIDIClient.%d"), getpid());
     struct midi_init_params *params = args;
+    struct midi_process *midi;
+    UINT i, dest_count, src_count;
     OSStatus sc;
-    UINT i;
 
-    pthread_mutex_lock(&notify_mutex);
-    notify_quit = FALSE;
-    notify_read = notify_write = notify_buffer;
-    pthread_mutex_unlock(&notify_mutex);
+    if (!get_audio_process())
+    {
+        CFRelease(name);
+        *params->err = DRV_FAILURE;
+        return STATUS_SUCCESS;
+    }
+    midi = get_midi_process();
+    unix_mutex_lock(&midi->notify_mutex);
+    midi->notify_quit = FALSE;
+    midi->notify_read = midi->notify_write = midi->notify_buffer;
+    unix_mutex_unlock(&midi->notify_mutex);
 
     sc = MIDIClientCreate(name, NULL /* FIXME use notify proc */, NULL, &midi_client);
     CFRelease(name);
@@ -334,18 +417,21 @@ NTSTATUS unix_midi_init(void *args)
         return STATUS_SUCCESS;
     }
 
-    num_dests = MAX_MIDI_SYNTHS + MIDIGetNumberOfDestinations();
-    num_srcs = MIDIGetNumberOfSources();
+    dest_count = MAX_MIDI_SYNTHS + MIDIGetNumberOfDestinations();
+    src_count = MIDIGetNumberOfSources();
 
-    TRACE("num_dests %d num_srcs %d\n", num_dests, num_srcs);
+    TRACE("num_dests %d num_srcs %d\n", dest_count, src_count);
 
-    dests = calloc(num_dests, sizeof(*dests));
-    srcs = calloc(num_srcs, sizeof(*srcs));
+    /* the end of the process goes by the counts, and may come between any two of these */
+    dests = calloc(dest_count, sizeof(*dests));
+    srcs = calloc(src_count, sizeof(*srcs));
+    num_dests = dest_count;
+    num_srcs = src_count;
 
     if (num_srcs > 0)
     {
         name = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("WineInputPort.%u"), getpid());
-        MIDIInputPortCreate(midi_client, name, midi_in_read_proc, NULL, &midi_in_port);
+        MIDIInputPortCreate(midi_client, name, midi_in_read_proc, midi, &midi_in_port);
         CFRelease(name);
     }
 
@@ -429,13 +515,21 @@ NTSTATUS unix_midi_init(void *args)
 
 NTSTATUS unix_midi_release(void *args)
 {
+    MIDIClientRef client = midi_client;
+    void *old_dests = dests, *old_srcs = srcs;
+
     /* stop the notify_wait thread */
-    notify_post(NULL);
+    notify_post(get_midi_process(), NULL);
 
-    if (midi_client) MIDIClientDispose(midi_client); /* MIDIClientDispose will close all ports */
+    /* the end of the process looks at these too, and may come at any time: what goes is forgotten first */
+    midi_client = 0;
+    if (client) MIDIClientDispose(client); /* MIDIClientDispose will close all ports */
 
-    free(srcs);
-    free(dests);
+    num_dests = num_srcs = 0;
+    dests = NULL;
+    srcs = NULL;
+    free(old_srcs);
+    free(old_dests);
 
     return STATUS_SUCCESS;
 }
@@ -1019,13 +1113,13 @@ static UINT midi_in_add_buffer(WORD dev_id, MIDIHDR *hdr, UINT hdr_size)
     hdr->dwBytesRecorded = 0;
     hdr->lpNext = NULL;
 
-    midi_in_lock(TRUE);
+    midi_in_lock(get_midi_process(), TRUE);
 
     next = &srcs[dev_id].lpQueueHdr;
     while (*next) next = &(*next)->lpNext;
     *next = hdr;
 
-    midi_in_lock(FALSE);
+    midi_in_lock(get_midi_process(), FALSE);
 
     return MMSYSERR_NOERROR;
 }
@@ -1128,7 +1222,7 @@ static UINT midi_in_reset(WORD dev_id, struct notify_context *notify)
     }
     src = srcs + dev_id;
 
-    midi_in_lock(TRUE);
+    midi_in_lock(get_midi_process(), TRUE);
 
     if (src->lpQueueHdr)
     {
@@ -1140,7 +1234,7 @@ static UINT midi_in_reset(WORD dev_id, struct notify_context *notify)
         if (src->lpQueueHdr) err = ERROR_RETRY; /* ask the client to call again */
     }
 
-    midi_in_lock(FALSE);
+    midi_in_lock(get_midi_process(), FALSE);
 
     return err;
 }
@@ -1255,16 +1349,17 @@ NTSTATUS unix_midi_in_message(void *args)
 NTSTATUS unix_midi_notify_wait(void *args)
 {
     struct midi_notify_wait_params *params = args;
+    struct midi_process *midi = get_midi_process();
 
-    pthread_mutex_lock(&notify_mutex);
+    unix_mutex_lock(&midi->notify_mutex);
 
-    while (!notify_quit && notify_buffer_empty())
-        pthread_cond_wait(&notify_cond, &notify_mutex);
+    while (!midi->notify_quit && notify_buffer_empty(midi))
+        pthread_cond_wait(&midi->notify_cond, &midi->notify_mutex);
 
-    *params->quit = notify_quit;
-    if (!notify_quit) notify_buffer_remove(params->notify);
+    *params->quit = midi->notify_quit;
+    if (!midi->notify_quit) notify_buffer_remove(midi, params->notify);
 
-    pthread_mutex_unlock(&notify_mutex);
+    unix_mutex_unlock(&midi->notify_mutex);
 
     return STATUS_SUCCESS;
 }

@@ -5,6 +5,7 @@
  * Copyright 1993, 1994, 1995 Alexandre Julliard
  * Modifications and additions: Copyright 1998 Huw Davies
  *					  1999 Alex Korobka
+ * Changed for Paneport on 2026-12-22: frees the objects of a Windows process that has ended.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -107,12 +108,14 @@ WINE_DEFAULT_DEBUG_CHANNEL(region);
 
 
 static BOOL REGION_DeleteObject( HGDIOBJ handle );
+static void REGION_FreeObject( struct gdi_obj_header *obj );
 
 static const struct gdi_obj_funcs region_funcs =
 {
     NULL,                 /* pGetObjectW */
     NULL,                 /* pUnrealizeObject */
-    REGION_DeleteObject   /* pDeleteObject */
+    REGION_DeleteObject,  /* pDeleteObject */
+    REGION_FreeObject     /* pFreeObject */
 };
 
 /* Check if two RECTs overlap. */
@@ -482,6 +485,15 @@ static BOOL REGION_DeleteObject( HGDIOBJ handle )
     if (!rgn) return FALSE;
     free_region( rgn );
     return TRUE;
+}
+
+
+/***********************************************************************
+ *           REGION_FreeObject
+ */
+static void REGION_FreeObject( struct gdi_obj_header *obj )
+{
+    free_region( CONTAINING_RECORD( obj, WINEREGION, obj ));
 }
 
 

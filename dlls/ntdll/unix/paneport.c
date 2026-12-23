@@ -32,9 +32,9 @@
  * Windows process as a group of threads. Nothing forks or execs, and no thread sends another a
  * signal. The host loads this library, finds the entry points of include/wine/paneport.h with
  * dlsym, and passes the table of its paneport/wine_bridge.h, through which Wine reaches the
- * host. This file holds those entry points, the start of a process on a thread of its own, the
- * boot step that takes the place of wineboot's process, and the thread control that takes the
- * place of the wineserver's SIGUSR1 and SIGQUIT.
+ * host. This file holds the entry points of a session, the boot step that takes the place of
+ * wineboot's process, and the thread control that takes the place of the wineserver's SIGUSR1 and
+ * SIGQUIT. unix_process.c has those of a process: its record, its start and its end.
  */
 
 #if 0
@@ -79,34 +79,17 @@
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
 BOOL paneport_mode = FALSE;
-int paneport_server_socket = -1;
+BOOL paneport_check_locks = FALSE;  /* PANEPORT_CHECK_LOCKS, a test mode */
 unsigned int paneport_umask = 022;  /* read once, before the server thread starts */
 
 static const pp_wine_bridge_t *bridge;
 static pthread_mutex_t paneport_mutex = PTHREAD_MUTEX_INITIALIZER;
 static BOOL session_started;
-static BOOL process_launched;
 static void *server_library;
+static wine_paneport_server_run_t server_lib_run;
 static wine_paneport_server_connect_t server_lib_connect;
 static wine_paneport_server_stop_t server_lib_stop;
 static wine_paneport_server_terminate_t server_lib_terminate;
-
-static uint64_t process_handle;          /* the host's handle of the session's process */
-static unsigned int process_id;          /* its Windows id, once it started */
-static LONG process_state;               /* its WINE_PANEPORT_PROCESS_ state, or 0 */
-static DWORD process_exit_code;          /* its exit code, once it ended */
-static int std_fds[3] = { -1, -1, -1 };  /* its standard handles until they are wrapped */
-static char *program_path;               /* its program, as a Windows path */
-static char *working_path;               /* the folder that it starts in, as a Windows path with a
-                                          * final backslash, or NULL for the program's folder */
-
-/* The drive letter that the launch maps to the program's folder. */
-#define PANEPORT_PROGRAM_DRIVE 'd'
-
-/* The stack size of a process's first thread. The stack carries only the process's start-up
- * code: signal_start_thread then switches to the kernel stack in the thread's data. 8 MiB, the
- * size of a main thread's stack, gives that code the room that it has upstream on Linux. */
-#define PANEPORT_FIRST_STACK_SIZE (8 * 1024 * 1024)
 
 
 /***********************************************************************
@@ -114,8 +97,7 @@ static char *working_path;               /* the folder that it starts in, as a W
  *
  * Hands a line to the host's log. Never in a signal handler.
  */
-static void paneport_log( int level, const char *format, ... ) __attribute__((format(printf,2,3)));
-static void paneport_log( int level, const char *format, ... )
+void paneport_log( int level, const char *format, ... )
 {
     char buffer[1024];  /* longer than the 512 bytes at which the host cuts a line, which the pool's counter line can pass */
     va_list args;
@@ -206,22 +188,26 @@ void paneport_code_range_log( size_t size, unsigned int threads, const struct wi
  * delivers its log line. The thread stops being a guest thread first, so that the dispatcher
  * does not hand the abort to Wine's own handler, which would make it an exception of the guest.
  *
- * When the JIT code pool had a call refused, the text ends with a short note that names the
- * newest one, since the crash record keeps only the end of the last line that was logged as an
- * error, and the pool's own line comes before this one. The note goes before the line's end:
- * the host's log splits at the end of a line, and a note after it would be a line of its own,
- * and the record's text. The loader's text ends with one.
+ * The text ends with a short note that names the thread's process by its number, and when the JIT
+ * code pool had a call refused, with one that names the newest of these, since the crash record
+ * keeps only the end of the last line that was logged as an error, and the pool's own line comes
+ * before this one. The notes go before the line's end: the host's log splits at the end of a
+ * line, and a note after it would be a line of its own, and the record's text. The loader's text
+ * ends with one.
  */
 void paneport_fatal( const char *text )
 {
-    char failure[48], line[1100];
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+    char process[24] = "", failure[48], line[1100];
     size_t length = strlen( text ), tail;
 
+    if (data && data->process->pid)
+        snprintf( process, sizeof(process), "; process %04x", (int)data->process->pid );
     virtual_get_jit_pool_failure( failure, sizeof(failure) );
-    if (failure[0])
+    if (process[0] || failure[0])
     {
         for (tail = length; tail && text[tail - 1] == '\n'; tail--) /* nothing */;
-        snprintf( line, sizeof(line), "%.*s%s%s", (int)tail, text, failure, text + tail );
+        snprintf( line, sizeof(line), "%.*s%s%s%s", (int)tail, text, process, failure, text + tail );
         text = line;
     }
     fprintf( stderr, "wine: %s\n", text );
@@ -594,21 +580,41 @@ static void log_jit_pool(void)
 
 
 /***********************************************************************
- *           server_process_ended
+ *           paneport_check_lock_depth
  *
- * The server's report that a process ended, on the server's thread.
+ * In the test mode that PANEPORT_CHECK_LOCKS turns on: tells of a system call that starts or ends
+ * while the thread holds more locks of the Unix libraries than the callback in which its guest code
+ * runs, if any. A lock at the start is left over from a Unix call or a signal handler.
  */
-static void server_process_ended( unsigned int id, unsigned int exit_code )
+void paneport_check_lock_depth( const char *when, const char *name, unsigned int id )
 {
-    if (!process_launched || (process_id && id != process_id)) return;
+    struct thread_data *data = get_thread_data();
+    int held = data->lock_depth - data->guest_lock_depth;
+
+    if (!held) return;
+    data->lock_depth = data->guest_lock_depth;  /* each is told once */
+    paneport_log( PP_WINE_LOG_ERROR, "lock check: thread %04x holds %d locks too many at the %s of %s (%04x)",
+                  (unsigned int)data->tid, held, when, name ? name : "a system call", id );
+}
+
+
+/***********************************************************************
+ *           paneport_log_counters
+ *
+ * Hands the session's counters to the host's log, once no thread of a process that ended is left
+ * and before its memory goes. The counters are the session's, so the last lines count for every
+ * process.
+ */
+void paneport_log_counters(void)
+{
+    LONG timeouts = ReadAcquire( &paneport_boundary_timeouts );
+
     log_jit_pool();
     log_memory_tier();
-    if (ReadAcquire( &paneport_boundary_timeouts ))
-        paneport_log( PP_WINE_LOG_WARNING, "thread control: %d interruptions stayed pending, since the thread never reached its user boundary",
-                      (int)ReadAcquire( &paneport_boundary_timeouts ) );
-    process_exit_code = exit_code;
-    InterlockedExchange( &process_state, WINE_PANEPORT_PROCESS_EXITED );
-    bridge->process_exited( process_handle, exit_code );
+    paneport_log_refusals();
+    if (timeouts)
+        paneport_log( PP_WINE_LOG_WARNING, "thread control: %d interruptions stayed pending, since the "
+                      "thread never reached its user boundary", (int)timeouts );
 }
 
 
@@ -631,6 +637,9 @@ static void server_process_ended( unsigned int id, unsigned int exit_code )
 
 #define PANEPORT_MAX_THREADS 4096
 
+/* the rounds in which the server's interruption waits for a thread to reach its user boundary */
+#define PANEPORT_BOUNDARY_ROUNDS 20
+
 struct paneport_thread
 {
     LONG               used;     /* the slot belongs to a thread */
@@ -643,6 +652,7 @@ struct paneport_thread
     LONG               pending;  /* PANEPORT_IRQ_ bits */
     LONG               injected; /* the trampoline is on its way */
     LONG               deferred; /* a SIGUSR2 waits in the kernel for the thread to unblock it */
+    LONG               killed;   /* the server ended the thread; the pending bit goes, this stays */
     LONG               slowpath; /* syscall_dispatcher_return_slowpath waits for its frame */
     ULONG64            pc;      /* the state at which the thread was stopped */
     ULONG64            sp;
@@ -652,6 +662,10 @@ struct paneport_thread
 };
 
 static struct paneport_thread paneport_threads[PANEPORT_MAX_THREADS];
+
+/* Held to interrupt a thread, which the server's thread and the reaper do. No thread of a program
+ * takes it, so whoever holds it is never suspended. */
+static pthread_mutex_t interrupt_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 
 /***********************************************************************
@@ -678,6 +692,7 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
         thread->pending = 0;
         thread->injected = 0;
         thread->deferred = 0;
+        thread->killed = 0;
         thread->slowpath = 0;
         thread->area = NULL;
         thread->entry_fault = 0;
@@ -878,9 +893,6 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
 }
 
 
-/* the rounds in which paneport_interrupt_thread waits for a thread to reach its user boundary */
-#define PANEPORT_BOUNDARY_ROUNDS 20
-
 /***********************************************************************
  *           wait_for_user_boundary
  *
@@ -918,7 +930,8 @@ static BOOL wait_for_user_boundary( unsigned int tid )
 /***********************************************************************
  *           paneport_interrupt_thread
  *
- * The server's interruption of a thread, on the server's thread. It never waits for the
+ * The server's interruption of a thread, on the server's thread, or the reaper's of a thread that
+ * has not left its ended process. The caller holds interrupt_mutex. It never waits for the
  * thread's code, allocates nothing and takes no lock while the thread is suspended; it waits
  * only for the kernel to bring the thread to its user boundary.
  *
@@ -930,22 +943,30 @@ static BOOL wait_for_user_boundary( unsigned int tid )
  * the kernel: the kernel writes that call's result or restart into the trampoline's state, as
  * the trampoline expects.
  *
- * That abort need not end the wait: Apple's select goes on through it, for one, and a thread that was
- * on its way into a wait may enter it only afterwards. The thread then waits on with the
- * trampoline's state in place, so each later interruption aborts the call again until the
+ * Some waits go on through a safe abort, which reports success all the same: on macOS 27 those of
+ * select, pause, flock and accept, and of a read from a pipe or a socket. The thread then waits on
+ * with the trampoline's state in place, so each later interruption aborts the call again until the
  * trampoline has saved the registers. It writes no state a second time: the thread's own registers
- * stand in the trampoline's state now, and where the thread was stopped is noted already.
+ * stand in the trampoline's state now, and where the thread was stopped is noted already. For the
+ * same reason a wait of ours that may last is one that the safe abort ends, such as the poll in
+ * wait_select_reply and the futex_wait in NtDelayExecution.
  *
- * Two cases stay open. A wait that is interruptible but not abort-safe still reports
- * TH_STATE_WAITING, and its own event, such as another thread's signal of a condition, a timer
- * or a message, can end the call between the read and the write: the write then puts the
- * registers from before the call back, and the call's result is lost without a message. A fault
- * whose delivery waits for a task exception port's reply, as under a debugger, can have that
- * reply come in the same span: the kernel then delivers the fault signal, the write undoes that,
- * and paneport_interrupt_entry ends the app with its message. Neither case comes up on CI.
+ * thread_abort ends those waits too, and the call fails with EINTR. The caller asks for it, with
+ * hard, for a thread that has been ended and has not left: the SIGQUIT that upstream sends to such a
+ * thread cuts any call as well. A thread that lives on never gets it, because the code that made the
+ * call, such as a system library, may not expect it to fail.
+ *
+ * Two cases stay open. A wait that goes on through the safe abort still reports TH_STATE_WAITING,
+ * and its own event, such as data to read or the end of a select's time, can end the call between
+ * the read and the write: the write then puts the registers from before the call back, and the
+ * call's result is lost without a message. A fault whose delivery waits for a task exception port's
+ * reply, as under a debugger, can have that reply come in the same span: the kernel then delivers
+ * the fault signal, the write undoes that, and paneport_interrupt_entry ends the app with its
+ * message. Neither case comes up on CI.
  */
-static int paneport_interrupt_thread( unsigned int tid, int sig )
+static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds, BOOL hard )
 {
+    kern_return_t (*abort_call)( thread_act_t ) = hard ? thread_abort : thread_abort_safely;
     struct paneport_thread *thread;
     arm_thread_state64_t state;
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
@@ -964,6 +985,7 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
         return 0;
     }
     InterlockedOr( &thread->pending, bit );
+    if (sig == SIGQUIT) WriteRelease( &thread->killed, 1 );
     if (!thread->injected)
     {
         /* A thread that does not reach its boundary gets its CPU back for a moment and is
@@ -973,12 +995,13 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
          * interruption or from syscall_dispatcher_return_slowpath, takes it. */
         for (round = 0; ; round++)
         {
-            /* an abort-safe wait ends now, before the read */
-            thread_abort_safely( tid );
+            /* a wait that the abort ends does so now, before the read */
+            abort_call( tid );
             if (wait_for_user_boundary( tid )) break;
             thread_resume( tid );
-            if (round + 1 == PANEPORT_BOUNDARY_ROUNDS)
+            if (round + 1 == rounds)
             {
+                if (rounds < PANEPORT_BOUNDARY_ROUNDS) return 1;  /* the caller comes back later */
                 InterlockedIncrement( &paneport_boundary_timeouts );
                 paneport_log( PP_WINE_LOG_WARNING, "thread control: thread %04x never reached its user "
                               "boundary, and its interruption stays pending", tid );
@@ -1003,10 +1026,10 @@ static int paneport_interrupt_thread( unsigned int tid, int sig )
         thread->entry_fault = 0;
         thread->injected = 1;
         /* a thread that still waits in the kernel leaves its wait now, for the trampoline */
-        thread_abort_safely( tid );
+        abort_call( tid );
     }
     /* the trampoline has not saved the registers yet: the thread may still wait in the kernel */
-    else if (!thread->area) thread_abort_safely( tid );
+    else if (!thread->area) abort_call( tid );
     thread_resume( tid );
     return 1;
 
@@ -1072,7 +1095,7 @@ void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULO
 
 #else
 
-static int paneport_interrupt_thread( unsigned int tid, int sig )
+static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds, BOOL hard )
 {
     return 0;
 }
@@ -1087,6 +1110,65 @@ void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULO
 }
 
 #endif
+
+
+/***********************************************************************
+ *           server_interrupt_thread
+ *
+ * The server's interrupt_thread (wine/server_paneport.h).
+ */
+static int server_interrupt_thread( unsigned int tid, int sig )
+{
+    /* the server repeats a SIGUSR1 until the thread has answered it, and does other things meanwhile */
+    const unsigned int rounds = sig == SIGUSR1 ? 1 : PANEPORT_BOUNDARY_ROUNDS;
+    int ret;
+
+    pthread_mutex_lock( &interrupt_mutex );
+    ret = paneport_interrupt_thread( tid, sig, rounds, FALSE );
+    pthread_mutex_unlock( &interrupt_mutex );
+    return ret;
+}
+
+
+/***********************************************************************
+ *           paneport_interrupt_again
+ *
+ * Interrupts once more a thread that the server has ended and that has not left: its first
+ * interruption may have stayed pending, or have come where the thread could not be told from one
+ * that runs a call, or in a wait that goes on through a safe abort. This one cuts whatever the thread
+ * waits for. Unless its whole process has ended, only a thread that was told so has. On the reaper's
+ * thread; the caller keeps the thread from leaving meanwhile.
+ */
+void paneport_interrupt_again( struct thread_data *data, BOOL ended )
+{
+#ifdef __APPLE__
+    struct paneport_thread *thread = data->paneport;
+    LONG tid;
+
+    if (!thread || !(tid = ReadAcquire( &thread->tid ))) return;
+    if (!ended && !ReadAcquire( &thread->killed )) return;
+    pthread_mutex_lock( &interrupt_mutex );
+    paneport_interrupt_thread( tid, SIGQUIT, 1, TRUE );
+    pthread_mutex_unlock( &interrupt_mutex );
+#else
+    if (data->pthread_id && (ended || data->killed)) pthread_kill( data->pthread_id, SIGQUIT );
+#endif
+}
+
+
+/***********************************************************************
+ *           paneport_take_kill
+ *
+ * Whether the server has ended the calling thread, which then gets its own marks for it.
+ */
+BOOL paneport_take_kill( struct thread_data *data )
+{
+    struct paneport_thread *thread = data->paneport;
+
+    if (!thread || !ReadNoFence( &thread->killed )) return FALSE;
+    mark_thread_killed( data );
+    return TRUE;
+}
 
 
 /***********************************************************************
@@ -1218,58 +1300,6 @@ int paneport_set_guest_fault_handler( pp_guest_fault_handler_t handler )
 
 
 /***********************************************************************
- *           paneport_get_std_fds
- *
- * The descriptors of the process's standard handles, which get_initial_console wraps.
- */
-void paneport_get_std_fds( int fds[3] )
-{
-    memcpy( fds, std_fds, sizeof(std_fds) );
-}
-
-
-/***********************************************************************
- *           paneport_close_std_fds
- *
- * Closes the launch's copies once the server holds its own.
- */
-void paneport_close_std_fds(void)
-{
-    unsigned int i;
-
-    for (i = 0; i < 3; i++)
-    {
-        if (std_fds[i] != -1) close( std_fds[i] );
-        std_fds[i] = -1;
-    }
-}
-
-
-/***********************************************************************
- *           paneport_initial_directory
- *
- * The process's first current folder, as an NT path with a final backslash: the one that the
- * launch names, or its program's folder, as a launcher would choose it.
- */
-WCHAR *paneport_initial_directory(void)
-{
-    const char *end, *path = working_path ? working_path : program_path;
-    WCHAR *ret;
-    size_t len;
-    DWORD count;
-
-    if (!path || !(end = strrchr( path, '\\' ))) return NULL;
-    len = end - path + 1;
-    if (!(ret = malloc( (len + 5) * sizeof(WCHAR) ))) return NULL;
-    ascii_to_unicode( ret, "\\??\\", 4 );
-    /* a character of more than one byte gives one WCHAR, or two, but never more than its bytes */
-    count = ntdll_umbstowcs( path, len, ret + 4, len );
-    ret[count + 4] = 0;
-    return ret;
-}
-
-
-/***********************************************************************
  *           get_host_priority
  *
  * The base priority that the system gives the calling thread, or -1. The class that a thread reads
@@ -1331,18 +1361,14 @@ void paneport_set_thread_class( int base_priority )
 
 
 /***********************************************************************
- *           paneport_process_started
+ *           paneport_log_first_thread
  *
- * On the process's first thread, once the server knows the process and before its PE side
- * runs.
+ * Says in the host's log which priority the system gives the first thread of a process.
  */
-void paneport_process_started(void)
+void paneport_log_first_thread(void)
 {
     paneport_log( PP_WINE_LOG_INFO, "thread priority: the first guest thread starts at host priority %d",
                   get_host_priority() );
-    process_id = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
-    InterlockedCompareExchange( &process_state, WINE_PANEPORT_PROCESS_RUNNING, WINE_PANEPORT_PROCESS_STARTING );
-    bridge->process_started( process_handle );
 }
 
 
@@ -2089,13 +2115,13 @@ static void create_computer_name( WCHAR name[MAX_COMPUTERNAME_LENGTH + 1] )
 
 
 /***********************************************************************
- *           paneport_boot
+ *           boot
  *
  * Takes the place of run_wineboot for the first process of a session: the prefix comes from a
  * template that wineboot made, and the steps of a boot that are not saved in it run here, in
  * the process, without wineboot's process or the services it starts.
  */
-void paneport_boot(void)
+static int boot(void)
 {
     static const char eventA[] = "\\KernelObjects\\__wineboot_event";
     WCHAR eventW[ARRAY_SIZE(eventA)], computer[MAX_COMPUTERNAME_LENGTH + 1];
@@ -2115,183 +2141,22 @@ void paneport_boot(void)
     init_unicode_string( &name, eventW );
     InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, 0, NULL );
     if (!NtCreateEvent( &event, EVENT_ALL_ACCESS, &attr, NotificationEvent, TRUE ))
-        NtSetEvent( event, NULL );  /* the handle stays open for the session */
+        NtSetEvent( event, NULL );  /* the handle stays open for the process */
+    /* the server did not answer a thread that has been ended: the next process boots */
+    return !is_thread_killed( get_thread_data() );
 }
 
 
 /***********************************************************************
- *           process_main
+ *           paneport_boot
  *
- * The body of a process's first thread.
+ * Runs the boot step on the first process that needs it, while the others wait for it.
  */
-static void *process_main( void *arg )
+void paneport_boot(void)
 {
-    char **argv = arg;
-    int argc = 0;
+    static struct unix_once boot_once = UNIX_ONCE_INIT;
 
-    while (argv[argc]) argc++;
-    paneport_start_process( argc, argv );
-    return NULL;
-}
-
-
-/***********************************************************************
- *           duplicate_std_fd
- */
-static int duplicate_std_fd( int fd, int flags )
-{
-    if (fd < 0) return open( "/dev/null", flags | O_CLOEXEC );
-    return fcntl( fd, F_DUPFD_CLOEXEC, 3 );
-}
-
-
-/***********************************************************************
- *           make_program_path
- *
- * The program as a Windows path: on the launch's own drive when it names a folder.
- */
-static char *make_program_path( const struct wine_paneport_launch *launch )
-{
-    char *ret, *p, link[] = "dosdevices/?:";
-    int config_fd;
-
-    if (!launch->program_folder) return strdup( launch->program );
-
-    link[11] = PANEPORT_PROGRAM_DRIVE;
-    if ((config_fd = open( config_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return NULL;
-    unlinkat( config_fd, link, 0 );
-    if (symlinkat( launch->program_folder, config_fd, link ) == -1)
-    {
-        close( config_fd );
-        return NULL;
-    }
-    close( config_fd );
-    if (!(ret = malloc( strlen( launch->program ) + 4 ))) return NULL;
-    sprintf( ret, "%c:\\%s", PANEPORT_PROGRAM_DRIVE - 'a' + 'A', launch->program );
-    for (p = ret; *p; p++) if (*p == '/') *p = '\\';
-    return ret;
-}
-
-
-/***********************************************************************
- *           get_working_folder
- *
- * The folder of a launch that the program starts in, or NULL when the launch names none or comes
- * from a host that does not know the member.
- */
-static const char *get_working_folder( const struct wine_paneport_launch *launch )
-{
-    if (launch->struct_size < sizeof(*launch)) return NULL;
-    return launch->working_folder;
-}
-
-
-/***********************************************************************
- *           count_wchars
- *
- * The WCHARs that the first bytes of a text of UTF-8 take: one for each character, two for one of
- * four bytes, and one for each byte that belongs to no character, which the conversion replaces.
- */
-static size_t count_wchars( const char *text, size_t size )
-{
-    const unsigned char *p = (const unsigned char *)text, *end = p + size;
-    size_t count = 0, len, i;
-
-    while (p < end)
-    {
-        if (*p < 0xc2 || *p > 0xf4) len = 1;
-        else len = *p < 0xe0 ? 2 : *p < 0xf0 ? 3 : 4;
-        for (i = 1; i < len; i++) if (p + i >= end || (p[i] & 0xc0) != 0x80) len = 1;
-        /* longer forms than needed, surrogates, and what lies past U+10FFFF */
-        if (len > 1 && ((p[0] == 0xe0 && p[1] < 0xa0) || (p[0] == 0xed && p[1] > 0x9f) ||
-                        (p[0] == 0xf0 && p[1] < 0x90) || (p[0] == 0xf4 && p[1] > 0x8f)))
-            len = 1;
-        count += len == 4 ? 2 : 1;
-        p += len;
-    }
-    return count;
-}
-
-
-/***********************************************************************
- *           check_working_folder
- *
- * Whether a program can start in the folder: it lies below the drive of the launch, by names that
- * Windows takes as they are, and it fits into the current folder of Windows, MAX_PATH WCHARs with
- * the drive, the final backslash and the final null.
- */
-static BOOL check_working_folder( const char *folder )
-{
-    const char *p, *name = folder;
-
-    if (!strcmp( folder, "." )) return TRUE;
-    for (p = folder; ; p++)
-    {
-        if (!*p || *p == '/' || *p == '\\')
-        {
-            /* Windows drops a dot and a space at the end of a name, so "." and ".." are none */
-            if (p == name || p[-1] == '.' || p[-1] == ' ') return FALSE;
-            if (!*p) break;
-            name = p + 1;
-        }
-        else if ((unsigned char)*p < 0x20 || strchr( "<>:\"|?*", *p )) return FALSE;
-    }
-    return count_wchars( folder, p - folder ) <= MAX_PATH - 5;
-}
-
-
-/***********************************************************************
- *           check_own_folder
- *
- * Whether the folder that holds the program fits into the current folder of Windows too. Without
- * a folder of the launch the program names its drive itself.
- */
-static BOOL check_own_folder( const struct wine_paneport_launch *launch )
-{
-    const char *p, *end = launch->program;
-
-    for (p = launch->program; *p; p++) if (*p == '/' || *p == '\\') end = p;
-    return count_wchars( launch->program, end - launch->program ) <=
-           MAX_PATH - (launch->program_folder ? 5 : 2);
-}
-
-
-/***********************************************************************
- *           make_working_path
- *
- * The folder that the program starts in as a Windows path with a final backslash.
- */
-static char *make_working_path( const char *folder )
-{
-    char *ret, *p;
-
-    if (!(ret = malloc( strlen( folder ) + 5 ))) return NULL;
-    sprintf( ret, "%c:\\", PANEPORT_PROGRAM_DRIVE - 'a' + 'A' );
-    if (!strcmp( folder, "." )) return ret;
-    strcat( ret, folder );
-    strcat( ret, "\\" );
-    for (p = ret; *p; p++) if (*p == '/') *p = '\\';
-    return ret;
-}
-
-
-/***********************************************************************
- *           make_argv
- */
-static char **make_argv( const char *program, const char *arguments )
-{
-    const char *arg;
-    char **argv;
-    int count = 2, i = 0;
-
-    if (arguments) for (arg = arguments; *arg; arg += strlen( arg ) + 1) count++;
-    if (!(argv = calloc( count + 1, sizeof(*argv) ))) return NULL;
-    argv[i++] = strdup( wineloader );
-    argv[i++] = strdup( program );
-    if (arguments) for (arg = arguments; *arg; arg += strlen( arg ) + 1) argv[i++] = strdup( arg );
-    argv[i] = NULL;
-    for (i = 0; i < count; i++) if (!argv[i]) return NULL;
-    return argv;
+    unix_once( &boot_once, boot );
 }
 
 
@@ -2340,6 +2205,49 @@ DECLSPEC_EXPORT const pp_wine_bridge_t *__wine_paneport_get_bridge(void)
 
 
 /***********************************************************************
+ *           paneport_connect_server
+ *
+ * Hands the server its end of a launched process's socket pair, with the number under which it
+ * reports the process's end and with what the process is to the session. Every process that it
+ * takes, it reports once.
+ */
+BOOL paneport_connect_server( int fd, unsigned int client, unsigned int role )
+{
+    return !server_lib_connect( fd, client, role );
+}
+
+
+/***********************************************************************
+ *           paneport_terminate_process
+ */
+BOOL paneport_terminate_process( unsigned int client, unsigned int exit_code )
+{
+    return !server_lib_terminate( client, exit_code );
+}
+
+
+/***********************************************************************
+ *           paneport_has_server
+ */
+BOOL paneport_has_server(void)
+{
+    return !!server_lib_terminate;
+}
+
+
+/***********************************************************************
+ *           server_main
+ *
+ * The body of the server's thread.
+ */
+static void server_main( void *unused )
+{
+    server_lib_run( NULL );
+    paneport_server_ended();
+}
+
+
+/***********************************************************************
  *           __wine_paneport_session_start
  */
 DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *host_bridge,
@@ -2347,8 +2255,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
 {
     struct wine_paneport_server_args args;
     wine_paneport_server_init_t server_init;
-    wine_paneport_server_run_t server_run;
-    char *library, *nls_dir;
+    char *library, *nls_dir, *check_locks;
     int config_fd, server_fd;
     int32_t ret;
 
@@ -2361,16 +2268,19 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         !session->prefix_folder || session->prefix_folder[0] != '/')
         return PP_WINE_E_INVALID_ARGUMENT;
 
-    pthread_mutex_lock( &paneport_mutex );
+    unix_mutex_lock( &paneport_mutex );
     if (session_started)
     {
-        pthread_mutex_unlock( &paneport_mutex );
+        unix_mutex_unlock( &paneport_mutex );
         return PP_WINE_E_BUSY;
     }
     session_started = TRUE;
     bridge = host_bridge;
     paneport_mode = TRUE;
-    pthread_mutex_unlock( &paneport_mutex );
+    unix_mutex_unlock( &paneport_mutex );
+    init_thread_data_key();
+    paneport_check_locks = (check_locks = getenv( "PANEPORT_CHECK_LOCKS" )) && !strcmp( check_locks, "1" );
+    if (paneport_check_locks) paneport_log( PP_WINE_LOG_INFO, "the locks are checked at each system call" );
 
 #ifdef __aarch64__
     if (!check_tsd())
@@ -2389,6 +2299,12 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
     {
         paneport_log( PP_WINE_LOG_ERROR, "the session's environment could not be set" );
         return PP_WINE_E_OUT_OF_MEMORY;
+    }
+    if (!paneport_set_program_lists( session )) return PP_WINE_E_OUT_OF_MEMORY;
+    if (!paneport_set_shares( session ))
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "the session names an unknown share of the JIT pool" );
+        return PP_WINE_E_INVALID_ARGUMENT;
     }
     if (!paneport_init_paths( session ))
     {
@@ -2423,16 +2339,15 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         return PP_WINE_E_IO;
     }
     server_init = dlsym( server_library, WINE_PANEPORT_SERVER_INIT );
-    server_run = dlsym( server_library, WINE_PANEPORT_SERVER_RUN );
-    if (!server_init || !server_run ||
+    if (!server_init ||
+        !(server_lib_run = dlsym( server_library, WINE_PANEPORT_SERVER_RUN )) ||
+        !(server_lib_stop = dlsym( server_library, WINE_PANEPORT_SERVER_STOP )) ||
         !(server_lib_connect = dlsym( server_library, WINE_PANEPORT_SERVER_CONNECT )) ||
         !(server_lib_terminate = dlsym( server_library, WINE_PANEPORT_SERVER_TERMINATE )))
     {
         paneport_log( PP_WINE_LOG_ERROR, "the wineserver library lacks an entry point" );
         return PP_WINE_E_IO;
     }
-    server_lib_stop = dlsym( server_library, WINE_PANEPORT_SERVER_STOP );
-    if (!server_lib_stop) return PP_WINE_E_IO;
 
     nls_dir = paneport_nls_dir();
     memset( &args, 0, sizeof(args) );
@@ -2441,9 +2356,10 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
     args.server_dir_fd    = server_fd;
     args.nls_dir          = nls_dir;
     args.debug_level      = 0;
-    args.interrupt_thread = paneport_interrupt_thread;
+    args.sign_off_ms      = WINE_PANEPORT_SIGN_OFF_MS;
+    args.interrupt_thread = server_interrupt_thread;
     args.log              = server_log;
-    args.process_ended    = server_process_ended;
+    args.process_ended    = paneport_process_ended;
     ret = server_init( &args ) ? PP_WINE_E_SYSTEM : PP_WINE_OK;
     free( nls_dir );
     if (ret)
@@ -2451,7 +2367,13 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_start( const pp_wine_bridge_t *h
         paneport_log( PP_WINE_LOG_ERROR, "the wineserver could not be set up" );
         return ret;
     }
-    return bridge->start_thread( "wine.server", server_run, NULL );
+    if ((ret = bridge->start_thread( "wine.server", server_main, NULL ))) return ret;
+    if ((ret = paneport_start_reaper()))
+    {
+        paneport_log( PP_WINE_LOG_ERROR, "the thread that ends processes could not be made" );
+        server_lib_stop();
+    }
+    return ret;
 }
 
 
@@ -2462,114 +2384,5 @@ DECLSPEC_EXPORT int32_t __wine_paneport_session_stop(void)
 {
     if (!server_lib_stop) return PP_WINE_E_INVALID_ARGUMENT;
     server_lib_stop();
-    return PP_WINE_OK;
-}
-
-
-/***********************************************************************
- *           __wine_paneport_process_launch
- */
-DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_paneport_launch *launch )
-{
-    pthread_attr_t attr;
-    pthread_t thread;
-    char **argv;
-    const char *folder;
-    int sockets[2];
-
-    if (!launch || launch->struct_size < WINE_PANEPORT_LAUNCH_SIZE_V5 ||
-        !launch->program || !launch->program[0] ||
-        (launch->program_folder && launch->program_folder[0] != '/'))
-        return PP_WINE_E_INVALID_ARGUMENT;
-    folder = get_working_folder( launch );
-    if (folder ? !launch->program_folder || !check_working_folder( folder ) : !check_own_folder( launch ))
-        return PP_WINE_E_INVALID_ARGUMENT;
-
-    pthread_mutex_lock( &paneport_mutex );
-    if (!server_lib_connect || process_launched)
-    {
-        pthread_mutex_unlock( &paneport_mutex );
-        return server_lib_connect ? PP_WINE_E_UNSUPPORTED : PP_WINE_E_SYSTEM;
-    }
-    process_launched = TRUE;
-    process_handle = launch->process;
-    pthread_mutex_unlock( &paneport_mutex );
-
-    if ((std_fds[0] = duplicate_std_fd( launch->stdin_fd, O_RDONLY )) == -1 ||
-        (std_fds[1] = duplicate_std_fd( launch->stdout_fd, O_WRONLY )) == -1 ||
-        (std_fds[2] = duplicate_std_fd( launch->stderr_fd, O_WRONLY )) == -1 ||
-        !(program_path = make_program_path( launch )) ||
-        (folder && !(working_path = make_working_path( folder ))) ||
-        !(argv = make_argv( program_path, launch->arguments )))
-    {
-        paneport_log( PP_WINE_LOG_ERROR, "the launch could not be prepared (%s)", strerror( errno ));
-        paneport_close_std_fds();
-        return PP_WINE_E_OUT_OF_MEMORY;
-    }
-
-    if (socketpair( AF_UNIX, SOCK_STREAM, 0, sockets ) == -1)
-    {
-        paneport_close_std_fds();
-        return PP_WINE_E_SYSTEM;
-    }
-    fcntl( sockets[0], F_SETFD, FD_CLOEXEC );
-    fcntl( sockets[1], F_SETFD, FD_CLOEXEC );
-    if (server_lib_connect( sockets[1] ))
-    {
-        close( sockets[0] );
-        close( sockets[1] );
-        paneport_close_std_fds();
-        paneport_log( PP_WINE_LOG_ERROR, "the wineserver has ended" );
-        return PP_WINE_E_SYSTEM;
-    }
-    paneport_server_socket = sockets[0];
-    /* the server reports the process's end from now on; a stop may already have reported it */
-    InterlockedCompareExchange( &process_state, WINE_PANEPORT_PROCESS_STARTING, 0 );
-
-    /* nothing joins the thread: it ends through pthread_exit when the process ends */
-    pthread_attr_init( &attr );
-    pthread_attr_setstacksize( &attr, PANEPORT_FIRST_STACK_SIZE );
-    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
-    if (pthread_create( &thread, &attr, process_main, argv ))
-    {
-        pthread_attr_destroy( &attr );
-        /* the host waits for its pipes to close, and the server for the client to hang up */
-        paneport_server_socket = -1;
-        close( sockets[0] );
-        paneport_close_std_fds();
-        paneport_log( PP_WINE_LOG_ERROR, "the process's thread could not be created" );
-        return PP_WINE_E_SYSTEM;
-    }
-    pthread_attr_destroy( &attr );
-    return PP_WINE_OK;
-}
-
-
-/***********************************************************************
- *           __wine_paneport_process_terminate
- */
-DECLSPEC_EXPORT int32_t __wine_paneport_process_terminate( uint64_t process, uint32_t exit_code )
-{
-    if (!server_lib_terminate || !process_launched || process != process_handle)
-        return PP_WINE_E_INVALID_ARGUMENT;
-    return server_lib_terminate( process_id, exit_code ) ? PP_WINE_E_SYSTEM : PP_WINE_OK;
-}
-
-
-/***********************************************************************
- *           __wine_paneport_process_query
- *
- * Reads the state that the reports of the bridge set, without a lock, since the host may hold
- * one of its own: process_handle is set before the state, and the exit code before _EXITED.
- */
-DECLSPEC_EXPORT int32_t __wine_paneport_process_query( uint64_t process,
-                                                       struct wine_paneport_process_state *state )
-{
-    LONG current = InterlockedCompareExchange( &process_state, 0, 0 );
-
-    if (!state || state->struct_size < sizeof(*state)) return PP_WINE_E_INVALID_ARGUMENT;
-    if (!current || process != process_handle) return PP_WINE_E_INVALID_ARGUMENT;
-    state->state = current;
-    state->exit_code = current == WINE_PANEPORT_PROCESS_EXITED ? process_exit_code : 0;
     return PP_WINE_OK;
 }
