@@ -2044,12 +2044,12 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_launch( const struct wine_panepo
 
 
 /***********************************************************************
- *           find_launched_process
+ *           find_process_slot
  *
- * The slot of a process that the host launched. The caller reads the slot and then checks the
- * handle again.
+ * The slot of the process that has this handle of the host's, whether the host launched it or
+ * another process started it. The caller reads the slot and then checks the handle again.
  */
-static struct process_slot *find_launched_process( ULONG64 handle )
+static struct process_slot *find_process_slot( ULONG64 handle )
 {
     struct process_slot *slot;
 
@@ -2111,7 +2111,7 @@ static BOOL end_unstarted_process( struct process_slot *slot, ULONG64 handle, un
  */
 DECLSPEC_EXPORT int32_t __wine_paneport_process_terminate( uint64_t process, uint32_t exit_code )
 {
-    struct process_slot *slot = find_launched_process( process );
+    struct process_slot *slot = find_process_slot( process );
     unsigned int client;
 
     if (!slot) return PP_WINE_E_INVALID_ARGUMENT;
@@ -2136,7 +2136,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_query( uint64_t process,
     LONG current, exit_code;
 
     if (!state || state->struct_size < sizeof(*state)) return PP_WINE_E_INVALID_ARGUMENT;
-    if (!(slot = find_launched_process( process ))) return PP_WINE_E_INVALID_ARGUMENT;
+    if (!(slot = find_process_slot( process ))) return PP_WINE_E_INVALID_ARGUMENT;
     current = ReadAcquire( &slot->state );
     exit_code = ReadAcquire( &slot->exit_code );
     if (!current || ReadAcquire64( &slot->handle ) != process) return PP_WINE_E_INVALID_ARGUMENT;

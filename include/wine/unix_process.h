@@ -110,9 +110,12 @@ extern unix_process_reap_t __wine_unix_process_reap;
 
 
 /* The locks of the Unix libraries. Several Windows processes share them in single-process mode, so
- * no thread may end while it holds one: ntdll counts the locks that a thread holds, and ends or
- * suspends the thread only where it holds none. A Unix library takes every lock through these
- * functions, a mutex of one process too. A thread that is no Windows thread is not counted.
+ * no thread may end while it holds one: ntdll counts the locks that a thread holds, and ends the
+ * thread only where it holds none. A Unix library takes every lock through these functions, a mutex
+ * of one process too. A thread that is no Windows thread is not counted.
+ *
+ * A suspension does not look at the locks. A thread that is suspended with one keeps it until it is
+ * resumed, and threads of other processes that need the lock wait as long.
  *
  * ntdll also keeps which locks they are: when a system call crashes with one, for instance on a bad
  * pointer of the program, the call goes back to the program and ntdll gives the lock back for it. */

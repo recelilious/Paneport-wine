@@ -6593,8 +6593,8 @@ struct thread_data *virtual_alloc_thread_data(void)
 /***********************************************************************
  *           free_process_memory
  *
- * Free a block of private memory of a process, which may be another than the caller's. The address
- * may come from memory that the process can write. virtual_mutex must be held by caller.
+ * Free a block of private memory of a process. The address may come from memory that the process can
+ * write, so it frees no view of another one. virtual_mutex must be held by caller.
  */
 static void free_process_memory( struct ntdll_process *process, void *base )
 {
@@ -6607,6 +6607,10 @@ static void free_process_memory( struct ntdll_process *process, void *base )
 
 /***********************************************************************
  *           virtual_free_thread_data
+ *
+ * Free the stacks, the TEB and the data of a thread that has ended or never ran, on another thread
+ * of its process. In single-process mode those of a thread that was killed stay until its process's
+ * memory goes (see join_threads).
  */
 void virtual_free_thread_data( struct thread_data *data )
 {
@@ -6623,7 +6627,7 @@ void virtual_free_thread_data( struct thread_data *data )
 #ifdef __aarch64__
     if (teb->ChpeV2CpuAreaInfo) free_process_memory( process, teb->ChpeV2CpuAreaInfo );
 #endif
-    /* an address of the thread's process, whatever the caller's is */
+    /* a 32-bit address, which counts from the start of the process's window */
     if ((wow_teb = get_wow_teb( teb )) && wow_teb->DeallocationStack)
         free_process_memory( process, (char *)process->wow_base + wow_teb->DeallocationStack );
 
