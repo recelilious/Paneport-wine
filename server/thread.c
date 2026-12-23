@@ -647,8 +647,6 @@ static void cleanup_thread( struct thread *thread )
     }
     clear_apc_queue( &thread->system_apc );
     clear_apc_queue( &thread->user_apc );
-    if (thread->process && thread->process->running_threads <= 1)  /* no other thread will run these */
-        clear_apc_queue( &thread->process->system_apc );
     free( thread->req_data );
     free( thread->reply_data );
     if (thread->request_fd) release_object( thread->request_fd );
@@ -1047,6 +1045,12 @@ static void set_context_registers( struct thread *thread, const struct context_d
     signal_sync( ctx->sync );
 }
 
+/* check if there is a system apc that the thread should run */
+static int has_system_apc( struct thread *thread )
+{
+    return !list_empty( &thread->system_apc ) || !list_empty( &thread->process->system_apc );
+}
+
 /* interrupt a thread of single-process mode, which takes no signal. A signal stays pending until the
  * thread takes it, but what this mode has in its place can come before the thread enters a wait in the
  * kernel, which then goes on. So it is repeated until the thread has answered. */
@@ -1076,7 +1080,7 @@ static int interrupt_paneport_thread( struct thread *thread )
         if (regs[0].machine != native_machine ||
             (regs[1].machine && regs[1].machine != thread->process->machine)) break;
         set_context_registers( thread, &regs[0], regs[1].machine ? &regs[1] : NULL, IN_CALL_COOKIE );
-        if (list_empty( &thread->system_apc )) return ret;
+        if (!has_system_apc( thread )) return ret;
         break;
     }
     /* the call may have waited 100 ms for the thread, and others need the server before the next */
@@ -1302,12 +1306,6 @@ static int wait_on_handles( const union select_op *select_op, unsigned int count
 
     while (i > 0) release_object( objects[--i] );
     return ret;
-}
-
-/* check if there is a system apc that the thread should run */
-static int has_system_apc( struct thread *thread )
-{
-    return !list_empty( &thread->system_apc ) || !list_empty( &thread->process->system_apc );
 }
 
 /* check if the thread waiting condition is satisfied */
@@ -1820,6 +1818,7 @@ void kill_thread( struct thread *thread, int violent_death )
     cleanup_thread( thread );
     release_unix_tid( thread );
     remove_process_thread( thread->process, thread );
+    if (!thread->process->running_threads) clear_apc_queue( &thread->process->system_apc );
     release_object( thread );
 }
 
