@@ -5,7 +5,7 @@
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the server socket from the launch, makes each thread one that thread control can interrupt, skips the task port and the host's main thread, reports the start, and closes a process's descriptors at its end.
  * Changed for Paneport on 2026-11-30: builds for iOS, which has no bootstrap server to send the task port to.
  * Changed for Paneport on 2026-12-22: keeps the connection to the server and the cache of descriptors in the record of the process, which the reaper closes at the process's end in single-process mode, and sets the signals of the server's calls and the machine once.
- * Changed for Paneport on 2026-12-23: fails only the call when no descriptor is free for one that the server sends, and waits for the server in single-process mode in a call that thread control can end.
+ * Changed for Paneport on 2026-12-23: fails only the call when no descriptor is free for one that the server sends, and in single-process mode waits for the server in a call that thread control can end, and lets a thread that holds a lock go on until it gives that back when a reply went to a bad pointer.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -281,7 +281,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         }
     }
 
-    if (errno == EPIPE) return server_ended_thread( 0 );
+    if (errno == EPIPE || request_fd == -1) return server_ended_thread( 0 );
     if (errno == EFAULT) return STATUS_ACCESS_VIOLATION;
     server_protocol_perror( "write" );
 }
@@ -311,6 +311,28 @@ static BOOL skip_reply_data( int reply_fd, size_t size )
 
 
 /***********************************************************************
+ *           lose_server
+ *
+ * A reply went to a bad pointer of the program, and nobody can tell any more where the next one
+ * starts, so the calling thread has to end. One that holds a lock in single-process mode does so when
+ * it gives that back. It closes its request pipe, for which the server ends it, and until then its
+ * requests fail like those of any ended thread.
+ */
+static unsigned int lose_server(void)
+{
+    struct thread_data *data = get_thread_data();
+
+    fprintf( stderr, "wine client error:%x: read: %s\n", GetCurrentThreadId(), strerror( EFAULT ) );
+    if (paneport_mode && data->lock_depth)
+    {
+        close( data->request_fd );
+        data->request_fd = -1;
+    }
+    return server_ended_thread( 1 );
+}
+
+
+/***********************************************************************
  *           read_reply_data
  *
  * Read data from the reply buffer; helper for wait_reply.
@@ -330,7 +352,7 @@ static unsigned int read_reply_data( int reply_fd, void *buffer, size_t size )
         if (!ret) break;
         if (errno == EINTR) continue;
         if (errno == EPIPE) break;
-        if (errno == EFAULT && skip_reply_data( reply_fd, size )) return STATUS_ACCESS_VIOLATION;
+        if (errno == EFAULT) return skip_reply_data( reply_fd, size ) ? STATUS_ACCESS_VIOLATION : lose_server();
         server_protocol_perror("read");
     }
     /* the server closed the connection; time to die... */
