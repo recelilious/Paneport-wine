@@ -4,7 +4,7 @@
  * Copyright 1996-1998 Marcus Meissner
  * Copyright 2018, 2020 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: keeps the execute flags, the error mode and the process cookie in the record of the process, and wakes the reaper when a process ends itself.
- * Changed for Paneport on 2026-12-22 and 2026-12-23: starts a child as threads of the one Unix process in single-process mode, when the session's rules let it run.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: starts a child as threads of the one Unix process in single-process mode, when the session's rules let it run, and counts the memory of a process there by its own views.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
