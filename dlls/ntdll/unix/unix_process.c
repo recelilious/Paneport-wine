@@ -2095,7 +2095,7 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_query( uint64_t process,
 #ifdef ProcessPaneportHarnessCall
 
 /* What a program of Paneport's test harness asks of ProcessPaneportHarnessCall, and what it learns.
- * The programs have a copy of this structure (tests/win32/programs/proc_states.c there). */
+ * The programs have a copy of this structure (tests/win32/checks/thread_places.h there). */
 struct harness_call
 {
     ULONG         flags;         /* HARNESS_ below, done in their order */
