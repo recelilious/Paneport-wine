@@ -10,6 +10,7 @@
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
+ * Changed for Paneport on 2026-12-23: says in the host's log when the JIT code pool hands out a range for generated code.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3090,6 +3091,26 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
 
 
 /***********************************************************************
+ *           log_jit_pool_range
+ *
+ * Say in the host's log that the pool handed out a range for generated code: the translator's
+ * dispatcher, its first code buffer, and then a new buffer each time one is full, for which it
+ * translates again what still runs. The counters of the pool come only when a program ends, so
+ * they say nothing of one that crashed or that the user closed. The threads are those of the
+ * process that asked, and the live ranges and bytes those of the whole session.
+ * virtual_mutex must be held by caller.
+ */
+static void log_jit_pool_range( size_t size )
+{
+    struct thread_data *data;
+    unsigned int threads = 0;
+
+    LIST_FOR_EACH_ENTRY( data, &teb_list, struct thread_data, entry ) threads++;
+    paneport_code_range_log( size, threads, &jit_pool_stats );
+}
+
+
+/***********************************************************************
  *           map_jit_pool_view
  *
  * Create a view for generated ARM64EC code in the host's JIT code pool.
@@ -3119,6 +3140,7 @@ static NTSTATUS map_jit_pool_view( struct file_view **view_ret, size_t size, uns
     }
     (*view_ret)->protect |= VPROT_JIT;
     TRACE( "got JIT code pool mem %p-%p\n", ptr, (char *)ptr + size );
+    log_jit_pool_range( size );
     return STATUS_SUCCESS;
 }
 

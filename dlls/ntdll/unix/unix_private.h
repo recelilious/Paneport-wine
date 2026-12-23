@@ -13,6 +13,7 @@
  * Changed for Paneport on 2026-12-21: declares the lookup cache of lookup_cache.c, and moves MAX_DIR_ENTRY_LEN here from file.c.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch, and paneport_set_thread_class.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_paneport_take_steam_token.
+ * Changed for Paneport on 2026-12-23: declares paneport_code_range_log.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -425,6 +426,7 @@ struct wine_address_space_stats
 
 extern BOOL virtual_set_jit_pool( const struct wine_jit_pool_region *regions, unsigned int count );
 extern void virtual_get_jit_pool_stats( struct wine_jit_pool_stats *stats );
+extern void paneport_code_range_log( size_t size, unsigned int threads, const struct wine_jit_pool_stats *stats );
 extern void virtual_get_jit_pool_failure( char *buffer, size_t size );
 extern BOOL virtual_reserve_session_addresses( ULONG64 limit, ULONG64 budget, const ULONG64 *ranges,
                                                unsigned int count );
