@@ -4,7 +4,7 @@
  * Copyright 1996-1998 Marcus Meissner
  * Copyright 2018, 2020 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: keeps the execute flags, the error mode and the process cookie in the record of the process, and wakes the reaper when a process ends itself.
- * Changed for Paneport on 2026-12-22 and 2026-12-23: starts a child as threads of the one Unix process in single-process mode, when the session's rules let it run, and counts the memory of a process there by its own views.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: starts a child as threads of the one Unix process in single-process mode, when the session's rules let it run, counts the memory of a process there by its own views, and attaches no debugger there.
  * Changed for Paneport on 2026-12-23: hands the class of the test harness to unix_process.c, in every build but those for iOS.
  *
  * This library is free software; you can redistribute it and/or
@@ -773,7 +773,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     TRACE( "%s image %s cmdline %s parent %p machine %x\n", debugstr_us( &path ),
            debugstr_us( &params->ImagePathName ), debugstr_us( &params->CommandLine ), parent, machine );
 
-    /* a debugger would stop threads of the host's process */
+    /* a debugger stops the threads of a process, which can hold locks that all processes share there */
     if (paneport_mode && debug) return STATUS_NOT_SUPPORTED;
 
     /* only a Unix process has a current folder of its own */
@@ -2088,6 +2088,8 @@ NTSTATUS WINAPI NtGetNextProcess( HANDLE process, ACCESS_MASK access, ULONG attr
 NTSTATUS WINAPI NtDebugActiveProcess( HANDLE process, HANDLE debug )
 {
     unsigned int ret;
+
+    if (paneport_mode) return STATUS_NOT_SUPPORTED;  /* as for a new process */
 
     SERVER_START_REQ( debug_process )
     {
