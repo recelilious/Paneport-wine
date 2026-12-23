@@ -1,6 +1,7 @@
 /*  DirectInput HID Joystick device
  *
  * Copyright 2021 Rémi Bernon for CodeWeavers
+ * Changed for Paneport on 2026-12-23: shares two functions with joystick_bridge.c.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1411,7 +1412,7 @@ static LONG scale_value( ULONG value, struct object_properties *properties )
     return phy_min + MulDiv( tmp - log_min, phy_max - phy_min, log_max - log_min );
 }
 
-static LONG scale_axis_value( ULONG value, struct object_properties *properties )
+LONG scale_axis_value( ULONG value, struct object_properties *properties )
 {
     LONG tmp = sign_extend( value, properties ), log_ctr, log_min, log_max, phy_ctr, phy_min, phy_max;
     ULONG bit_max = (1 << properties->bit_size) - 1;
@@ -1626,7 +1627,7 @@ static const struct dinput_device_vtbl hid_joystick_vtbl =
     hid_joystick_enum_created_effect_objects,
 };
 
-static DWORD device_type_for_version( DWORD type, DWORD version )
+DWORD device_type_for_version( DWORD type, DWORD version )
 {
     if (version >= 0x0800) return type;
 

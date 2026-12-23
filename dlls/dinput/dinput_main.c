@@ -5,6 +5,7 @@
  * Copyright 2000-2002 TransGaming Technologies Inc.
  * Copyright 2007 Vitaliy Margolen
  * Changed for Paneport on 2026-12-23: carries Wine's commit 9e6034969eaa by Connor McAdams, which lets no other messages in while a device is acquired.
+ * Changed for Paneport on 2026-12-23: a device can be lost on the thread of the game.
  *
  *
  * This library is free software; you can redistribute it and/or
@@ -393,9 +394,7 @@ static DWORD WINAPI dinput_thread_proc( void *params )
         {
             if ((device = state.devices[ret]) && FAILED( device->vtbl->read( &device->IDirectInputDevice8W_iface ) ))
             {
-                EnterCriticalSection( &dinput_hook_crit );
-                dinput_device_internal_unacquire( &device->IDirectInputDevice8W_iface, STATUS_UNPLUGGED );
-                LeaveCriticalSection( &dinput_hook_crit );
+                dinput_hooks_lose_device( &device->IDirectInputDevice8W_iface );
 
                 state.events[ret] = state.events[--state.events_count];
                 state.devices[ret] = state.devices[state.events_count];
@@ -472,6 +471,22 @@ void dinput_hooks_unacquire_device( IDirectInputDevice8W *iface )
     SendMessageTimeoutW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0, SMTO_BLOCK, INFINITE, NULL );
 }
 
+/* Unacquires a device that this thread, the game's or the worker, found unplugged. Another thread may
+ * have found it first, or just have acquired it again and not listed it yet: then it is not in the
+ * list, and the next look finds the same. The worker is not told, since the game does not expect
+ * messages to run while it reads a device: it keeps its reference until the next refresh. */
+void dinput_hooks_lose_device( IDirectInputDevice8W *iface )
+{
+    struct dinput_device *impl = impl_from_IDirectInputDevice8W( iface ), *device;
+    BOOL found = FALSE;
+
+    EnterCriticalSection( &dinput_hook_crit );
+    LIST_FOR_EACH_ENTRY( device, &acquired_device_list, struct dinput_device, entry )
+        if ((found = device == impl)) break;
+    if (found) dinput_device_internal_unacquire( iface, STATUS_UNPLUGGED );
+    LeaveCriticalSection( &dinput_hook_crit );
+}
+
 void input_thread_add_user(void)
 {
     /* we cannot start the input thread here because some games create dinput objects from their DllMain, and
@@ -484,6 +499,10 @@ void input_thread_add_user(void)
 
 void input_thread_remove_user(void)
 {
+    /* The worker may still have a lost device, and may be about to take the lock for it. It has to be
+     * done with it before the lock is held for the stop, as it is for a device that was unacquired. */
+    if (dinput_thread) SendMessageTimeoutW( di_em_win, INPUT_THREAD_NOTIFY, NOTIFY_REFRESH_DEVICES, 0, SMTO_BLOCK, INFINITE, NULL );
+
     EnterCriticalSection( &dinput_hook_crit );
     if (!--input_thread_user_count && dinput_thread)
     {
