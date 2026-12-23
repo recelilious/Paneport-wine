@@ -5,7 +5,7 @@
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the server socket from the launch, makes each thread one that thread control can interrupt, skips the task port and the host's main thread, reports the start, and closes a process's descriptors at its end.
  * Changed for Paneport on 2026-11-30: builds for iOS, which has no bootstrap server to send the task port to.
  * Changed for Paneport on 2026-12-22: keeps the connection to the server and the cache of descriptors in the record of the process, which the reaper closes at the process's end in single-process mode, and sets the signals of the server's calls and the machine once.
- * Changed for Paneport on 2026-12-23: fails only the call when no descriptor is free for one that the server sends, and in single-process mode waits for the server in a call that thread control can end, and lets a thread that holds a lock go on until it gives that back when a reply went to a bad pointer.
+ * Changed for Paneport on 2026-12-23: fails only the call when no descriptor is free for one that the server sends, and in single-process mode waits for the server in a call that thread control can end, sends no large request whose data cannot be read, and lets a thread that holds a lock go on until it gives that back when a reply went to a bad pointer.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -32,6 +32,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #ifdef HAVE_LWP_H
 #include <lwp.h>
@@ -248,6 +249,16 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         data_size_t to_write = sizeof(req->u.req) + req->u.req.request_header.request_size;
         struct iovec vec[__SERVER_MAX_DATA+1];
         unsigned int i, j;
+
+        /* A large request goes into the pipe in parts. If the program gave a pointer that is good for the
+         * first part only, the server would wait for the rest, and the thread for its next reply, perhaps
+         * with a lock that the other processes of single-process mode need. */
+        if (paneport_mode && to_write > PIPE_BUF)
+        {
+            for (i = 0; i < req->data_count; i++)
+                if (!virtual_check_buffer_for_read( req->data[i].ptr, req->data[i].size ))
+                    return STATUS_ACCESS_VIOLATION;
+        }
 
         vec[0].iov_base = (void *)&req->u.req;
         vec[0].iov_len = sizeof(req->u.req);
