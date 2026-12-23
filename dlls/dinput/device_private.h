@@ -1,6 +1,7 @@
 /*
  * Copyright 2000 Lionel Ulmer
  * Copyright 2000-2001 TransGaming Technologies Inc.
+ * Changed for Paneport on 2026-12-23: declares what joystick_bridge.c takes from joystick_hid.c.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -138,5 +139,9 @@ extern BOOL device_instance_is_disabled( const WCHAR *instance, BOOL *override )
 extern void queue_event( IDirectInputDevice8W *iface, int index, DWORD data, DWORD time, DWORD seq );
 
 extern const GUID dinput_pidvid_guid;
+
+/* joystick_hid.c */
+extern LONG scale_axis_value( ULONG value, struct object_properties *properties );
+extern DWORD device_type_for_version( DWORD type, DWORD version );
 
 #endif /* __WINE_DLLS_DINPUT_DINPUTDEVICE_PRIVATE_H */

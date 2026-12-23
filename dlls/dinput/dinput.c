@@ -3,6 +3,7 @@
  * Copyright 1998,1999 Lionel Ulmer
  * Copyright 2000-2002 TransGaming Technologies Inc.
  * Copyright 2007 Vitaliy Margolen
+ * Changed for Paneport on 2026-12-23: takes the joysticks from the host's bridge when there is one.
  *
  *
  * This library is free software; you can redistribute it and/or
@@ -264,6 +265,19 @@ static HRESULT WINAPI dinput7_FindDevice( IDirectInput7W *iface, const GUID *gui
     return DI_OK;
 }
 
+/* A session has either the gamepads of Paneport's bridge or HID devices. */
+static HRESULT joystick_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out )
+{
+    HRESULT hr;
+
+    if (bridge_joystick_is_present()) return bridge_joystick_create_device( dinput, guid, out );
+
+    hr = hid_joystick_create_device( dinput, guid, out );
+    if (hr == DIERR_DEVICENOTREG && SUCCEEDED(hr = hid_joystick_refresh_devices()))
+        hr = hid_joystick_create_device( dinput, guid, out );
+    return hr;
+}
+
 static HRESULT WINAPI dinput7_CreateDeviceEx( IDirectInput7W *iface, const GUID *guid,
                                               REFIID iid, void **out, IUnknown *outer )
 {
@@ -288,12 +302,7 @@ static HRESULT WINAPI dinput7_CreateDeviceEx( IDirectInput7W *iface, const GUID 
              IsEqualGUID( &GUID_SysMouseEm, guid ) ||
              IsEqualGUID( &GUID_SysMouseEm2, guid ))
         hr = mouse_create_device( impl, guid, &device );
-    else
-    {
-        hr = hid_joystick_create_device( impl, guid, &device );
-        if (hr == DIERR_DEVICENOTREG && SUCCEEDED(hr = hid_joystick_refresh_devices()))
-            hr = hid_joystick_create_device( impl, guid, &device );
-    }
+    else hr = joystick_create_device( impl, guid, &device );
 
     if (FAILED(hr)) return hr;
 
@@ -383,10 +392,13 @@ static HRESULT WINAPI dinput8_EnumDevices( IDirectInput8W *iface, DWORD type, LP
 
     if (device_class == DI8DEVCLASS_ALL || device_class == DI8DEVCLASS_GAMECTRL)
     {
-        hr = hid_joystick_refresh_devices();
+        BOOL bridge = bridge_joystick_is_present();
+
+        hr = bridge ? DI_OK : hid_joystick_refresh_devices();
         while (SUCCEEDED(hr))
         {
-            hr = hid_joystick_enum_device( type, flags, &instance, impl->dwVersion, i++ );
+            if (bridge) hr = bridge_joystick_enum_device( type, flags, &instance, impl->dwVersion, i++ );
+            else hr = hid_joystick_enum_device( type, flags, &instance, impl->dwVersion, i++ );
             if (hr == DI_OK && try_enum_device( device_type, callback, &instance, context, flags ) == DIENUM_STOP)
                 return DI_OK;
         }

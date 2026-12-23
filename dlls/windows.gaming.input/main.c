@@ -1,6 +1,7 @@
 /* WinRT Windows.Gaming.Input implementation
  *
  * Copyright 2021 Rémi Bernon for CodeWeavers
+ * Changed for Paneport on 2026-12-23: starts the source of the host's gamepads instead of the HID devices when there is a bridge.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -146,6 +147,9 @@ static BOOL WINAPI start_monitor_thread( INIT_ONCE *once, void *param, void **co
 {
     HANDLE thread, start_event;
 
+    /* Paneport's sessions have no HID devices and no plug and play service to register with */
+    if (bridge_is_present()) return bridge_start_monitor();
+
     start_event = CreateEventA( NULL, FALSE, FALSE, NULL );
     if (!start_event) ERR( "Failed to create start event, error %lu\n", GetLastError() );
 
@@ -174,6 +178,7 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING class_str, IActivationFactory **
 
     TRACE( "class %s, factory %p.\n", debugstr_w(buffer), factory );
 
+    bridge_pin_module();
     InitOnceExecuteOnce( &init_once, start_monitor_thread, NULL, NULL );
 
     *factory = NULL;

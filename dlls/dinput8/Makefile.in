@@ -1,6 +1,7 @@
+# Changed for Paneport on 2026-12-23: builds joystick_bridge.c and imports win32u.
 MODULE    = dinput8.dll
 IMPORTLIB = dinput8
-IMPORTS   = dinput8 cfgmgr32 dxguid uuid comctl32 ole32 user32 advapi32 hid
+IMPORTS   = dinput8 cfgmgr32 dxguid uuid comctl32 ole32 user32 win32u advapi32 hid
 EXTRADEFS = -DDIRECTINPUT_VERSION=0x0800
 PARENTSRC = ../dinput
 
@@ -16,6 +17,7 @@ SOURCES = \
 	dinput.rc \
 	dinput8.idl \
 	dinput_main.c \
+	joystick_bridge.c \
 	joystick_hid.c \
 	keyboard.c \
 	mouse.c

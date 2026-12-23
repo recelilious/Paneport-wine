@@ -1,5 +1,6 @@
 /*
  * Copyright 2012 Hans Leidekker for CodeWeavers
+ * Changed for Paneport on 2026-12-23: Win32_PnPEntity names the gamepads of the host's bridge.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -40,6 +41,7 @@
 #include "winspool.h"
 #include "ntddstor.h"
 #include "setupapi.h"
+#include "cfgmgr32.h"
 #include "devguid.h"
 
 #include "wine/debug.h"
@@ -3592,7 +3594,11 @@ static struct record_pnpentity *get_pnp_entities( UINT *count )
     DWORD nb_allocated = 16, i = 0, idx_enum = 0, idx_class = 0, idx_product = 0;
     HKEY key_enum, key_class, key_product, key_instance;
     struct record_pnpentity *ret, *tmp;
+    ULONG len;
     LONG res;
+
+    /* cfgmgr32 brings the entries of the gamepads of Paneport's host up to date before it reads the key */
+    CM_Get_Device_ID_List_SizeW( &len, NULL, CM_GETIDLIST_FILTER_NONE );
 
     if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Enum", 0, KEY_ENUMERATE_SUB_KEYS, &key_enum ))
         return NULL;
@@ -3615,7 +3621,7 @@ static struct record_pnpentity *get_pnp_entities( UINT *count )
                         if (!RegOpenKeyExW( key_product, instance, 0, KEY_READ, &key_instance ))
                         {
                             ret[i].caption = get_reg_value( key_instance, L"DeviceDesc" );
-                            ret[i].class_guid = wcslwr( get_reg_value( key_instance, L"ClassGUID" ) );
+                            if ((ret[i].class_guid = get_reg_value( key_instance, L"ClassGUID" ))) wcslwr( (WCHAR *)ret[i].class_guid );
                             ret[i].device_id = wcsupr( build_pnp_device_id( class, product, instance ) );
                             ret[i].manufacturer = L"The Wine Project";
                             ret[i].name = get_reg_value( key_instance, L"DeviceDesc" );

@@ -1,6 +1,7 @@
 /* WinRT Windows.Gaming.Input implementation
  *
  * Copyright 2022 Rémi Bernon for CodeWeavers
+ * Changed for Paneport on 2026-12-23: takes the gamepads of the host's bridge, whose handlers run without the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -463,10 +464,10 @@ static HRESULT controller_create( ICustomGameControllerFactory *factory, IGameCo
     return S_OK;
 }
 
-void manager_on_provider_created( IGameControllerProvider *provider )
+/* Creates the raw controller of a provider and the one of its type. manager_cs must be held. */
+static void create_controllers( IGameControllerProvider *provider )
 {
     IWineGameControllerProvider *wine_provider;
-    struct list *entry, *next, *list;
     struct controller *controller;
     WineGameControllerType type;
     HRESULT hr;
@@ -486,11 +487,6 @@ void manager_on_provider_created( IGameControllerProvider *provider )
     }
     IWineGameControllerProvider_Release( wine_provider );
 
-    EnterCriticalSection( &manager_cs );
-
-    if (list_empty( &controller_list )) list = &controller_list;
-    else list = list_tail( &controller_list );
-
     if (SUCCEEDED(controller_create( controller_factory, provider, &controller )))
         list_add_tail( &controller_list, &controller->entry );
 
@@ -506,26 +502,29 @@ void manager_on_provider_created( IGameControllerProvider *provider )
             list_add_tail( &controller_list, &controller->entry );
         break;
     }
+}
 
-    LIST_FOR_EACH_SAFE( entry, next, list )
+/* Calls the game's handlers, as notify_removed does. The caller holds manager_cs or is the only
+ * thread that changes the list. */
+static void notify_added( IGameControllerProvider *provider )
+{
+    struct controller *controller, *next;
+    HRESULT hr;
+
+    LIST_FOR_EACH_ENTRY_SAFE( controller, next, &controller_list, struct controller, entry )
     {
-        controller = LIST_ENTRY( entry, struct controller, entry );
+        if (controller->provider != provider) continue;
         hr = ICustomGameControllerFactory_OnGameControllerAdded( controller->factory,
                                                                  &controller->IGameController_iface );
         if (FAILED(hr)) WARN( "OnGameControllerAdded failed, hr %#lx\n", hr );
-        if (next == &controller_list) break;
     }
-
-    LeaveCriticalSection( &manager_cs );
 }
 
-void manager_on_provider_removed( IGameControllerProvider *provider )
+static void notify_removed( IGameControllerProvider *provider )
 {
-    struct controller *controller, *next;
+    struct controller *controller;
 
     TRACE( "provider %p\n", provider );
-
-    EnterCriticalSection( &manager_cs );
 
     LIST_FOR_EACH_ENTRY( controller, &controller_list, struct controller, entry )
     {
@@ -533,6 +532,12 @@ void manager_on_provider_removed( IGameControllerProvider *provider )
         ICustomGameControllerFactory_OnGameControllerRemoved( controller->factory,
                                                               &controller->IGameController_iface );
     }
+}
+
+/* manager_cs must be held */
+static void remove_controllers( IGameControllerProvider *provider )
+{
+    struct controller *controller, *next;
 
     LIST_FOR_EACH_ENTRY_SAFE( controller, next, &controller_list, struct controller, entry )
     {
@@ -540,6 +545,45 @@ void manager_on_provider_removed( IGameControllerProvider *provider )
         list_remove( &controller->entry );
         IGameController_Release( &controller->IGameController_iface );
     }
+}
 
+void manager_on_provider_created( IGameControllerProvider *provider )
+{
+    EnterCriticalSection( &manager_cs );
+    create_controllers( provider );
+    notify_added( provider );
+    LeaveCriticalSection( &manager_cs );
+}
+
+void manager_on_provider_removed( IGameControllerProvider *provider )
+{
+    EnterCriticalSection( &manager_cs );
+    notify_removed( provider );
+    remove_controllers( provider );
+    LeaveCriticalSection( &manager_cs );
+}
+
+/* The gamepads of Paneport's bridge come from its start and then from one thread, the only one that
+ * changes the list in such a session. The game's handlers run without manager_cs here: a call of
+ * FromGameController takes it, and a handler that waits for a thread of the game that makes such a
+ * call would never return. */
+void manager_create_bridge_pad( IGameControllerProvider *provider )
+{
+    EnterCriticalSection( &manager_cs );
+    create_controllers( provider );
+    LeaveCriticalSection( &manager_cs );
+}
+
+void manager_announce_bridge_pad( IGameControllerProvider *provider )
+{
+    notify_added( provider );
+}
+
+void manager_remove_bridge_pad( IGameControllerProvider *provider )
+{
+    notify_removed( provider );
+
+    EnterCriticalSection( &manager_cs );
+    remove_controllers( provider );
     LeaveCriticalSection( &manager_cs );
 }

@@ -1,6 +1,7 @@
 /* WinRT Windows.Gaming.Input implementation
  *
  * Copyright 2022 Rémi Bernon for CodeWeavers
+ * Changed for Paneport on 2026-12-23: has the functions of the host's gamepads.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -67,8 +68,15 @@ extern HRESULT vector_create( const struct vector_iids *iids, void **out );
 extern void provider_create( const WCHAR *device_path );
 extern void provider_remove( const WCHAR *device_path );
 
+extern BOOL bridge_is_present(void);
+extern void bridge_pin_module(void);
+extern BOOL bridge_start_monitor(void);
+
 extern void manager_on_provider_created( IGameControllerProvider *provider );
 extern void manager_on_provider_removed( IGameControllerProvider *provider );
+extern void manager_create_bridge_pad( IGameControllerProvider *provider );
+extern void manager_announce_bridge_pad( IGameControllerProvider *provider );
+extern void manager_remove_bridge_pad( IGameControllerProvider *provider );
 
 extern HRESULT event_handlers_append( struct list *list, IEventHandler_IInspectable *handler, EventRegistrationToken *token );
 extern HRESULT event_handlers_remove( struct list *list, EventRegistrationToken *token );
