@@ -4056,7 +4056,8 @@ static void open_session_range( const struct pe_image_info *image )
  *
  * Close the range that a process's main image opened, once the process has no view left. Another
  * process's view may lie there, if that asked for its address, and stays until its process ends.
- * A window is given back whole: no other process could have a view there.
+ * A window is given back whole: no other process could have a view there, and the DOS area is
+ * accessible without a view.
  * virtual_mutex must be held by caller.
  */
 static void close_session_ranges( unsigned int owner )
@@ -4071,6 +4072,7 @@ static void close_session_ranges( unsigned int owner )
         if (range->window)
         {
             if (range->mapped) munmap( range->base, range->size );
+            else anon_mmap_fixed( range->base, range->size, PROT_NONE, MAP_NORESERVE );
             set_mem_area_state( range->base, range->size, range->mapped ? AREA_FREE : AREA_RESERVED );
             *range = session_ranges[--session_range_count];
             i--;
