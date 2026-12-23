@@ -11,6 +11,7 @@
  * Changed for Paneport on 2026-12-23: in single-process mode, has a thread that is interrupted in a system call stop at the call's end or before a callback instead of in its middle, and reads the registers of its program from its syscall frame meanwhile.
  * Changed for Paneport on 2026-12-23: marks the spans in which a system call replaces the registers in the syscall frame, and stops an interrupted thread before them.
  * Changed for Paneport on 2026-12-23: saves FPCR and FPSR in a Unix call.
+ * Changed for Paneport on 2026-12-23: has a thread that is interrupted while the emulator is about to bring its registers wait for these.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1689,13 +1690,17 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
  *           suspend_in_emulator
  *
  * Has the emulator stop the calling thread where it knows the registers of the x86-64 program, when the
- * thread runs in the emulator or in a system call of its. Returns FALSE for another thread.
+ * thread runs in the emulator or in a system call of its. A thread that the emulator has been asked to
+ * stop also counts as one until it brings its registers with NtContinue: the emulator clears both flags
+ * some steps before, and has registers of its own then. Returns FALSE for another thread.
  */
 static BOOL suspend_in_emulator( struct thread_data *data )
 {
     CHPE_V2_CPU_AREA_INFO *chpe = data->teb->ChpeV2CpuAreaInfo;
 
-    if (!chpe || !chpe->SuspendDoorbell || (!chpe->InSimulation && !chpe->InSyscallCallback)) return FALSE;
+    if (!chpe || !chpe->SuspendDoorbell) return FALSE;
+    if (!chpe->InSimulation && !chpe->InSyscallCallback && !arm64_thread_data( data )->suspend_pending)
+        return FALSE;
 
     if (server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_COOPERATIVE_SUSPEND,
                        0, NULL, NULL ) == STATUS_THREAD_WAS_SUSPENDED)
