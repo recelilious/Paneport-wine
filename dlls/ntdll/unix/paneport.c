@@ -915,22 +915,30 @@ static BOOL wait_for_user_boundary( unsigned int tid )
  * the kernel: the kernel writes that call's result or restart into the trampoline's state, as
  * the trampoline expects.
  *
- * That abort need not end the wait: Apple's select goes on through it, for one, and a thread that was
- * on its way into a wait may enter it only afterwards. The thread then waits on with the
- * trampoline's state in place, so each later interruption aborts the call again until the
+ * Some waits go on through a safe abort, which reports success all the same: on macOS 27 those of
+ * select, pause, flock and accept, and of a read from a pipe or a socket. The thread then waits on
+ * with the trampoline's state in place, so each later interruption aborts the call again until the
  * trampoline has saved the registers. It writes no state a second time: the thread's own registers
- * stand in the trampoline's state now, and where the thread was stopped is noted already.
+ * stand in the trampoline's state now, and where the thread was stopped is noted already. For the
+ * same reason a wait of ours that may last is one that the safe abort ends, such as the poll in
+ * wait_select_reply and the futex_wait in NtDelayExecution.
  *
- * Two cases stay open. A wait that is interruptible but not abort-safe still reports
- * TH_STATE_WAITING, and its own event, such as another thread's signal of a condition, a timer
- * or a message, can end the call between the read and the write: the write then puts the
- * registers from before the call back, and the call's result is lost without a message. A fault
- * whose delivery waits for a task exception port's reply, as under a debugger, can have that
- * reply come in the same span: the kernel then delivers the fault signal, the write undoes that,
- * and paneport_interrupt_entry ends the app with its message. Neither case comes up on CI.
+ * thread_abort ends those waits too, and the call fails with EINTR. The caller asks for it, with
+ * hard, for a thread that has been ended and has not left: the SIGQUIT that upstream sends to such a
+ * thread cuts any call as well. A thread that lives on never gets it, because the code that made the
+ * call, such as a system library, may not expect it to fail.
+ *
+ * Two cases stay open. A wait that goes on through the safe abort still reports TH_STATE_WAITING,
+ * and its own event, such as data to read or the end of a select's time, can end the call between
+ * the read and the write: the write then puts the registers from before the call back, and the
+ * call's result is lost without a message. A fault whose delivery waits for a task exception port's
+ * reply, as under a debugger, can have that reply come in the same span: the kernel then delivers
+ * the fault signal, the write undoes that, and paneport_interrupt_entry ends the app with its
+ * message. Neither case comes up on CI.
  */
-static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds )
+static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds, BOOL hard )
 {
+    kern_return_t (*abort_call)( thread_act_t ) = hard ? thread_abort : thread_abort_safely;
     struct paneport_thread *thread;
     arm_thread_state64_t state;
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
@@ -959,8 +967,8 @@ static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int ro
          * interruption or from syscall_dispatcher_return_slowpath, takes it. */
         for (round = 0; ; round++)
         {
-            /* an abort-safe wait ends now, before the read */
-            thread_abort_safely( tid );
+            /* a wait that the abort ends does so now, before the read */
+            abort_call( tid );
             if (wait_for_user_boundary( tid )) break;
             thread_resume( tid );
             if (round + 1 == rounds)
@@ -990,10 +998,10 @@ static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int ro
         thread->entry_fault = 0;
         thread->injected = 1;
         /* a thread that still waits in the kernel leaves its wait now, for the trampoline */
-        thread_abort_safely( tid );
+        abort_call( tid );
     }
     /* the trampoline has not saved the registers yet: the thread may still wait in the kernel */
-    else if (!thread->area) thread_abort_safely( tid );
+    else if (!thread->area) abort_call( tid );
     thread_resume( tid );
     return 1;
 
@@ -1059,7 +1067,7 @@ void paneport_check_fault_stack( struct thread_data *data, void *sigcontext, ULO
 
 #else
 
-static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds )
+static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int rounds, BOOL hard )
 {
     return 0;
 }
@@ -1086,7 +1094,7 @@ static int server_interrupt_thread( unsigned int tid, int sig )
     int ret;
 
     pthread_mutex_lock( &interrupt_mutex );
-    ret = paneport_interrupt_thread( tid, sig, PANEPORT_BOUNDARY_ROUNDS );
+    ret = paneport_interrupt_thread( tid, sig, PANEPORT_BOUNDARY_ROUNDS, FALSE );
     pthread_mutex_unlock( &interrupt_mutex );
     return ret;
 }
@@ -1097,8 +1105,9 @@ static int server_interrupt_thread( unsigned int tid, int sig )
  *
  * Interrupts once more a thread that the server has ended and that has not left: its first
  * interruption may have stayed pending, or have come where the thread could not be told from one
- * that runs a call. Unless its whole process has ended, only a thread that was told so has. On the
- * reaper's thread; the caller keeps the thread from leaving meanwhile.
+ * that runs a call, or in a wait that goes on through a safe abort. This one cuts whatever the thread
+ * waits for. Unless its whole process has ended, only a thread that was told so has. On the reaper's
+ * thread; the caller keeps the thread from leaving meanwhile.
  */
 void paneport_interrupt_again( struct thread_data *data, BOOL ended )
 {
@@ -1109,7 +1118,7 @@ void paneport_interrupt_again( struct thread_data *data, BOOL ended )
     if (!thread || !(tid = ReadAcquire( &thread->tid ))) return;
     if (!ended && !ReadAcquire( &thread->killed )) return;
     pthread_mutex_lock( &interrupt_mutex );
-    paneport_interrupt_thread( tid, SIGQUIT, 1 );
+    paneport_interrupt_thread( tid, SIGQUIT, 1, TRUE );
     pthread_mutex_unlock( &interrupt_mutex );
 #else
     if (data->pthread_id && (ended || data->killed)) pthread_kill( data->pthread_id, SIGQUIT );

@@ -223,7 +223,8 @@ static unsigned int server_ended_thread( int exit_code )
 /***********************************************************************
  *           send_request
  *
- * Send a request to the server.
+ * Send a request to the server. The signals are blocked, but in single-process mode the interruption
+ * of a thread that has been ended cuts a call all the same (paneport_interrupt_thread).
  */
 static unsigned int send_request( int request_fd, const struct __server_request_info *req )
 {
@@ -236,6 +237,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         {
             ssize_t ret = write( request_fd, write_ptr, to_write );
             if (ret == to_write) return STATUS_SUCCESS;
+            if (ret < 0 && errno == EINTR) continue;
             if (ret < 0) break;
             to_write -= ret;
             write_ptr += ret;
@@ -259,6 +261,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         {
             ssize_t ret = writev( request_fd, vec, i + 1 );
             if (ret == to_write) return STATUS_SUCCESS;
+            if (ret < 0 && errno == EINTR) continue;
             if (ret < 0) break;
             to_write -= ret;
             for (j = 0; j < i + 1; j++)
