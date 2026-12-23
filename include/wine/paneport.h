@@ -171,9 +171,10 @@ struct wine_paneport_launch
     const char *arguments;      /* strings, each NUL-terminated, ending with an empty string;
                                    or NULL */
     const char *working_folder; /* the folder that the program starts in: relative to
-                                   program_folder, "." for program_folder itself, no "." or ".."
-                                   in a longer path, and at most 255 WCHARs; or NULL for the
-                                   folder that holds the program. NULL without a program_folder */
+                                   program_folder, "." for program_folder itself, no name that
+                                   Windows changes or refuses in a longer path, and at most 255
+                                   WCHARs; or NULL for the folder that holds the program, which
+                                   has the same limit then. NULL without a program_folder */
     uint32_t    kind;           /* WINE_PANEPORT_PROGRAM_TITLE or _DOCK_HOST */
     uint32_t    reserved;       /* 0 */
 };

@@ -2,7 +2,7 @@
  * WoW64 virtual memory functions
  *
  * Copyright 2021 Alexandre Julliard
- * Changed for Paneport on 2026-12-22: hands on the highest address of the process as a limit, compares addresses of the process with its window, refuses a request for memory for ARM64EC code, gives a limit to every request without an address, also for another process, and reads and writes the memory of the process for 64-bit addresses below 4 GiB.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: hands on the highest address of the process as a limit, compares addresses of the process with its window, refuses a request for memory for ARM64EC code, gives a limit to every request without an address, also for another process, reads and writes the memory of the process for 64-bit addresses below 4 GiB, and tells the emulator of another process that process's addresses.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -47,7 +47,7 @@ static BOOL WINAPIV send_cross_process_notification( HANDLE process, UINT id, co
     if ((entry = RtlWow64PopCrossProcessWorkFromFreeList( &list->free_list )))
     {
         entry->id = id;
-        entry->addr = (ULONG_PTR)addr;
+        entry->addr = PtrToUlong( addr );  /* the other process adds the base of its own window */
         entry->size = size;
         if (nb_args)
         {

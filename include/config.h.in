@@ -1,5 +1,6 @@
 /* include/config.h.in.  Generated from configure.ac by autoheader.  */
 /* Changed for Paneport on 2026-11-15: carries the hunks of Wine merge request 11638 by trcrsired, rebased onto Wine 11.20; edited by hand, not regenerated. */
+/* Changed for Paneport on 2026-12-22: has HAVE_STATIC_FREETYPE; edited by hand, not regenerated. */
 
 #ifndef __WINE_CONFIG_H
 #define __WINE_CONFIG_H
@@ -388,6 +389,9 @@
 
 /* Define to 1 if you have the 'sigprocmask' function. */
 #undef HAVE_SIGPROCMASK
+
+/* Define to 1 if FreeType is linked statically. */
+#undef HAVE_STATIC_FREETYPE
 
 /* Define to 1 if you have the <stdint.h> header file. */
 #undef HAVE_STDINT_H
