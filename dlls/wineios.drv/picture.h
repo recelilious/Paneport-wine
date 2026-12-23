@@ -64,6 +64,8 @@ extern void iosdrv_picture_canvas( const struct iosdrv_picture *picture, double 
                                    int screen_width, int screen_height, struct iosdrv_canvas *canvas );
 extern void iosdrv_picture_to_monitor( const struct iosdrv_picture *picture, double x, double y,
                                        int *monitor_x, int *monitor_y );
+extern void iosdrv_picture_hold( struct iosdrv_picture *picture, const struct iosdrv_picture *old );
+extern void iosdrv_picture_clamp_motion( const struct iosdrv_picture *picture, int *x, int *y );
 extern void iosdrv_picture_clamp( const struct iosdrv_picture *picture, int *x, int *y );
 extern struct iosdrv_area iosdrv_picture_to_layer( const struct iosdrv_picture *picture, double x, double y,
                                                    double width, double height );

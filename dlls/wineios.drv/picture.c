@@ -118,6 +118,18 @@ void iosdrv_picture_extend( struct iosdrv_picture *picture, const struct iosdrv_
 }
 
 
+/* While a button is down, a window above that moves changes nothing about the scale: the finger that
+ * drags a message box over the edge would else be at another place of the monitor at once, which
+ * moves the box again. Takes the scale of the old picture if both are for the same window. */
+void iosdrv_picture_hold( struct iosdrv_picture *picture, const struct iosdrv_picture *old )
+{
+    if (memcmp( &picture->window, &old->window, sizeof(picture->window) )) return;
+    picture->source = old->source;
+    picture->area = old->area;
+    picture->image = old->image;
+}
+
+
 /***********************************************************************
  *           iosdrv_picture_canvas
  *
@@ -182,6 +194,23 @@ static double move_into( const struct iosdrv_rect *rect, int *x, int *y )
     way_x -= *x;
     way_y -= *y;
     return way_x * way_x + way_y * way_y;
+}
+
+/* Keeps the pointer of a mouse in the rectangle around the swapchain's window and the windows above
+ * it, so that it can go from one to the other in small steps. */
+void iosdrv_picture_clamp_motion( const struct iosdrv_picture *picture, int *x, int *y )
+{
+    const struct iosdrv_rect *above = &picture->above;
+    struct iosdrv_rect both = picture->window;
+
+    if (above->left < above->right)
+    {
+        if (above->left < both.left) both.left = above->left;
+        if (above->top < both.top) both.top = above->top;
+        if (above->right > both.right) both.right = above->right;
+        if (above->bottom > both.bottom) both.bottom = above->bottom;
+    }
+    move_into( &both, x, y );
 }
 
 /* Keeps a place on the monitor inside the swapchain's window or the windows above it, whichever is

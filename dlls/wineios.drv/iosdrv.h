@@ -134,6 +134,7 @@ extern void iosdrv_look_for_cursor(void);
 
 /* input.c */
 extern BOOL iosdrv_init_input(void);
+extern BOOL iosdrv_button_held(void);  /* on any thread */
 extern void iosdrv_process_input( struct iosdrv_process *process );  /* on a thread that has a window, without a lock */
 
 /* cursor.c */

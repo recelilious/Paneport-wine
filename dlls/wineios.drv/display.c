@@ -97,6 +97,7 @@ void iosdrv_update_picture(void)
 {
     static const struct iosdrv_area whole = { 0, 0, 1, 1 };
     struct iosdrv_rect window, above;
+    static SIZE last_mode, last_screen;
     struct iosdrv_picture new_picture;
     HWND toplevel = iosdrv_view_toplevel( &window );
     SIZE size;
@@ -106,6 +107,12 @@ void iosdrv_update_picture(void)
                         toplevel ? &picture_frame : &whole );
     if (toplevel && iosdrv_windows_above( toplevel, &above ))
         iosdrv_picture_extend( &new_picture, &above, size.cx, size.cy, &picture_frame );
+    if (iosdrv_button_held() && size.cx == last_mode.cx && size.cy == last_mode.cy &&
+        display.width == last_screen.cx && display.height == last_screen.cy)
+        iosdrv_picture_hold( &new_picture, &picture );
+    last_mode = size;
+    last_screen.cx = display.width;
+    last_screen.cy = display.height;
     if (!memcmp( &new_picture, &picture, sizeof(picture) )) return;
 
     unix_mutex_lock( &picture_mutex );
