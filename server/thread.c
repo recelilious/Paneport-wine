@@ -1050,8 +1050,11 @@ static void set_context_registers( struct thread *thread, const struct context_d
 static int interrupt_paneport_thread( struct thread *thread )
 {
     struct context_data regs[2];
-    int ret, need_context = thread->context && thread->context->status == STATUS_PENDING;
     timeout_t delay = TICKS_PER_SEC / 10;
+    int ret, need_context;
+
+    /* an emulator that has said that it gives the registers later knows them best */
+    need_context = (thread->context && thread->context->status == STATUS_PENDING && !thread->context->cooperative);
 
     if (thread->unix_pid == -1 || thread->unix_tid == -1) return WINE_PANEPORT_THREAD_GONE;
 

@@ -972,14 +972,33 @@ static void restore_context( struct thread_data *data, const struct xcontext *xc
 
 
 /***********************************************************************
+ *           stop_before_change
+ *
+ * A system call is about to put other registers into the calling thread's syscall frame, or to drop the
+ * frame of a callback. When the server has interrupted the thread in this call, other threads may have
+ * changed the registers that the program made the call with. The thread stops here then, so that the
+ * changes go into those registers and not into the new ones. A new frame has no registers yet, and a
+ * thread that holds a lock stops at the end of the call.
+ */
+static void stop_before_change( struct thread_data *data )
+{
+    if (!get_teb_data( data )->stop || !get_syscall_frame( data )->rip) return;
+    if (data->lock_depth == data->guest_lock_depth && !is_thread_killed( data )) stop_at_return();
+}
+
+
+/***********************************************************************
  *           signal_set_full_context
  */
 NTSTATUS signal_set_full_context( CONTEXT *context )
 {
-    NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
+    struct thread_data *data = get_thread_data();
+    NTSTATUS status;
 
+    stop_before_change( data );
+    status = NtSetContextThread( GetCurrentThread(), context );
     if (!status && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
-        get_syscall_frame(get_thread_data())->restore_flags |= CONTEXT_INTEGER;
+        get_syscall_frame( data )->restore_flags |= CONTEXT_INTEGER;
     return status;
 }
 
@@ -1565,12 +1584,13 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
 {
     struct thread_data *data = get_thread_data();
     struct syscall_frame *frame = get_syscall_frame( data );
-    ULONG64 rsp = context ? context->Rsp : frame->rsp;
     struct apc_stack_layout *stack;
+    ULONG64 rsp;
 
     if (flags & ~SERVER_USER_APC_CALLBACK_DATA_CONTEXT) FIXME( "flags %#x are not supported.\n", flags );
 
-    rsp &= ~15;
+    stop_before_change( data );
+    rsp = (context ? context->Rsp : frame->rsp) & ~15;
     stack = (struct apc_stack_layout *)rsp - 1;
     if (context)
     {
@@ -1624,9 +1644,10 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
 {
     struct syscall_frame *frame = get_syscall_frame( data );
     struct exc_stack_layout *stack;
-    NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
+    NTSTATUS status;
 
-    if (status) return status;
+    stop_before_change( data );
+    if ((status = NtSetContextThread( GetCurrentThread(), context ))) return status;
     stack = (struct exc_stack_layout *)((context->Rsp - sizeof(*stack) - xstate_size) & ~(ULONG_PTR)63);
     memmove( &stack->context, context, sizeof(*context) );
 
@@ -1864,6 +1885,7 @@ NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status 
     struct syscall_frame *frame = get_syscall_frame( data );
 
     if (!frame->prev_frame) return STATUS_NO_CALLBACK_ACTIVE;
+    stop_before_change( data );
     user_mode_callback_return( ret_ptr, ret_len, status, data->teb );
 }
 
@@ -2663,8 +2685,9 @@ static void suspend_in_syscall( struct thread_data *data, struct xcontext *conte
  *           stop_at_return
  *
  * A dispatcher found the calling thread's mark right before the thread goes back to its program, or
- * enters a callback: the server has interrupted the thread in the middle of its system call. It holds
- * no lock any more that it had in the call, and does now what the interruption asked for.
+ * enters a callback, or the call is about to replace the registers of the program: the server has
+ * interrupted the thread in the middle of its system call. It holds no lock but those below the program's
+ * code of a callback, and does now what the interruption asked for.
  */
 void stop_at_return(void)
 {
