@@ -583,6 +583,7 @@ void paneport_log_counters(void)
 
     log_jit_pool();
     log_memory_tier();
+    paneport_log_refusals();
     if (timeouts)
         paneport_log( PP_WINE_LOG_WARNING, "thread control: %d interruptions stayed pending, since the "
                       "thread never reached its user boundary", (int)timeouts );

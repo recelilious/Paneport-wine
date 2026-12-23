@@ -6,9 +6,10 @@
  * Changed for Paneport on 2026-11-23: starts a process on a thread of the host in single-process mode, where a fatal error goes to the host's log.
  * Changed for Paneport on 2026-11-28: adds the Unix calls of __wine_jit_get_write_address and __wine_jit_get_code_limit.
  * Changed for Paneport on 2026-11-30: builds for iOS, without CoreServices and the main thread's run loop, and finds the Unix libraries, the server and the NLS files from the folders of a session in the framework layout.
- * Changed for Paneport on 2026-12-22: keeps the main image and the entry points of PE ntdll in the record of the process, and does the work of the first process's start that serves every process once.
+ * Changed for Paneport on 2026-12-22: keeps the main image and the entry points of PE ntdll in the record of the process, and does the work of the first process's start that serves every process once, and tells the host's log how many descriptors are open.
  * Changed for Paneport on 2026-12-22: adds the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch.
  * Changed for Paneport on 2026-12-22: adds the Unix call of __wine_paneport_take_steam_token.
+ * Changed for Paneport on 2026-12-23: asks the session's rules whether the program that the host launched may run.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1514,7 +1515,13 @@ NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine )
 
     InitializeObjectAttributes( &attr, nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
     if (!get_nt_and_unix_names( &attr, &true_nt_name, &unix_name, FILE_OPEN, FALSE ))
-        status = open_dll_file( unix_name, &attr, &mapping );
+    {
+        /* the parent has asked for a child, but nobody for the program that the host launched */
+        if (paneport_mode && paneport_check_program( attr.ObjectName, unix_name, NULL, NULL ))
+            status = STATUS_ACCESS_DENIED;
+        else
+            status = open_dll_file( unix_name, &attr, &mapping );
+    }
 
     if (!status)
     {

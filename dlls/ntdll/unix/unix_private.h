@@ -607,7 +607,8 @@ extern void paneport_check_lock_depth( const char *when, const char *name, unsig
 extern BOOL paneport_set_program_lists( const struct wine_paneport_session *session );
 extern BOOL paneport_set_shares( const struct wine_paneport_session *session );
 extern NTSTATUS paneport_check_program( const UNICODE_STRING *nt_name, const char *unix_name,
-                                        unsigned int *role );
+                                        const UNICODE_STRING *cmdline, unsigned int *role );
+extern void paneport_log_refusals(void);
 extern void paneport_wait_for_reaper(void);
 extern NTSTATUS paneport_new_process( unsigned int role, struct ntdll_process **process, unsigned int *client );
 extern NTSTATUS paneport_register_process( struct ntdll_process *process );

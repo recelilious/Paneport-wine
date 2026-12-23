@@ -510,7 +510,12 @@ static int xattr_get_at( int root_fd, const char *path, const char *full_path, c
 {
     int fd, ret, err;
 
-    if (full_path) return xattr_get( full_path, name, value, size );
+    if (full_path)
+    {
+        ret = xattr_get( full_path, name, value, size );
+        /* the path can be longer than the system takes, and the directory can have a new name by now */
+        if (ret != -1 || root_fd == AT_FDCWD || (errno != ENAMETOOLONG && errno != ENOENT)) return ret;
+    }
     if ((fd = openat( root_fd, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC )) == -1) return -1;
     ret = xattr_fget( fd, name, value, size );
     err = errno;

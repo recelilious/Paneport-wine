@@ -6584,8 +6584,6 @@ static void free_process_memory( struct ntdll_process *process, void *base )
 
 /***********************************************************************
  *           virtual_free_thread_data
- *
- * In single-process mode the caller may belong to no process, when the thread was killed.
  */
 void virtual_free_thread_data( struct thread_data *data )
 {

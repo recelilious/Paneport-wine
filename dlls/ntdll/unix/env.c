@@ -4,7 +4,7 @@
  * Copyright 1996, 1998 Alexandre Julliard
  * Copyright 2003       Eric Pouech
  * Changed for Paneport on 2026-11-23, 2026-11-24 and 2026-11-25: in single-process mode, takes the standard handles from the launch, starts in the program's folder, runs the boot step in the process instead of wineboot, runs a program not at its base instead of starting it through start.exe, and ends the app through the host instead of exiting after the help of WINEDLLOVERRIDES.
- * Changed for Paneport on 2026-12-22: keeps the process's identity, arguments and user locale in the record of the process, and leaves the name of the Unix process alone in single-process mode.
+ * Changed for Paneport on 2026-12-22: keeps the process's identity, arguments and user locale in the record of the process, and leaves the name of the Unix process alone in single-process mode, whose first process sets the folders of the build for all.
  * Changed for Paneport on 2026-12-22: in single-process mode, logs where the main image lies, and refuses a program without relocations whose base is taken instead of running it elsewhere.
  *
  * This library is free software; you can redistribute it and/or

@@ -4,7 +4,7 @@
  * Copyright (C) 1998 Alexandre Julliard
  * Changed for Paneport on 2026-11-23: in single-process mode, takes the server socket from the launch, makes each thread one that thread control can interrupt, skips the task port and the host's main thread, reports the start, and closes a process's descriptors at its end.
  * Changed for Paneport on 2026-11-30: builds for iOS, which has no bootstrap server to send the task port to.
- * Changed for Paneport on 2026-12-22: keeps the connection to the server and the cache of descriptors in the record of the process, which the reaper closes at the process's end in single-process mode, and sets the signals of the server's calls once.
+ * Changed for Paneport on 2026-12-22: keeps the connection to the server and the cache of descriptors in the record of the process, which the reaper closes at the process's end in single-process mode, and sets the signals of the server's calls and the machine once.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

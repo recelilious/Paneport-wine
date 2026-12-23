@@ -5,7 +5,7 @@
  *
  * Changed for Paneport on 2026-11-30: builds for iOS, where IOKit's registry and power sources are not available, with the generic firmware table and no battery.
  * Changed for Paneport on 2026-12-04: in single-process mode, the performance information reports the physical memory that the host derives from the app's memory limit, and no swap.
- * Changed for Paneport on 2026-12-22: keeps the execution state in the record of the process, reads the processor once for all processes, and draws a cookie for each.
+ * Changed for Paneport on 2026-12-22: keeps the execution state in the record of the process, reads the processor once for all processes, draws a cookie for each, and counts the memory of a process of single-process mode by its own views.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
