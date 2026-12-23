@@ -45,6 +45,7 @@ enum unix_process_lib
     UNIX_PROCESS_AUDIO,      /* the audio driver */
     UNIX_PROCESS_OPENGL,
     UNIX_PROCESS_WINEMETAL,
+    UNIX_PROCESS_CRYPT32,
     UNIX_PROCESS_LIB_COUNT
 };
 
