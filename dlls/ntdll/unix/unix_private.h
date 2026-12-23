@@ -610,6 +610,7 @@ extern BOOL paneport_is_killed( const struct thread_data *data );
 extern void paneport_interrupt_again( struct thread_data *data );
 extern void paneport_stop_now( struct thread_data *data );
 extern void paneport_stop_later( struct thread_data *data, CONTEXT *context );
+extern void paneport_stop_again( struct thread_data *data );
 extern int paneport_interrupt_call( struct thread_data *data, ULONG64 sp, ULONG64 pc,
                                     struct context_data *contexts );
 extern BOOL paneport_read_memory( void *dst, const void *src, SIZE_T size );

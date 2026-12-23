@@ -1759,11 +1759,16 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     if (paneport_mode)
     {
         extern const ULONG_PTR call_user_mode_callback_tested_ptr;
+        extern const ULONG_PTR __wine_syscall_dispatcher_return_ptr;
 
-        /* the frame of a callback has no registers yet: the dispatcher loads the marks again */
+        /* in the last steps of a dispatcher the thread goes back and loads the marks again. The frame of a
+         * callback has no registers yet, and the other two have them all: the dispatcher takes them
+         * from there once more, with those that another thread changes now. */
         if (PC_sig(sigcontext) >= call_user_mode_callback_tested_ptr &&
             PC_sig(sigcontext) < call_user_mode_callback_user_stack_ptr)
             PC_sig(sigcontext) = call_user_mode_callback_tested_ptr - 4;
+        else if (is_dispatcher_exit( PC_sig(sigcontext) ))
+            PC_sig(sigcontext) = __wine_syscall_dispatcher_return_ptr;
 
         if (!at_entry && is_inside_syscall( data, SP_sig(sigcontext) ) &&
             !is_user_context( data, sigcontext ) && !is_in_parked_wait( data ))
@@ -2573,6 +2578,8 @@ __ASM_GLOBAL_POINTER( __ASM_NAME("call_user_mode_callback_user_stack_ptr"),
 
 __ASM_GLOBAL_POINTER( __ASM_NAME("call_user_mode_callback_tested_ptr"),
                       __ASM_LOCAL_LABEL("call_user_mode_callback_tested") )
+__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_return_ptr"),
+                      __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
 __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_tested_ptr"),
                       __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_tested") )
 __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_tested_ptr"),

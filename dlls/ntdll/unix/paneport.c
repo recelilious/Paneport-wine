@@ -680,6 +680,7 @@ struct paneport_thread
 #define PANEPORT_ANSWER_ASKED 1  /* the server's thread has sent a signal */
 #define PANEPORT_ANSWER_NOW   2  /* paneport_stop_now */
 #define PANEPORT_ANSWER_LATER 3  /* paneport_stop_later */
+#define PANEPORT_ANSWER_AGAIN 4  /* paneport_stop_again */
 #endif
 
 static struct paneport_thread paneport_threads[PANEPORT_MAX_THREADS];
@@ -1240,7 +1241,7 @@ static int paneport_interrupt_thread( unsigned int tid, int sig, unsigned int ro
             else usleep( 50 );
         }
     }
-    if (answer == PANEPORT_ANSWER_ASKED) return WINE_PANEPORT_THREAD_BUSY;
+    if (answer == PANEPORT_ANSWER_ASKED || answer == PANEPORT_ANSWER_AGAIN) return WINE_PANEPORT_THREAD_BUSY;
     if (answer != PANEPORT_ANSWER_LATER) return WINE_PANEPORT_THREAD_INTERRUPTED;
     if (!contexts) return WINE_PANEPORT_THREAD_IN_CALL;
     memcpy( contexts, thread->contexts, sizeof(thread->contexts) );
@@ -1378,6 +1379,20 @@ void paneport_stop_later( struct thread_data *data, CONTEXT *context )
     WriteRelease( &data->paneport->answer, PANEPORT_ANSWER_LATER );
 #endif
 }
+
+
+#ifndef __APPLE__
+/***********************************************************************
+ *           paneport_stop_again
+ *
+ * An interruption found the calling thread where it can neither stop nor say what its program's registers
+ * are. The thread goes on, and the server interrupts it again soon.
+ */
+void paneport_stop_again( struct thread_data *data )
+{
+    if (data->paneport) WriteRelease( &data->paneport->answer, PANEPORT_ANSWER_AGAIN );
+}
+#endif
 
 
 /***********************************************************************

@@ -2704,6 +2704,25 @@ void stop_at_return(void)
 }
 
 
+/***********************************************************************
+ *           is_between_stacks
+ *
+ * Whether a thread is in the first steps of a dispatcher, which still have the program's stack, or in the
+ * last ones, after the test of the thread's marks. A part of the program's registers is in the frame there
+ * and a part is not, and the last steps write over the frame, so they cannot be made again.
+ */
+static BOOL is_between_stacks( struct thread_data *data, ucontext_t *sigcontext )
+{
+    extern const ULONG_PTR __wine_unix_call_dispatcher_end_ptr;
+    ULONG_PTR rip = RIP_sig(sigcontext), rsp = RSP_sig(sigcontext);
+
+    if (!data->teb || is_inside_syscall( data, rsp )) return FALSE;
+    if (rsp >= (ULONG_PTR)get_kernel_stack( data ) &&
+        rsp < (ULONG_PTR)get_kernel_stack( data ) + kernel_stack_size) return TRUE;
+    return rip >= (ULONG_PTR)__wine_syscall_dispatcher && rip < __wine_unix_call_dispatcher_end_ptr;
+}
+
+
 /**********************************************************************
  *		usr1_handler
  *
@@ -2716,6 +2735,13 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     BOOL in_syscall = is_inside_syscall( data, RSP_sig(sigcontext) );
     BOOL stop_later = paneport_mode && in_syscall && !is_in_parked_wait( data );
 
+    if (paneport_mode && is_between_stacks( data, sigcontext ))
+    {
+        paneport_stop_again( data );
+        /* the dispatcher is about to find a mark that is set, and calls Unix code then */
+        if (!get_teb_data( data )->stop) leave_handler( data, sigcontext );
+        return;
+    }
     if (paneport_mode && !stop_later) paneport_stop_now( data );
 
     if (!data->teb)
@@ -3765,7 +3791,8 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "movq 0x28(%rcx),%rdi\n\t"
                    "movq 0x20(%rcx),%rsi\n\t"
                    "pushq 0x70(%rcx)\n\t"          /* frame->rip */
-                   "ret" )
+                   "ret\n"
+                   __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_end") ":" )
 
 __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_prolog_end_ptr"),
                       __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_prolog_end") )
@@ -3775,5 +3802,7 @@ __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_prolog_end_ptr"),
                       __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_prolog_end") )
 __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_gs_load_ptr"),
                       __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_gs_load") )
+__ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_end_ptr"),
+                      __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_end") )
 
 #endif  /* __x86_64__ */
