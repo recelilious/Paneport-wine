@@ -1,6 +1,7 @@
 /*
  * dlls/rsaenh/rsaenh.c
  * RSAENH - RSA encryption for Wine
+ * Changed for Paneport on 2026-12-23: stores a new key pair at once.
  *
  * Copyright 2002 TransGaming Technologies (David Hammerton)
  * Copyright 2004 Mike McCormack for CodeWeavers
@@ -3587,7 +3588,7 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
                 setup_key(pCryptKey);
                 release_and_install_key(hProv, *phKey,
                                         &pKeyContainer->hSignatureKeyPair,
-                                        FALSE);
+                                        !(pKeyContainer->dwFlags & CRYPT_VERIFYCONTEXT));
             }
             break;
 
@@ -3599,7 +3600,7 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
                 setup_key(pCryptKey);
                 release_and_install_key(hProv, *phKey,
                                         &pKeyContainer->hKeyExchangeKeyPair,
-                                        FALSE);
+                                        !(pKeyContainer->dwFlags & CRYPT_VERIFYCONTEXT));
             }
             break;
 
