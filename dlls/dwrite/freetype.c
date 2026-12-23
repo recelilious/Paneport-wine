@@ -4,6 +4,7 @@
  * Copyright 2014-2017 Nikolay Sivov for CodeWeavers
  *
  * Changed for Paneport on 2026-12-22: also works with a FreeType that is linked statically, and gives each font object an FT_Library of its own.
+ * Changed for Paneport on 2026-12-23: frees the font objects that a process leaves at its end.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -27,6 +28,7 @@
 #include "config.h"
 
 #include <sys/types.h>
+#include <stdlib.h>
 #include <dlfcn.h>
 
 #ifdef HAVE_FT2BUILD_H
@@ -41,6 +43,8 @@
 #include "ntstatus.h"
 #include "windef.h"
 #include "wine/debug.h"
+#include "wine/list.h"
+#include "wine/unix_process.h"
 #include "unixlib.h"
 
 #include "dwrite_private.h"
@@ -93,6 +97,23 @@ MAKE_FUNCPTR(FT_Set_Pixel_Sizes);
 #undef MAKE_FUNCPTR
 
 #define FaceFromObject(o) ((FT_Face)(ULONG_PTR)(o))
+
+/* What a process has here, in its record (wine/unix_process.h). Few programs release their fonts
+ * before they end, and in single-process mode the host's process goes on, so what is left then is
+ * freed from here. */
+struct dwrite_process
+{
+    pthread_mutex_t mutex;  /* guards the list */
+    struct list fonts;
+};
+
+/* What a font object is made of. The program has the face, which leads back here. */
+struct font_object
+{
+    struct list entry;      /* in the process's list */
+    FT_Library library;     /* one for each object, so that processes share nothing of FreeType's */
+    FT_Face face;
+};
 
 static FT_Size freetype_set_face_size(FT_Face face, FT_UInt emsize)
 {
@@ -190,33 +211,76 @@ static NTSTATUS process_detach(void *args)
     return STATUS_SUCCESS;
 }
 
-/* In single-process mode several processes share this library's data, one after the other or at the
- * same time, so no FT_Library is kept in it: each face owns the one that it was made with, which
- * release_font_object takes from the face's glyph slot. */
+DECLSPEC_EXPORT int __wine_unix_process_init(struct unix_process *process)
+{
+    struct dwrite_process *state;
+
+    if (!(state = calloc(1, sizeof(*state)))) return STATUS_NO_MEMORY;
+    pthread_mutex_init(&state->mutex, NULL);
+    list_init(&state->fonts);
+    process->libs[UNIX_PROCESS_DWRITE] = state;
+    return STATUS_SUCCESS;
+}
+
+static void free_font(struct font_object *font)
+{
+    pFT_Done_Face(font->face);
+    pFT_Done_FreeType(font->library);
+    free(font);
+}
+
+/***********************************************************************
+ *           __wine_unix_process_reap
+ *
+ * Nobody outside of the process sees a font, and a thread of it may still draw with one, so all is
+ * left to the time after the last thread. The memory that the fonts lie in is still there then.
+ */
+DECLSPEC_EXPORT int __wine_unix_process_reap(struct unix_process *process, enum unix_process_reap step)
+{
+    struct dwrite_process *state = process->libs[UNIX_PROCESS_DWRITE];
+    struct font_object *font, *next;
+
+    if (!state || step != UNIX_PROCESS_REAP_FREE) return 1;
+    LIST_FOR_EACH_ENTRY_SAFE(font, next, &state->fonts, struct font_object, entry) free_font(font);
+    process->libs[UNIX_PROCESS_DWRITE] = NULL;
+    pthread_mutex_destroy(&state->mutex);
+    free(state);
+    return 1;
+}
+
 static NTSTATUS create_font_object(void *args)
 {
     struct create_font_object_params *params = args;
-    FT_Library library;
-    FT_Face face = NULL;
+    struct dwrite_process *process = get_unix_process()->libs[UNIX_PROCESS_DWRITE];
+    struct font_object *font;
     FT_Error fterror;
 
     *params->object = 0;
 
-    if ((fterror = pFT_Init_FreeType(&library)) != FT_Err_Ok)
+    if (!(font = calloc(1, sizeof(*font)))) return STATUS_NO_MEMORY;
+
+    if ((fterror = pFT_Init_FreeType(&font->library)) != FT_Err_Ok)
     {
         WARN("Failed to init FreeType, error %d.\n", fterror);
+        free(font);
         return STATUS_UNSUCCESSFUL;
     }
 
-    fterror = pFT_New_Memory_Face(library, params->data, params->size, params->index, &face);
+    fterror = pFT_New_Memory_Face(font->library, params->data, params->size, params->index, &font->face);
     if (fterror != FT_Err_Ok)
     {
         WARN("Failed to create a face object, error %d.\n", fterror);
-        pFT_Done_FreeType(library);
+        pFT_Done_FreeType(font->library);
+        free(font);
         return STATUS_UNSUCCESSFUL;
     }
 
-    *params->object = (ULONG_PTR)face;
+    font->face->generic.data = font;
+    unix_mutex_lock(&process->mutex);
+    list_add_tail(&process->fonts, &font->entry);
+    unix_mutex_unlock(&process->mutex);
+
+    *params->object = (ULONG_PTR)font->face;
 
     return STATUS_SUCCESS;
 }
@@ -224,14 +288,17 @@ static NTSTATUS create_font_object(void *args)
 static NTSTATUS release_font_object(void *args)
 {
     struct release_font_object_params *params = args;
+    struct dwrite_process *process = get_unix_process()->libs[UNIX_PROCESS_DWRITE];
     FT_Face face = FaceFromObject(params->object);
-    FT_Library library;
+    struct font_object *font;
 
     if (!face) return STATUS_SUCCESS;
 
-    library = face->glyph->library;
-    pFT_Done_Face(face);
-    pFT_Done_FreeType(library);
+    font = face->generic.data;
+    unix_mutex_lock(&process->mutex);
+    list_remove(&font->entry);
+    unix_mutex_unlock(&process->mutex);
+    free_font(font);
     return STATUS_SUCCESS;
 }
 
