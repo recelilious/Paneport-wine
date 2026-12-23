@@ -26,6 +26,7 @@
 
 #include "config.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -43,7 +44,9 @@
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
 #include "windef.h"
+#include "winbase.h"
 #include "winternl.h"
+#include "ntuser.h"
 #include "unix_private.h"
 #include "wine/list.h"
 #include "wine/paneport.h"
@@ -1130,6 +1133,10 @@ static BOOL run_reap_step( struct ntdll_process *process, enum unix_process_reap
 }
 
 
+#ifdef ProcessPaneportHarnessCall
+static LONG harness_late_ends;  /* how often the function below was called */
+#endif
+
 /***********************************************************************
  *           log_remaining_threads
  */
@@ -1139,6 +1146,9 @@ static void log_remaining_threads( struct ntdll_process *process, ULONG64 waited
     char text[256];
     size_t len = 0;
 
+#ifdef ProcessPaneportHarnessCall
+    InterlockedIncrement( &harness_late_ends );
+#endif
     text[0] = 0;
     mutex_lock( &process->threads_mutex );
     LIST_FOR_EACH_ENTRY( data, &process->threads, struct thread_data, thread_entry )
@@ -2080,3 +2090,118 @@ DECLSPEC_EXPORT int32_t __wine_paneport_process_query( uint64_t process,
     state->exit_code = current == WINE_PANEPORT_PROCESS_EXITED ? exit_code : 0;
     return PP_WINE_OK;
 }
+
+
+#ifdef ProcessPaneportHarnessCall
+
+/* What a program of Paneport's test harness asks of ProcessPaneportHarnessCall, and what it learns.
+ * The programs have a copy of this structure (tests/win32/programs/proc_states.c there). */
+struct harness_call
+{
+    ULONG         flags;         /* HARNESS_ below, done in their order */
+    ULONG         lock_ms;       /* how long to try for the lock */
+    ULONG         work_ms;       /* how long to work at most */
+    volatile LONG release;       /* ends the work, set by whoever sees the structure */
+    volatile LONG state;         /* returned: 1 while the call works, 2 after that */
+    ULONG         status;        /* returned: what the callback returned */
+    /* returned: counts of the whole Unix process, but for that of the threads */
+    ULONG         turned_back;   /* callbacks under the lock that ended with their thread, so far */
+    ULONG         late_ends;     /* lines of the log about threads that had not left in time, so far */
+    ULONG         processes;     /* processes that have ended and are not gone yet */
+    ULONG         threads;       /* threads of the Windows process that nobody has joined */
+    ULONG         descriptors;   /* open descriptors, with HARNESS_MEASURE */
+    ULONG         memory;        /* memory of its own in KiB, with HARNESS_MEASURE */
+    ULONG64       callback;      /* the program's function to call back, an ntuser_callback */
+};
+
+/* the parameters of the program's function */
+struct harness_callback_params
+{
+    struct dispatch_callback_params dispatch;
+    ULONG64                         call;  /* the address of its struct harness_call */
+};
+
+#define HARNESS_LOCK      1  /* hold the lock from here to the end */
+#define HARNESS_CALLBACK  2  /* call back into guest code */
+#define HARNESS_SLEEP     4  /* work in sleeps of the host, not in a loop on the clock */
+#define HARNESS_MEASURE   8  /* return the descriptors and the memory too */
+
+static pthread_mutex_t harness_mutex = PTHREAD_MUTEX_INITIALIZER;  /* held for no other purpose */
+static LONG harness_turned_back;
+
+
+/***********************************************************************
+ *           paneport_harness_call
+ *
+ * For the tests of the end of a process only: holds a lock, calls back into guest code and works
+ * without a safe point, as functions of the Unix side do, but where and for as long as a test
+ * wants it. It guards nothing, and a build for iOS does not have it.
+ */
+NTSTATUS paneport_harness_call( void *info, ULONG size )
+{
+    struct ntdll_process *process = get_process();
+    struct harness_call *call = info;
+    ULONG flags, ret_len, processes = 0, threads = 0;
+    struct process_slot *slot;
+    struct thread_data *data;
+    void *ret_ptr;
+    ULONG64 end;
+
+    if (size != sizeof(*call)) return STATUS_INFO_LENGTH_MISMATCH;
+    flags = call->flags;
+    if (flags & HARNESS_LOCK)
+    {
+        end = get_milliseconds() + call->lock_ms;
+        while (!unix_mutex_trylock( &harness_mutex ))
+        {
+            if (get_milliseconds() >= end) return STATUS_TIMEOUT;
+            usleep( 1000 );
+        }
+    }
+    if (flags & HARNESS_CALLBACK)
+    {
+        /* through user32, because a program has no entry of its own in the PEB's KernelCallbackTable:
+         * ARM64EC's KiUserCallbackDispatcher calls the entries as native code */
+        struct harness_callback_params params = { { call->callback }, (ULONG_PTR)call };
+
+        call->status = KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len );
+        if ((flags & HARNESS_LOCK) && call->status == STATUS_THREAD_IS_TERMINATING)
+            InterlockedIncrement( &harness_turned_back );
+    }
+    if (call->work_ms)
+    {
+        end = get_milliseconds() + call->work_ms;
+        InterlockedExchange( &call->state, 1 );
+        while (!ReadAcquire( &call->release ) && get_milliseconds() < end)
+            if (flags & HARNESS_SLEEP) usleep( 10000 );  /* a signal ends one of them at most */
+        InterlockedExchange( &call->state, 2 );
+    }
+    /* a thread that was turned back leaves here */
+    if (flags & HARNESS_LOCK) unix_mutex_unlock( &harness_mutex );
+
+    mutex_lock( &process_slots_mutex );
+    for (slot = process_slots + 1; slot < process_slots + ARRAY_SIZE(process_slots); slot++)
+        if (slot->process && ReadAcquire( &slot->state ) == WINE_PANEPORT_PROCESS_EXITED) processes++;
+    mutex_unlock( &process_slots_mutex );
+    mutex_lock( &process->threads_mutex );
+    LIST_FOR_EACH_ENTRY( data, &process->threads, struct thread_data, thread_entry ) threads++;
+    mutex_unlock( &process->threads_mutex );
+    if (flags & HARNESS_MEASURE)
+    {
+        VM_COUNTERS_EX counters = { 0 };
+        DIR *dir = opendir( "/dev/fd" );
+
+        call->descriptors = 0;
+        while (dir && readdir( dir )) call->descriptors++;
+        if (dir) closedir( dir );
+        fill_vm_counters( &counters, -1 );
+        call->memory = counters.PagefileUsage / 1024;
+    }
+    call->turned_back = ReadAcquire( &harness_turned_back );
+    call->late_ends = ReadAcquire( &harness_late_ends );
+    call->processes = processes;
+    call->threads = threads;
+    return STATUS_SUCCESS;
+}
+
+#endif  /* ProcessPaneportHarnessCall */

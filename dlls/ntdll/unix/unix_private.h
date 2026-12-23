@@ -15,6 +15,7 @@
  * Changed for Paneport on 2026-12-22: declares the window of a 32-bit process of wow64_window.c, and includes wine/wow64window.h.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_watch_code, __wine_unwatch_code and __wine_get_lost_code_watch, and paneport_set_thread_class.
  * Changed for Paneport on 2026-12-22: declares the Unix call of __wine_paneport_take_steam_token.
+ * Changed for Paneport on 2026-12-23: declares the call of the test harness's programs, which no build for iOS has.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -36,6 +37,9 @@
 
 #include <pthread.h>
 #include <signal.h>
+#ifdef __APPLE__
+# include <TargetConditionals.h>
+#endif
 #include "unixlib.h"
 #include "wine/unixlib.h"
 #include "wine/wow64window.h"
@@ -631,6 +635,12 @@ extern void paneport_process_ended( unsigned int client, unsigned int id, unsign
 extern void paneport_server_ended(void);
 extern void paneport_wake_reaper(void);
 extern int paneport_start_reaper(void);
+
+/* a class of NtSetInformationProcess for the programs of Paneport's test harness, which no app has */
+#if !defined(__APPLE__) || !TARGET_OS_IPHONE
+# define ProcessPaneportHarnessCall ((PROCESSINFOCLASS)1003)
+extern NTSTATUS paneport_harness_call( void *info, ULONG size );
+#endif
 
 /* the parts of a process's record that go with it, once its last thread has left */
 extern void file_reap_process( struct ntdll_process *process );

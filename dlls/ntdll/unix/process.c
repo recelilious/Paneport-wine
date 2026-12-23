@@ -5,6 +5,7 @@
  * Copyright 2018, 2020 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: keeps the execute flags, the error mode and the process cookie in the record of the process, and wakes the reaper when a process ends itself.
  * Changed for Paneport on 2026-12-22 and 2026-12-23: starts a child as threads of the one Unix process in single-process mode, when the session's rules let it run, and counts the memory of a process there by its own views.
+ * Changed for Paneport on 2026-12-23: hands the class of the test harness to unix_process.c, in every build but those for iOS.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1786,6 +1787,10 @@ NTSTATUS WINAPI NtWow64QueryInformationProcess64( HANDLE handle, PROCESSINFOCLAS
 NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size )
 {
     unsigned int ret = STATUS_SUCCESS;
+
+#ifdef ProcessPaneportHarnessCall
+    if (class == ProcessPaneportHarnessCall) return paneport_harness_call( info, size );
+#endif
 
     switch (class)
     {
