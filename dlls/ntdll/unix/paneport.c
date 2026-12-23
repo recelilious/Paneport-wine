@@ -904,9 +904,11 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
  * after it, would undo that change. A thread at its user boundary waits for its suspension to
  * end, and its user state stays until it runs again. A thread in an interruptible wait reports
  * TH_STATE_WAITING too, though it is still inside its system call: paneport_interrupt_thread
- * therefore aborts an abort-safe wait first, so that the thread leaves its call and parks at its
- * boundary before its state is read. Returns FALSE when the thread did not get there in about
- * 100 ms. It waits for the kernel alone, never for a lock that the thread may hold.
+ * therefore aborts the call first, so that a thread whose wait the abort ends leaves its call and
+ * parks at its boundary before its state is read. A wait that goes on through the abort cannot be
+ * told from that here, and the thread is still in its call when this returns TRUE. Returns FALSE when
+ * the thread did not get there in about 100 ms. It waits for the kernel alone, never for a lock that
+ * the thread may hold.
  */
 static BOOL wait_for_user_boundary( unsigned int tid )
 {
@@ -936,7 +938,7 @@ static BOOL wait_for_user_boundary( unsigned int tid )
  * only for the kernel to bring the thread to its user boundary.
  *
  * The thread's system call is aborted safely right after each suspension, and the read waits
- * until the thread has reached its user boundary: an abort-safe wait then ends with the call's
+ * until the thread has reached its user boundary: a wait that the abort ends has the call's
  * result or restart written into the user state that is read, and an abort-woken thread runs
  * its kernel path to the boundary before the read, never between the read and the write. Once
  * the trampoline's state is written, the call is aborted once more, for a thread that waits in
