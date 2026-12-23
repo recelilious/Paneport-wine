@@ -4,6 +4,7 @@
  * Copyright (C) 2003,2006 Juan Lang
  * Copyright 2021 Huw Davies
  * Changed for Paneport on 2026-12-22: shows adapters without DNS servers where dnsapi has no resolver, and gives the size of the first buffer to dnsapi.
+ * Changed for Paneport on 2026-12-23: shows adapters without DNS servers where the system has none of the wanted family.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1224,7 +1225,8 @@ static DWORD dns_info_alloc( IP_ADAPTER_ADDRESSES *aa, ULONG family, ULONG flags
                 }
             }
             if (servers != (DNS_ADDR_ARRAY *)buf) free( servers );
-            if (err && err != ERROR_NOT_SUPPORTED) return err;
+            /* an adapter without a server of the family has an empty list */
+            if (err && err != ERROR_NOT_SUPPORTED && err != DNS_ERROR_NO_DNS_SERVERS) return err;
         }
 
         aa->DnsSuffix = HeapAlloc( GetProcessHeap(), 0, MAX_DNS_SUFFIX_STRING_LENGTH * sizeof(WCHAR) );
