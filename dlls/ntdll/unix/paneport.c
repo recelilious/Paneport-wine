@@ -753,15 +753,10 @@ void paneport_init_thread( struct thread_data *data, int unix_tid )
  * owned again, and resumes whatever it suspended: the right keeps the name on this thread until the
  * thread has been joined, and a name given out again after that comes with another serial.
  *
- * One gap stays open, between the join of the thread and the server's read of its closed pipes.
- * Until then the server may still use the name, for an interruption that found the slot before or
- * for the thread's priority, and the name may already stand for something else: for another
- * thread, whose priority then changes or which stops for a moment, or for a port that is no
- * thread's. Upstream's get_unix_tid keeps no right either, but there a call that meets such a port
- * fails, while iOS ends an app that sends it a thread's call. The system gives a name out again
- * only after many other uses of its place in the table of names, all of which would have to come
- * within that time. The gap closes when the server gives the right back, once it has handled the
- * thread's end.
+ * The server may use the name for longer, until it has read the thread's closed pipes: for an
+ * interruption that found the slot before, or for the thread's priority. It has a right of its own
+ * for that time (set_unix_tid in server/thread.c), so the name stands for no other port before. A
+ * thread's call to such a port would be more than an error here, because iOS ends the app for it.
  */
 void paneport_exit_thread( struct thread_data *data )
 {
