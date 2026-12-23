@@ -3,7 +3,7 @@
  *
  * Copyright 2003, 2006, 2011 Juan Lang
  * Copyright 2021 Huw Davies
- * Changed for Paneport on 2026-12-22: builds without the routing headers that the iPhoneOS SDK lacks, and frees the interface messages at their start.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: builds without the routing headers that the iPhoneOS SDK lacks, frees the interface messages at their start, and forgets the interfaces that went away.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -309,6 +309,24 @@ static struct if_entry *add_entry( UINT index, char *name )
     return entry;
 }
 
+/* Take out the interfaces that went away. A new one can get the index or the name of an old one. */
+static void remove_old_entries( const struct if_nameindex *indices )
+{
+    struct if_entry *entry, *next;
+    const struct if_nameindex *current;
+
+    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &if_list, struct if_entry, entry )
+    {
+        for (current = indices; current->if_index; current++)
+            if (current->if_index == entry->if_index && !strcmp( current->if_name, entry->if_unix_name )) break;
+        if (current->if_index) continue;
+
+        list_remove( &entry->entry );
+        free( entry->if_name );
+        free( entry );
+    }
+}
+
 static unsigned int update_if_table( void )
 {
     struct if_nameindex *indices, *entry;
@@ -320,6 +338,8 @@ static unsigned int update_if_table( void )
         ERR( "if_nameindex failed, errno %d.\n", errno );
         return 0;
     }
+
+    remove_old_entries( indices );
 
     for (entry = indices; entry->if_index; entry++)
     {
@@ -686,7 +706,7 @@ done:
     return ret;
 }
 
-BOOL convert_luid_to_unix_name( const NET_LUID *luid, const char **unix_name )
+BOOL convert_luid_to_unix_name( const NET_LUID *luid, char *unix_name, UINT size )
 {
     struct if_entry *entry;
     BOOL ret = FALSE;
@@ -700,7 +720,7 @@ BOOL convert_luid_to_unix_name( const NET_LUID *luid, const char **unix_name )
         {
             if (entry->if_luid.Value == luid->Value)
             {
-                *unix_name = entry->if_unix_name;
+                memcpy( unix_name, entry->if_unix_name, min( size, sizeof(entry->if_unix_name) ) );
                 ret = TRUE;
                 goto done;
             }

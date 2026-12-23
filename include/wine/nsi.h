@@ -1,6 +1,6 @@
 /*
  * Copyright 2021 Huw Davies
- * Changed for Paneport on 2026-12-22: adds the Unix calls of nsiproxy.so that nsi.dll makes itself in single-process mode.
+ * Changed for Paneport on 2026-12-22 and 2026-12-23: adds the Unix calls of nsiproxy.so that nsi.dll makes itself in single-process mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -489,7 +489,8 @@ struct nsiproxy_request_notification
 };
 
 /* Paneport's single-process mode has no driver host that serves these ioctls, so nsi.dll makes them
- * as a Unix call of nsiproxy.so. The arguments are the same for 32-bit and 64-bit callers. */
+ * as a Unix call of nsiproxy.so. The arguments have one layout, and a 32-bit caller puts its
+ * 32-bit pointers in them, which the library converts. */
 
 #define NSIPROXY_UNIX_IN_PROCESS_INIT   6  /* succeeds in single-process mode only */
 #define NSIPROXY_UNIX_IN_PROCESS_IOCTL  7
