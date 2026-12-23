@@ -490,8 +490,8 @@ static int wait_select_reply( int wait_fd[2], void *cookie )
     {
         int ret;
 
-        /* In single-process mode a thread that another one suspends has to leave its wait and hand
-         * its registers over. Apple's read goes on through the interruption, its poll ends
+        /* In single-process mode thread control may have to take the thread out of its wait, such as
+         * when it ends the thread. Apple's read goes on through the interruption, its poll ends
          * (paneport_interrupt_thread). Nobody else reads the pipe, so the read then finds the reply. */
         if (paneport_mode)
         {

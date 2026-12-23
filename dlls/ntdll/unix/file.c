@@ -8,7 +8,7 @@
  * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no vnode types and no device types of the file system.
  * Changed for Paneport on 2026-12-21: asks the lookup cache of lookup_cache.c before it reads a folder to find a name by another case.
  * Changed for Paneport on 2026-12-22: keeps the listings of open folders in the record of the process, and lists a folder through its descriptor, without a change of the Unix process's current directory.
- * Changed for Paneport on 2026-12-23: takes a thread that has been ended out of its wait for a file.
+ * Changed for Paneport on 2026-12-23: takes a thread that has been ended out of its wait for a file, and in single-process mode lets one stop or run a system APC in that wait.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -5741,6 +5741,25 @@ static inline int get_next_io_timeout( const struct io_timeouts *timeouts, ULONG
 }
 
 
+/* wait until a synchronous read or write can go on. In single-process mode the thread may stop and run
+ * system APCs there. It may be ended there too, so not when it has a descriptor to close. */
+static int poll_synchronous_fd( struct pollfd *pfd, int timeout, BOOL needs_close )
+{
+    struct thread_data *data = get_thread_data();
+    int ret;
+
+    if (needs_close) return poll( pfd, 1, timeout );
+    if (!begin_parked_wait( data ))
+    {
+        errno = EINTR;  /* the thread has been ended, which the caller looks for next */
+        return -1;
+    }
+    ret = poll( pfd, 1, timeout );
+    end_parked_wait( data );
+    return ret;
+}
+
+
 /* retrieve the avail_mode flag for async reads */
 static NTSTATUS get_io_avail_mode( HANDLE handle, enum server_fd_type type, BOOL *avail_mode )
 {
@@ -6041,7 +6060,7 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
             pfd.fd = unix_handle;
             pfd.events = POLLIN;
 
-            if (!timeout || !(ret = poll( &pfd, 1, timeout )))
+            if (!timeout || !(ret = poll_synchronous_fd( &pfd, timeout, needs_close )))
             {
                 if (total)  /* return with what we got so far */
                     status = STATUS_SUCCESS;
@@ -6352,7 +6371,7 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
             pfd.fd = unix_handle;
             pfd.events = POLLOUT;
 
-            if (!timeout || !(ret = poll( &pfd, 1, timeout )))
+            if (!timeout || !(ret = poll_synchronous_fd( &pfd, timeout, needs_close )))
             {
                 /* return with what we got so far */
                 status = total ? STATUS_SUCCESS : STATUS_TIMEOUT;

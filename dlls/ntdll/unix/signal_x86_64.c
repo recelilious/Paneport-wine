@@ -4,6 +4,7 @@
  * Copyright 1999, 2005 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: keeps how many locks lie below the guest code of a callback.
  * Changed for Paneport on 2026-12-23: in single-process mode, lets a thread that is ended before it has a syscall frame go on to the dispatcher, which ends it.
+ * Changed for Paneport on 2026-12-23: in single-process mode, has a thread that is interrupted in a system call stop at the call's end or before a callback instead of in its middle.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -925,9 +926,9 @@ static void save_context( struct thread_data *data, struct xcontext *xcontext,
 /***********************************************************************
  *           fixup_frame_fpu_state
  *
- * Set FP frame state not saved in __wine_unix_call_dispatcher from sigcontext.
+ * Set FP frame state not saved in __wine_unix_call_dispatcher from the FXSAVE area of a sigcontext.
  */
-static void fixup_frame_fpu_state( struct syscall_frame *frame, const ucontext_t *sigcontext )
+static void fixup_frame_fpu_state( struct syscall_frame *frame, const void *fpu )
 {
     XSAVE_FORMAT xsave;
 
@@ -935,8 +936,8 @@ static void fixup_frame_fpu_state( struct syscall_frame *frame, const ucontext_t
     if (user_shared_data->XState.CompactionEnabled)
         frame->xstate.CompactionMask = 0x8000000000000000 | user_shared_data->XState.EnabledFeatures;
 
-    if (!FPU_sig(sigcontext)) return;
-    memcpy( &xsave, FPU_sig(sigcontext), sizeof(xsave) );
+    if (!fpu) return;
+    memcpy( &xsave, fpu, sizeof(xsave) );
     memcpy( &xsave.XmmRegisters[6], &frame->xsave.XmmRegisters[6], 10 * sizeof(*xsave.XmmRegisters) );
     xsave.MxCsr = frame->xsave.MxCsr;
     frame->xsave = xsave;
@@ -1687,6 +1688,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "movw %ss,0x90(%rsp)\n\t"   /* frame->ss */
                    "movq 0x378(%r13),%r14\n\t" /* thread_data->syscall_frame */
                    "movq %r14,0xa0(%rsp)\n\t"  /* frame->prev_frame */
+                   "movq $0,0x70(%rsp)\n\t"    /* frame->rip, no registers yet */
                    "movq %rsp,0x378(%r13)\n\t" /* thread_data->syscall_frame */
                    "testl $1,0x380(%r13)\n\t"  /* thread_data->syscall_trace */
                    "jz 1f\n\t"
@@ -1700,7 +1702,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "movq %r12,%rdi\n\t"        /* user_rsp */
                    "movq %r15,%rcx\n"          /* func */
                    "1:\tleaq 0x70(%rsp),%rsp\n\t" /* %rsp > frame means no longer inside syscall */
-                   "cmpl $0,0x384(%r13)\n\t"  /* thread_data->killed */
+                   "cmpl $0,0x384(%r13)\n\t"  /* thread_data->killed, stop */
                    "jnz 2f\n\t"
                    /* switch to user stack */
                    "movq %rdi,%rsp\n\t"       /* user_rsp */
@@ -1735,7 +1737,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "jmpq *%rcx\n"          /* func */
                    "2:\tleaq -0x70(%rsp),%rsp\n\t"
                    "pushq $0\n\t"            /* no caller */
-                   "jmp " __ASM_NAME("leave_killed_thread") )
+                   "jmp " __ASM_NAME("leave_marked_callback") )
 
 
 /***********************************************************************
@@ -1842,6 +1844,13 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     data->guest_lock_depth = data->lock_depth;
     status = call_user_mode_callback( rsp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
     data->guest_lock_depth = guest_lock_depth;
+    if (data->callback_refused)
+    {
+        /* the thread has to stop first, and may have another stack pointer then */
+        data->callback_refused = FALSE;
+        stop_at_return();
+        return KeUserModeCallback( id, args, len, ret_ptr, ret_len );
+    }
     return status;
 }
 
@@ -2199,7 +2208,7 @@ static BOOL handle_syscall_trap( struct thread_data *data, ucontext_t *sigcontex
 
         RIP_sig( sigcontext ) = (ULONG64)__wine_unix_call_dispatcher_prolog_end_ptr;
         R10_sig( sigcontext ) = RCX_sig( sigcontext );
-        fixup_frame_fpu_state( frame, sigcontext );
+        fixup_frame_fpu_state( frame, FPU_sig(sigcontext) );
     }
     else if (siginfo->si_code == 4 /* TRAP_HWBKPT */ &&
              (is_inside_syscall( data, RSP_sig(sigcontext) ) ||
@@ -2592,6 +2601,86 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 }
 
 
+/***********************************************************************
+ *           get_syscall_context
+ *
+ * Get the registers that the thread's program made its system call with. fpu is an FXSAVE area, for
+ * what a Unix call does not save.
+ */
+static void get_syscall_context( struct syscall_frame *frame, struct xcontext *context, const void *fpu )
+{
+    context->c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_EXCEPTION_REQUEST;
+    if (frame->restore_flags & RESTORE_FLAGS_INCOMPLETE_FRAME_CONTEXT)
+    {
+        frame->restore_flags &= ~RESTORE_FLAGS_INCOMPLETE_FRAME_CONTEXT;
+        frame->eflags = 0x200;
+        fixup_frame_fpu_state( frame, fpu );
+    }
+    NtGetContextThread( GetCurrentThread(), &context->c );
+    if (xstate_extended_features)
+    {
+        if (user_shared_data->XState.CompactionEnabled)
+            frame->xstate.CompactionMask |= xstate_extended_features;
+        context_init_xstate( &context->c, &frame->xstate );
+    }
+}
+
+
+/***********************************************************************
+ *           suspend_in_syscall
+ *
+ * Hand the registers of the thread's program to the server inside a system call, and wait until the
+ * thread is no longer suspended.
+ */
+static void suspend_in_syscall( struct thread_data *data, struct xcontext *context, const void *fpu )
+{
+    struct syscall_frame *frame = get_syscall_frame( data );
+    ULONG64 saved_compaction;
+    I386_CONTEXT *wow_context;
+
+    get_syscall_context( frame, context, fpu );
+    saved_compaction = frame->xstate.CompactionMask;
+    wait_suspend( &context->c );
+    if (xstate_extended_features) frame->xstate.CompactionMask = saved_compaction;
+    if (context->c.ContextFlags & 0x40)
+    {
+        /* xstate is updated directly in frame's xstate */
+        context->c.ContextFlags &= ~0x40;
+        frame->restore_flags |= 0x40;
+    }
+    if ((wow_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))
+         && (wow_context->ContextFlags & CONTEXT_I386_CONTROL) == CONTEXT_I386_CONTROL)
+    {
+        WOW64_CPURESERVED *cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
+
+        cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
+    }
+    NtSetContextThread( GetCurrentThread(), &context->c );
+}
+
+
+/***********************************************************************
+ *           stop_at_return
+ *
+ * A dispatcher found the calling thread's mark right before the thread goes back to its program, or
+ * enters a callback: the server has interrupted the thread in the middle of its system call. It holds
+ * no lock any more that it had in the call, and does now what the interruption asked for.
+ */
+void stop_at_return(void)
+{
+    struct thread_data *data = get_thread_data();
+    struct xcontext context;
+    XSAVE_FORMAT fpu;
+    sigset_t old_set;
+
+    __asm__ __volatile__( "fxsave64 %0" : "=m" (fpu) );
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+    paneport_stop_now( data );
+    suspend_in_syscall( data, &context, &fpu );
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+}
+
+
 /**********************************************************************
  *		usr1_handler
  *
@@ -2601,55 +2690,35 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
     ucontext_t *sigcontext = _sigcontext;
     struct thread_data *data = init_handler( sigcontext );
+    BOOL in_syscall = is_inside_syscall( data, RSP_sig(sigcontext) );
+    BOOL stop_later = paneport_mode && in_syscall && !is_in_parked_wait( data );
+
+    if (paneport_mode && !stop_later) paneport_stop_now( data );
 
     if (!data->teb)
     {
-        server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
+        if (!stop_later) server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
+        else paneport_stop_later( data, NULL );
     }
-    else if (is_inside_syscall( data, RSP_sig(sigcontext) ))
+    else if (in_syscall)
     {
         struct syscall_frame *frame = get_syscall_frame( data );
-        ULONG64 saved_compaction = 0;
-        I386_CONTEXT *wow_context;
         struct xcontext *context;
 
         context = (struct xcontext *)(((ULONG_PTR)RSP_sig(sigcontext) - 128 /* red zone */ - sizeof(*context)) & ~15);
         if ((char *)context < (char *)get_kernel_stack( data ))
         {
             ERR_(seh)( "kernel stack overflow.\n" );
+            if (stop_later) paneport_stop_later( data, NULL );
             return;
         }
-        context->c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_EXCEPTION_REQUEST;
-        if (frame->restore_flags & RESTORE_FLAGS_INCOMPLETE_FRAME_CONTEXT)
+        if (!stop_later) suspend_in_syscall( data, context, FPU_sig(sigcontext) );
+        else if (frame->rip)
         {
-            frame->restore_flags &= ~RESTORE_FLAGS_INCOMPLETE_FRAME_CONTEXT;
-            frame->eflags = 0x200;
-            fixup_frame_fpu_state( frame, sigcontext );
+            get_syscall_context( frame, context, FPU_sig(sigcontext) );
+            paneport_stop_later( data, &context->c );
         }
-        NtGetContextThread( GetCurrentThread(), &context->c );
-        if (xstate_extended_features)
-        {
-            if (user_shared_data->XState.CompactionEnabled)
-                frame->xstate.CompactionMask |= xstate_extended_features;
-            context_init_xstate( &context->c, &frame->xstate );
-            saved_compaction = frame->xstate.CompactionMask;
-        }
-        wait_suspend( &context->c );
-        if (xstate_extended_features) frame->xstate.CompactionMask = saved_compaction;
-        if (context->c.ContextFlags & 0x40)
-        {
-            /* xstate is updated directly in frame's xstate */
-            context->c.ContextFlags &= ~0x40;
-            frame->restore_flags |= 0x40;
-        }
-        if ((wow_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))
-             && (wow_context->ContextFlags & CONTEXT_I386_CONTROL) == CONTEXT_I386_CONTROL)
-        {
-            WOW64_CPURESERVED *cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
-
-            cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
-        }
-        NtSetContextThread( GetCurrentThread(), &context->c );
+        else paneport_stop_later( data, NULL );  /* a callback's frame, before its dispatcher looks for the mark */
     }
     else
     {
@@ -3328,8 +3397,8 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_CFI(".cfi_remember_state\n\t")
                    __ASM_CFI_CFA_IS_AT2(rcx, 0xa8, 0x01) /* frame->syscall_cfa */
                    "leaq 0x70(%rcx),%rsp\n\t"      /* %rsp > frame means no longer inside syscall */
-                   "cmpl $0,0x384(%r13)\n\t"       /* thread_data->killed */
-                   "jnz " __ASM_LOCAL_LABEL("leave_killed") "\n\t"
+                   "cmpl $0,0x384(%r13)\n\t"       /* thread_data->killed, stop */
+                   "jnz " __ASM_LOCAL_LABEL("leave_marked") "\n\t"
 #if defined(__linux__) || defined(__FreeBSD__)
                    "movb $1,0x340(%r13)\n\t"       /* amd64_thread_data()->syscall_dispatch */
                    "movw 0x338(%r13),%dx\n"        /* amd64_thread_data()->fs */
@@ -3490,10 +3559,20 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "movq %rsp,%rcx\n\t"
                    "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n"
 
-                   /* a thread of single-process mode that has been ended; %rcx is its syscall frame */
-                   __ASM_LOCAL_LABEL("leave_killed") ":\n\t"
+                   /* a thread of single-process mode that has been ended or has to stop first;
+                    * %rcx is its syscall frame, %rax what the call returns */
+                   __ASM_LOCAL_LABEL("leave_marked") ":\n\t"
                    "movq %rcx,%rsp\n\t"
-                   "pushq $0\n\t"               /* no caller */
+                   "leaq 0x98(%rcx),%rbp\n\t"
+                   "cmpb $0,0x384(%r13)\n\t"       /* thread_data->killed */
+                   "jnz 1f\n\t"
+                   "pushq %rax\n\t"
+                   "pushq %rcx\n\t"
+                   "call " __ASM_NAME("stop_at_return") "\n\t"
+                   "popq %rcx\n\t"
+                   "popq %rax\n\t"
+                   "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n"
+                   "1:\tpushq $0\n\t"               /* no caller */
                    "jmp " __ASM_NAME("leave_killed_thread") )
 
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
@@ -3618,8 +3697,8 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "movq %rsp,%rcx\n\t"
                    __ASM_CFI_CFA_IS_AT2(rcx, 0xa8, 0x01) /* frame->syscall_cfa */
                    "leaq 0x70(%rcx),%rsp\n\t"      /* %rsp > frame means no longer inside syscall */
-                   "cmpl $0,0x384(%r13)\n\t"       /* thread_data->killed */
-                   "jnz " __ASM_LOCAL_LABEL("leave_killed") "\n\t"
+                   "cmpl $0,0x384(%r13)\n\t"       /* thread_data->killed, stop */
+                   "jnz " __ASM_LOCAL_LABEL("leave_marked") "\n\t"
                    "ldmxcsr 0xd8(%rcx)\n\t"        /* frame->xsave.MxCsr */
                    "movdqa 0x1c0(%rcx),%xmm6\n\t"
                    "movdqa 0x1d0(%rcx),%xmm7\n\t"

@@ -5,6 +5,7 @@
  * Copyright (C) 2006 Ken Thomases for CodeWeavers
  * Changed for Paneport on 2026-11-23: in single-process mode, uses the server's own task port and has the host interrupt threads instead of signaling them.
  * Changed for Paneport on 2026-11-30: builds for iOS, whose SDK has no mach_vm.h and no bootstrap registration.
+ * Changed for Paneport on 2026-12-23: asks for no registers of a thread that it ends in single-process mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -410,7 +411,7 @@ int send_thread_signal( struct thread *thread, int sig )
 
         if (paneport_mode)  /* the thread is one of ours: the host interrupts it without a signal */
         {
-            if (paneport_interrupt_thread( thread->unix_tid, sig )) ret = 0;
+            if (paneport_interrupt_thread( thread->unix_tid, sig, NULL )) ret = 0;
             else errno = ESRCH;
         }
         else if (!mach_port_extract_right( process_port, thread->unix_tid,

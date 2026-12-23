@@ -8,6 +8,7 @@
  * Changed for Paneport on 2026-12-22: in single-process mode, installs its handlers once for all processes, and keeps how many locks lie below the guest code of a callback.
  * Changed for Paneport on 2026-12-23: in single-process mode, lets a thread that is ended before it has a syscall frame go on to the dispatcher, which ends it.
  * Changed for Paneport on 2026-12-23: carries Wine's commit fede0b891ad5 by Jacek Caban, which leaves 16 bytes below the stack pointer alone.
+ * Changed for Paneport on 2026-12-23: in single-process mode, has a thread that is interrupted in a system call stop at the call's end or before a callback instead of in its middle, and reads the registers of its program from its syscall frame meanwhile.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -64,6 +65,7 @@
 #include "wine/asm.h"
 #include "unix_private.h"
 #include "wine/debug.h"
+#include "wine/server_paneport.h"
 #ifdef __APPLE__
 #include <paneport/wine_bridge.h>
 #endif
@@ -951,6 +953,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "mov x1, sp\n\t"
                    "add x8, x29, #0xd0\n\t"
                    "stp x7, x8, [x1, #0x110]\n\t" /* frame->prev_frame,syscall_cfa */
+                   "str xzr, [x1, #0x100]\n\t"    /* frame->pc, no registers yet */
                    "str x1, [x4, #0x378]\n\t"     /* thread_data->syscall_frame */
                    "ldr w11, [x4, #0x380]\n\t"    /* thread_data->syscall_trace */
                    "cbz w11, 1f\n\t"
@@ -964,14 +967,14 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "mov x0, x20\n\t"              /* user_sp */
                    "mov x3, x21\n\t"
                    "mov x4, x22\n"
-                   "1:\tldr w11, [x4, #0x384]\n"  /* thread_data->killed */
+                   "1:\tldr w11, [x4, #0x384]\n"  /* thread_data->killed, stop */
                    __ASM_LOCAL_LABEL("call_user_mode_callback_tested") ":\n\t"
                    "cbnz w11, 2f\n\t"
                    /* switch to user stack */
                    "mov sp, x0\n\t"               /* user_sp */
                    __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") ":\n\t"
                    "br x3\n"
-                   "2:\tbl " __ASM_NAME("leave_killed_thread") )
+                   "2:\tbl " __ASM_NAME("leave_marked_callback") )
 
 
 /***********************************************************************
@@ -1096,6 +1099,13 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     data->guest_lock_depth = data->lock_depth;
     status = call_user_mode_callback( sp, ret_ptr, ret_len, get_process()->pKiUserCallbackDispatcher, data->teb );
     data->guest_lock_depth = guest_lock_depth;
+    if (data->callback_refused)
+    {
+        /* the thread has to stop first, and may have another stack pointer then */
+        data->callback_refused = FALSE;
+        stop_at_return();
+        return KeUserModeCallback( id, args, len, ret_ptr, ret_len );
+    }
     return status;
 }
 
@@ -1455,12 +1465,12 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 #ifdef __APPLE__
 
 /***********************************************************************
- *           is_user_context
+ *           is_dispatcher_exit
  *
- * Whether a signal came in code of the program, or in the last steps of a dispatcher towards it,
- * after the dispatcher's test of the thread's mark.
+ * Whether a thread is in the last steps of a dispatcher towards its program, after the dispatcher's
+ * test of the thread's marks.
  */
-static BOOL is_user_context( struct thread_data *data, ucontext_t *sigcontext )
+static BOOL is_dispatcher_exit( ULONG_PTR pc )
 {
     extern const ULONG_PTR call_user_mode_callback_tested_ptr;
     extern const ULONG_PTR call_user_mode_callback_user_stack_ptr;
@@ -1468,15 +1478,24 @@ static BOOL is_user_context( struct thread_data *data, ucontext_t *sigcontext )
     extern const ULONG_PTR __wine_syscall_dispatcher_user_stack;
     extern const ULONG_PTR __wine_unix_call_dispatcher_tested_ptr;
     extern const ULONG_PTR __wine_unix_call_dispatcher_user_stack;
-    ULONG_PTR pc = PC_sig(sigcontext);
 
-    /* a new thread runs no code of the program before it has its first frame */
-    if (!get_syscall_frame( data )) return FALSE;
-    if (is_inside_signal_stack( data, (void *)SP_sig(sigcontext) )) return FALSE;
-    if (!is_inside_syscall( data, SP_sig(sigcontext) )) return TRUE;
     return ((pc >= call_user_mode_callback_tested_ptr && pc <= call_user_mode_callback_user_stack_ptr) ||
             (pc >= __wine_syscall_dispatcher_tested_ptr && pc <= __wine_syscall_dispatcher_user_stack) ||
             (pc >= __wine_unix_call_dispatcher_tested_ptr && pc <= __wine_unix_call_dispatcher_user_stack));
+}
+
+
+/***********************************************************************
+ *           is_user_context
+ *
+ * Whether a signal came in code of the program, or in the last steps of a dispatcher towards it.
+ */
+static BOOL is_user_context( struct thread_data *data, ucontext_t *sigcontext )
+{
+    /* a new thread runs no code of the program before it has its first frame */
+    if (!get_syscall_frame( data )) return FALSE;
+    if (is_inside_signal_stack( data, (void *)SP_sig(sigcontext) )) return FALSE;
+    return !is_inside_syscall( data, SP_sig(sigcontext) ) || is_dispatcher_exit( PC_sig(sigcontext) );
 }
 
 
@@ -1494,6 +1513,90 @@ static void end_paneport_handler( struct thread_data *data, ucontext_t *sigconte
     if (is_user_context( data, sigcontext )) SP_sig(sigcontext) = (ULONG_PTR)get_syscall_frame( data );
     else if (!data->parked || data->lock_depth) return;
     PC_sig(sigcontext) = (ULONG_PTR)leave_killed_thread;
+}
+
+
+/***********************************************************************
+ *           read_wow_registers
+ *
+ * Reads the registers of a 32-bit program's thread from another thread. The thread keeps them in
+ * memory of the program's (get_cpu_area).
+ */
+static BOOL read_wow_registers( struct thread_data *data, I386_CONTEXT *context )
+{
+    const ULONG_PTR align = TYPE_ALIGNMENT(I386_CONTEXT) - 1;
+    WOW64_CPURESERVED *ptr, cpu;
+
+    if (!paneport_read_memory( &ptr, &data->teb->TlsSlots[WOW64_TLS_CPURESERVED], sizeof(ptr) )) return FALSE;
+    if (!paneport_read_memory( &cpu, ptr, sizeof(cpu) ) || cpu.Machine != IMAGE_FILE_MACHINE_I386) return FALSE;
+    if (!paneport_read_memory( context, (void *)(((ULONG_PTR)(ptr + 1) + align) & ~align), sizeof(*context) ))
+        return FALSE;
+    context->ContextFlags &= ~(CONTEXT_I386_XSTATE & ~CONTEXT_i386);  /* it would lie behind the context */
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           paneport_interrupt_call
+ *
+ * The server's interruption of a thread in a system call, on the server's thread, while the kernel keeps
+ * the thread suspended with this sp and pc. The thread may hold any lock, such as the allocator's, so it
+ * goes on. It gets the mark that has it stop before it goes back to its program (stop_at_return), and
+ * the server gets the registers of the program right here, from the thread's syscall frame.
+ *
+ * This takes no lock and allocates nothing, and what lies in the program's memory goes through the
+ * kernel, since the program may have freed or protected it. Returns 0 when the interruption has to run on
+ * the thread instead: in its program, in the last steps of a dispatcher towards it, in a signal handler,
+ * and for system APCs in a wait where the thread holds no lock.
+ */
+int paneport_interrupt_call( struct thread_data *data, ULONG64 sp, ULONG64 pc, struct context_data *contexts )
+{
+    const USHORT machine = data->process->image_info.Machine;
+    const ULONG_PTR stack = (ULONG_PTR)get_kernel_stack( data );
+    struct teb_data *teb_data = get_teb_data( data );
+    const BYTE stop = TRUE;
+    CHPE_V2_CPU_AREA_INFO *chpe_ptr, chpe;
+    struct syscall_frame *frame;
+    BOOL in_emulator = FALSE;
+    CONTEXT context;
+    I386_CONTEXT wow_context;
+
+    /* a system thread has no program and no mark, and takes its APCs in its waits only */
+    if (!data->teb) return is_in_parked_wait( data ) ? 0 : WINE_PANEPORT_THREAD_INTERRUPTED;
+
+    if (!paneport_read_memory( &frame, &teb_data->syscall_frame, sizeof(frame) ) ||
+        !paneport_read_memory( &chpe_ptr, &data->teb->ChpeV2CpuAreaInfo, sizeof(chpe_ptr) )) return 0;
+    if ((ULONG_PTR)frame < stack || (ULONG_PTR)frame > stack + kernel_stack_size - sizeof(*frame) ||
+        ((ULONG_PTR)frame & 15)) return 0;
+    if (sp < stack || sp > (ULONG_PTR)frame || is_dispatcher_exit( pc )) return 0;
+
+    if (chpe_ptr)
+    {
+        if (!paneport_read_memory( &chpe, chpe_ptr, sizeof(chpe) )) return 0;
+        in_emulator = chpe.SuspendDoorbell && (chpe.InSimulation || chpe.InSyscallCallback);
+    }
+    if (is_in_parked_wait( data ) && (!contexts || in_emulator)) return 0;
+    if (!paneport_write_memory( &teb_data->stop, &stop, sizeof(stop) )) return 0;
+    if (!contexts) return WINE_PANEPORT_THREAD_IN_CALL;
+
+    /* the emulator gives the registers later, and a thread that starts or enters a callback has none yet */
+    if (in_emulator || !frame->pc) return WINE_PANEPORT_THREAD_INTERRUPTED;
+    if (!is_machine_64bit( machine ) && !read_wow_registers( data, &wow_context ))
+        return WINE_PANEPORT_THREAD_INTERRUPTED;
+
+    context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
+    set_context_exception_reporting_flags( &context.ContextFlags, CONTEXT_SERVICE_ACTIVE );
+    memcpy( context.X, frame->x, sizeof(frame->x) );
+    context.Fp   = frame->fp;
+    context.Lr   = frame->lr;
+    context.Sp   = frame->sp;
+    context.Pc   = frame->pc;
+    context.Cpsr = frame->cpsr;
+    context.Fpcr = frame->fpcr;
+    context.Fpsr = frame->fpsr;
+    memcpy( context.V, frame->v, sizeof(context.V) );
+    thread_contexts_to_server( contexts, machine, &context, is_machine_64bit( machine ) ? NULL : &wow_context );
+    return WINE_PANEPORT_THREAD_IN_CALL;
 }
 
 #endif
@@ -1524,6 +1627,64 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
 }
 
 
+/***********************************************************************
+ *           suspend_in_emulator
+ *
+ * Has the emulator stop the calling thread where it knows the registers of the x86-64 program, when the
+ * thread runs in the emulator or in a system call of its. Returns FALSE for another thread.
+ */
+static BOOL suspend_in_emulator( struct thread_data *data )
+{
+    CHPE_V2_CPU_AREA_INFO *chpe = data->teb->ChpeV2CpuAreaInfo;
+
+    if (!chpe || !chpe->SuspendDoorbell || (!chpe->InSimulation && !chpe->InSyscallCallback)) return FALSE;
+
+    if (server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_COOPERATIVE_SUSPEND,
+                       0, NULL, NULL ) == STATUS_THREAD_WAS_SUSPENDED)
+    {
+        *chpe->SuspendDoorbell = -1;
+        arm64_thread_data( data )->suspend_pending = TRUE;
+    }
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           suspend_in_syscall
+ *
+ * Hands the registers of the calling thread's program to the server inside a system call, and waits until
+ * the thread is no longer suspended.
+ */
+static void suspend_in_syscall(void)
+{
+    CONTEXT context;
+
+    context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
+    NtGetContextThread( GetCurrentThread(), &context );
+    wait_suspend( &context );
+    NtSetContextThread( GetCurrentThread(), &context );
+}
+
+
+/***********************************************************************
+ *           stop_at_return
+ *
+ * A dispatcher found the calling thread's mark right before the thread goes back to its program, or
+ * enters a callback: the server has interrupted the thread in the middle of its system call. It holds
+ * no lock any more that it had in the call, and does now what the interruption asked for.
+ */
+void stop_at_return(void)
+{
+    struct thread_data *data = get_thread_data();
+    sigset_t old_set;
+
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+    paneport_stop_now( data );
+    if (!suspend_in_emulator( data )) suspend_in_syscall();
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+}
+
+
 /**********************************************************************
  *		usr1_handler
  *
@@ -1534,7 +1695,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 
     ucontext_t *sigcontext = _sigcontext;
     struct thread_data *data = get_thread_data();
-    CHPE_V2_CPU_AREA_INFO *chpe;
+    BOOL at_entry = FALSE;
     CONTEXT context;
 
     extern const ULONG_PTR __wine_syscall_dispatcher_kernel_stack_ptr;
@@ -1550,12 +1711,14 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     {
         save_syscall_entry_frame( sigcontext );
         PC_sig(sigcontext) = __wine_syscall_dispatcher_kernel_stack_ptr;
+        at_entry = TRUE;
     }
     else if ((ULONG_PTR)__wine_unix_call_dispatcher <= PC_sig(sigcontext) &&
         PC_sig(sigcontext) < __wine_unix_call_dispatcher_kernel_stack_ptr)
     {
         save_syscall_entry_frame( sigcontext );
         PC_sig(sigcontext) = __wine_unix_call_dispatcher_kernel_stack_ptr;
+        at_entry = TRUE;
     }
     else if (PC_sig(sigcontext) == __wine_syscall_dispatcher_user_stack ||
         PC_sig(sigcontext) == __wine_unix_call_dispatcher_user_stack)
@@ -1568,27 +1731,37 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         PC_sig(sigcontext) = REGn_sig(3, sigcontext);
     }
 
+#ifdef __APPLE__
+    if (paneport_mode)
+    {
+        extern const ULONG_PTR call_user_mode_callback_tested_ptr;
+
+        /* the frame of a callback has no registers yet: the dispatcher loads the marks again */
+        if (PC_sig(sigcontext) >= call_user_mode_callback_tested_ptr &&
+            PC_sig(sigcontext) < call_user_mode_callback_user_stack_ptr)
+            PC_sig(sigcontext) = call_user_mode_callback_tested_ptr - 4;
+
+        if (!at_entry && is_inside_syscall( data, SP_sig(sigcontext) ) &&
+            !is_user_context( data, sigcontext ) && !is_in_parked_wait( data ))
+        {
+            paneport_stop_later( data, NULL );
+            return;
+        }
+        paneport_stop_now( data );
+    }
+#endif
+
     if (!data->teb)
     {
         server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
     }
-    else if ((chpe = data->teb->ChpeV2CpuAreaInfo) && chpe->SuspendDoorbell &&
-             (chpe->InSimulation || chpe->InSyscallCallback))
+    else if (suspend_in_emulator( data ))
     {
-        NTSTATUS status = server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_COOPERATIVE_SUSPEND,
-                                         0, NULL, NULL );
-        if (status == STATUS_THREAD_WAS_SUSPENDED)
-        {
-            *chpe->SuspendDoorbell = -1;
-            arm64_thread_data( data )->suspend_pending = TRUE;
-        }
+        /* it stops the thread */
     }
     else if (is_inside_syscall( data, SP_sig(sigcontext) ))
     {
-        context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
-        NtGetContextThread( GetCurrentThread(), &context );
-        wait_suspend( &context );
-        NtSetContextThread( GetCurrentThread(), &context );
+        suspend_in_syscall();
     }
     else
     {
@@ -1750,7 +1923,17 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     sigcontext->uc_mcontext->__ns.__fpcr = frame->fpcr;
     sigcontext->uc_mcontext->__ns.__fpsr = frame->fpsr;
     memcpy( sigcontext->uc_mcontext->__ns.__v, frame->v, sizeof(frame->v) );
-    if (paneport_mode) end_paneport_handler( data, sigcontext );
+    if (paneport_mode)
+    {
+        /* the thread was interrupted after the dispatcher's test of its marks */
+        if (get_teb_data( data )->stop && !is_thread_killed( data ))
+        {
+            enter_signal_handler( data );
+            usr1_handler( SIGUSR1, siginfo, sigcontext );
+            leave_signal_handler( data );
+        }
+        end_paneport_handler( data, sigcontext );
+    }
 #endif
 }
 
@@ -2088,6 +2271,7 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
                    "sub x4, sp, #0x330\n\t"     /* sizeof(struct syscall_frame) */
                    "str x4, [x2, #0x378]\n\t"   /* thread_data->syscall_frame */
                    "1:\tstr wzr, [x4, #0x10c]\n\t" /* frame->restore_flags */
+                   "str xzr, [x4, #0x100]\n\t"  /* frame->pc, no registers yet */
                    "stp xzr, x5, [x4, #0x110]\n\t" /* frame->prev_frame,syscall_cfa */
                    /* switch to kernel stack */
                    "mov sp, x4\n\t"
@@ -2181,7 +2365,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
                    __ASM_TSD_TEB("x16")
-                   "ldr w16, [x16, #0x384]\n"   /* thread_data->killed */
+                   "ldr w16, [x16, #0x384]\n"   /* thread_data->killed, stop */
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_tested") ":\n\t"
                    "cbnz w16, 3f\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
@@ -2236,7 +2420,16 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "mov sp, x17\n\t"
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_user_stack") ":\n\t"
                    "br x16\n"
-                   "3:\tbl " __ASM_NAME("leave_killed_thread") "\n"
+
+                   /* a thread of single-process mode that has been ended or has to stop first;
+                    * x0 is what the call returns */
+                   "3:\ttst w16, #0xff\n\t"     /* thread_data->killed */
+                   "b.ne 4f\n\t"
+                   "mov x20, x0\n\t"
+                   "bl " __ASM_NAME("stop_at_return") "\n\t"
+                   "mov x0, x20\n\t"
+                   "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n"
+                   "4:\tbl " __ASM_NAME("leave_killed_thread") "\n"
 
                    __ASM_LOCAL_LABEL("trace_syscall") ":\n\t"
                    "stp x0, x1, [sp, #-0x40]!\n\t"
@@ -2319,7 +2512,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "mov x0, x2\n\t"             /* args */
                    "blr x16\n\t"
                    __ASM_TSD_TEB("x16")
-                   "ldr w16, [x16, #0x384]\n"   /* thread_data->killed */
+                   "ldr w16, [x16, #0x384]\n"   /* thread_data->killed, stop */
                    __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_tested") ":\n\t"
                    "cbnz w16, 1f\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
@@ -2331,7 +2524,15 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "mov sp, x16\n\t"
                    __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_user_stack") ":\n\t"
                    "br x17\n"
-                   "1:\tbl " __ASM_NAME("leave_killed_thread") )
+
+                   /* as in __wine_syscall_dispatcher, whose return restores what this call saved */
+                   "1:\ttst w16, #0xff\n\t"     /* thread_data->killed */
+                   "b.ne 2f\n\t"
+                   "mov x19, x0\n\t"
+                   "bl " __ASM_NAME("stop_at_return") "\n\t"
+                   "mov x0, x19\n\t"
+                   "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n"
+                   "2:\tbl " __ASM_NAME("leave_killed_thread") )
 
 __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_syscall_dispatcher_kernel_stack_ptr"),
                       __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_kernel_stack") )

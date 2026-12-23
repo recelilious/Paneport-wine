@@ -25,6 +25,7 @@
 
 #include <stdarg.h>
 
+struct context_data;
 struct process;
 
 /* paneport.c: in single-process mode the server runs as a thread of the host's process,
@@ -33,7 +34,7 @@ struct process;
 extern int paneport_mode;
 
 extern char *paneport_get_nls_dir(void);
-extern int paneport_interrupt_thread( unsigned int tid, int sig );
+extern int paneport_interrupt_thread( unsigned int tid, int sig, struct context_data *contexts );
 extern void paneport_process_ended( struct process *process );
 extern void paneport_close_listener(void);
 extern timeout_t paneport_sign_off_timeout(void);

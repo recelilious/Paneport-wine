@@ -5,6 +5,7 @@
  * Changed for Paneport on 2026-12-22: leaves the priority of a Unix thread alone once its thread is gone, and in single-process mode keeps the class of service that the host or ntdll gave it and looks up no thread by the id of a Unix process, which all of them share.
  * Changed for Paneport on 2026-12-23: moves the addresses that a 32-bit program gives for another process's memory into that process's window, and in single-process mode repeats the interruption of a thread until the thread has answered it.
  * Changed for Paneport on 2026-12-23: carries Wine's commit 3d15b75cfa11 by Alexandre Julliard, which clears the error when a descriptor is found.
+ * Changed for Paneport on 2026-12-23: in single-process mode, takes the registers of a thread that goes on with its system call, and gives such a thread a system APC only when no other can run it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -122,8 +123,10 @@ struct context
     struct object          *sync;       /* sync object for wait/signal */
     unsigned int            status;     /* status of the context */
     int                     cooperative;/* waiting for the cooperative suspend */
+    int                     in_call;    /* the thread still runs the system call from which the registers are */
     struct context_data     regs[2];    /* context data */
 };
+#define IN_CALL_COOKIE (~(client_ptr_t)0)  /* no wait of the system call gives the registers back */
 #define CTX_NATIVE  0  /* context for native machine */
 #define CTX_WOW     1  /* context if thread is inside WoW */
 
@@ -508,6 +511,7 @@ static struct context *create_thread_context( struct thread *thread )
     context->sync        = NULL;
     context->status      = STATUS_PENDING;
     context->cooperative = 0;
+    context->in_call     = 0;
     memset( &context->regs, 0, sizeof(context->regs) );
     context->regs[CTX_NATIVE].machine = native_machine;
 
@@ -1008,26 +1012,88 @@ static void set_thread_info( struct thread *thread,
 }
 
 static void repeat_interruption( void *private );
+static void copy_context( struct context_data *to, const struct context_data *from, unsigned int flags );
 
-/* have a thread run its system APCs or hand its registers over. A signal stays pending until the
- * thread takes it, but what single-process mode has in its place can come before the thread enters
- * a wait in the kernel, which then goes on. So it is repeated until the thread has answered. */
+/* store the registers of a thread in its context. The thread gets back what others change of them with
+ * the end of the wait of this cookie. */
+static void set_context_registers( struct thread *thread, const struct context_data *native_context,
+                                   const struct context_data *wow_context, client_ptr_t cookie )
+{
+    struct context *ctx = thread->context;
+
+    if (ctx->status == STATUS_PENDING)
+    {
+        /* if context was modified in pending state, discard irrelevant changes */
+        if (wow_context) ctx->regs[CTX_NATIVE].flags &= ~ctx->regs[CTX_WOW].flags;
+        else ctx->regs[CTX_WOW].flags = ctx->regs[CTX_WOW].machine = 0;
+    }
+    if (native_context)
+    {
+        copy_context( &ctx->regs[CTX_NATIVE], native_context,
+                      native_context->flags & ~(ctx->regs[CTX_NATIVE].flags | system_flags) );
+    }
+    if (wow_context)
+    {
+        ctx->regs[CTX_WOW].machine = thread->process->machine;
+        copy_context( &ctx->regs[CTX_WOW], wow_context, wow_context->flags & ~ctx->regs[CTX_WOW].flags );
+    }
+    ctx->status = STATUS_SUCCESS;
+    ctx->cooperative = 0;
+    ctx->in_call = (cookie == IN_CALL_COOKIE);
+    thread->suspend_cookie = cookie;
+    signal_sync( ctx->sync );
+}
+
+/* interrupt a thread of single-process mode, which takes no signal. A signal stays pending until the
+ * thread takes it, but what this mode has in its place can come before the thread enters a wait in the
+ * kernel, which then goes on. So it is repeated until the thread has answered. */
+static int interrupt_paneport_thread( struct thread *thread )
+{
+    struct context_data regs[2];
+    int ret, need_context = thread->context && thread->context->status == STATUS_PENDING;
+    timeout_t delay = TICKS_PER_SEC / 10;
+
+    if (thread->unix_pid == -1 || thread->unix_tid == -1) return WINE_PANEPORT_THREAD_GONE;
+
+    ret = paneport_interrupt_thread( thread->unix_tid, SIGUSR1, need_context ? regs : NULL );
+    if (debug_level) fprintf( stderr, "%04x: *interrupted* result=%d\n", thread->id, ret );
+    switch (ret)
+    {
+    case WINE_PANEPORT_THREAD_GONE:
+        return ret;
+    case WINE_PANEPORT_THREAD_BUSY:
+        delay = TICKS_PER_SEC / 1000;
+        break;
+    case WINE_PANEPORT_THREAD_IN_CALL:
+        if (!need_context) break;
+        /* the thread brings the registers itself when these are not of its process's kind */
+        if (regs[0].machine != native_machine ||
+            (regs[1].machine && regs[1].machine != thread->process->machine)) break;
+        set_context_registers( thread, &regs[0], regs[1].machine ? &regs[1] : NULL, IN_CALL_COOKIE );
+        if (list_empty( &thread->system_apc )) return ret;
+        break;
+    }
+    /* the call may have waited 100 ms for the thread, and others need the server before the next */
+    if (thread->interrupt_timeout) remove_timeout_user( thread->interrupt_timeout );
+    set_current_time();
+    thread->interrupt_timeout = add_timeout_user( -delay, repeat_interruption, thread );
+    return ret;
+}
+
+/* have a thread run its system APCs or hand its registers over */
 static int interrupt_thread( struct thread *thread )
 {
-    if (!send_thread_signal( thread, SIGUSR1 )) return 0;
-    if (paneport_mode && !thread->interrupt_timeout)
-    {
-        /* the call may have waited 100 ms for the thread, and others need the server before the next */
-        set_current_time();
-        thread->interrupt_timeout = add_timeout_user( -TICKS_PER_SEC / 10, repeat_interruption, thread );
-    }
-    return 1;
+    if (paneport_mode) return interrupt_paneport_thread( thread );
+    return send_thread_signal( thread, SIGUSR1 );
 }
 
 /* stop a thread (at the Unix level) */
 void stop_thread( struct thread *thread )
 {
     if (thread->context) return;  /* already suspended, no need for a signal */
+    /* a system thread never runs a program's code, and stopped elsewhere it could hold a lock that
+     * every process of single-process mode needs */
+    if (paneport_mode && thread->is_system) return;
     if (!(thread->context = create_thread_context( thread ))) return;
     /* can't stop a thread while initialisation is in progress */
     if (is_process_init_done(thread->process)) interrupt_thread( thread );
@@ -1500,7 +1566,9 @@ static inline struct list *get_apc_queue( struct thread *thread, enum apc_type t
 /* check if thread is currently waiting for a (system) apc */
 static inline int is_in_apc_wait( struct thread *thread )
 {
-    return (is_thread_suspended( thread ) || (thread->wait && (thread->wait->flags & SELECT_INTERRUPTIBLE)));
+    if (thread->wait && (thread->wait->flags & SELECT_INTERRUPTIBLE)) return 1;
+    if (thread->context && thread->context->in_call) return 0;  /* it only stops once its system call is done */
+    return is_thread_suspended( thread );
 }
 
 /* callback for the repetition of an interruption; it ends with the answer, which an emulator gives
@@ -1541,14 +1609,16 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
         }
         if (!thread)
         {
-            /* then use the first one that accepts a signal */
+            /* then use the first one that accepts a signal, and one that runs a system call only when
+             * there is no other: it takes the APC once the call is done or waits */
             LIST_FOR_EACH_ENTRY( candidate, &process->thread_list, struct thread, proc_entry )
             {
-                if (interrupt_thread( candidate ))
-                {
-                    thread = candidate;
-                    break;
-                }
+                int ret;
+
+                if (paneport_mode && candidate->is_system) continue;
+                if (!(ret = interrupt_thread( candidate ))) continue;
+                if (!thread || ret != WINE_PANEPORT_THREAD_IN_CALL) thread = candidate;
+                if (ret != WINE_PANEPORT_THREAD_IN_CALL) break;
             }
         }
         if (!thread) return 0;  /* nothing found */
@@ -2075,28 +2145,13 @@ DECL_HANDLER(select)
 
         if ((ctx = current->context))
         {
-            if (ctx->status != STATUS_PENDING) goto invalid_param;
-            /* if context was modified in pending state, discard irrelevant changes */
-            if (wow_context) ctx->regs[CTX_NATIVE].flags &= ~ctx->regs[CTX_WOW].flags;
-            else ctx->regs[CTX_WOW].flags = ctx->regs[CTX_WOW].machine = 0;
+            /* the registers from the thread's system call may be here already; those that another
+             * thread has changed since then stay */
+            if (ctx->status != STATUS_PENDING && !ctx->in_call) goto invalid_param;
         }
         else if (!(current->context = create_thread_context( current ))) return;
 
-        ctx = current->context;
-        if (native_context)
-        {
-            copy_context( &ctx->regs[CTX_NATIVE], native_context,
-                          native_context->flags & ~(ctx->regs[CTX_NATIVE].flags | system_flags) );
-        }
-        if (wow_context)
-        {
-            ctx->regs[CTX_WOW].machine = current->process->machine;
-            copy_context( &ctx->regs[CTX_WOW], wow_context, wow_context->flags & ~ctx->regs[CTX_WOW].flags );
-        }
-        ctx->status = STATUS_SUCCESS;
-        ctx->cooperative = 0;
-        current->suspend_cookie = req->cookie;
-        signal_sync( ctx->sync );
+        set_context_registers( current, native_context, wow_context, req->cookie );
     }
 
     if (!req->cookie) goto invalid_param;
