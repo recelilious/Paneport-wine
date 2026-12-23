@@ -6,7 +6,7 @@
  * Copyright 1999, 2000 Juergen Schmied
  * Copyright 2003 Eric Pouech
  * Changed for Paneport on 2026-12-22: keeps the keyed event, the cache of in-process synchronization objects and the request for a timer resolution in the record of the process.
- * Changed for Paneport on 2026-12-23: in single-process mode, waits on an address for most of a long sleep, which the server can interrupt on Apple's systems too.
+ * Changed for Paneport on 2026-12-23: in single-process mode, waits on an address for most of a long sleep, which the server can interrupt on Apple's systems too, and measures a relative sleep by a clock that nobody sets.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2517,13 +2517,12 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
     else
     {
         LARGE_INTEGER now;
-        timeout_t when, diff;
+        timeout_t when = timeout->QuadPart, diff;
+        BOOL relative = when < 0;
 
-        if ((when = timeout->QuadPart) < 0)
-        {
-            NtQuerySystemTime( &now );
-            when = now.QuadPart - when;
-        }
+        /* a long sleep has several parts, and a change of the system's time must not make a relative
+         * one longer or shorter */
+        if (relative) when = monotonic_counter() - when;
 
         /* Note that we yield after establishing the desired timeout, but
            we only care about the result of the yield for zero timeouts */
@@ -2534,7 +2533,8 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
         {
             BOOL done;
 
-            NtQuerySystemTime( &now );
+            if (relative) now.QuadPart = monotonic_counter();
+            else NtQuerySystemTime( &now );
             diff = (when - now.QuadPart + 9) / 10;
             if (diff <= 0) break;
             if (!begin_parked_wait( data )) return STATUS_THREAD_IS_TERMINATING;
