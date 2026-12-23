@@ -3,6 +3,8 @@
  *
  * Copyright 2004 Huw Davies
  *
+ * Changed for Paneport on 2026-12-22: also works with a FreeType that is linked statically.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -26,7 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#ifdef SONAME_LIBFREETYPE
+#if defined(SONAME_LIBFREETYPE) || defined(HAVE_STATIC_FREETYPE)
 
 #ifdef HAVE_FT2BUILD_H
 #include <ft2build.h>
@@ -1036,7 +1038,7 @@ done:
     exit(0);
 }
 
-#else /* SONAME_LIBFREETYPE */
+#else /* SONAME_LIBFREETYPE || HAVE_STATIC_FREETYPE */
 
 int main(int argc, char **argv)
 {
@@ -1044,4 +1046,4 @@ int main(int argc, char **argv)
     exit(1);
 }
 
-#endif /* SONAME_LIBFREETYPE */
+#endif /* SONAME_LIBFREETYPE || HAVE_STATIC_FREETYPE */

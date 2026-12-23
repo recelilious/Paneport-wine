@@ -3,6 +3,8 @@
  *
  * Copyright 2014-2017 Nikolay Sivov for CodeWeavers
  *
+ * Changed for Paneport on 2026-12-22: also works with a FreeType that is linked statically, and gives each font object an FT_Library of its own.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -43,12 +45,10 @@
 
 #include "dwrite_private.h"
 
-#ifdef SONAME_LIBFREETYPE
+#if defined(SONAME_LIBFREETYPE) || defined(HAVE_STATIC_FREETYPE)
 
 WINE_DEFAULT_DEBUG_CHANNEL(dwrite);
 
-static void *ft_handle = NULL;
-static FT_Library library = 0;
 typedef struct
 {
     FT_Int major;
@@ -56,7 +56,12 @@ typedef struct
     FT_Int patch;
 } FT_Version_t;
 
+#ifdef HAVE_STATIC_FREETYPE
+#define MAKE_FUNCPTR(f) static typeof(f) * const p##f = f
+#else
+static void *ft_handle = NULL;
 #define MAKE_FUNCPTR(f) static typeof(f) * p##f = NULL
+#endif
 MAKE_FUNCPTR(FT_Activate_Size);
 MAKE_FUNCPTR(FT_Done_Face);
 MAKE_FUNCPTR(FT_Done_FreeType);
@@ -114,7 +119,9 @@ static BOOL freetype_glyph_has_contours(FT_Face face)
 static NTSTATUS process_attach(void *args)
 {
     FT_Version_t FT_Version;
+    FT_Library library;
 
+#ifndef HAVE_STATIC_FREETYPE
     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
     if (!ft_handle)
     {
@@ -152,42 +159,60 @@ static NTSTATUS process_attach(void *args)
     LOAD_FUNCPTR(FT_Outline_Translate)
     LOAD_FUNCPTR(FT_Set_Pixel_Sizes)
 #undef LOAD_FUNCPTR
+#endif /* HAVE_STATIC_FREETYPE */
 
     if (pFT_Init_FreeType(&library) != 0)
     {
         ERR("Can't init FreeType library\n");
+#ifndef HAVE_STATIC_FREETYPE
         dlclose(ft_handle);
         ft_handle = NULL;
+#endif
         return STATUS_UNSUCCESSFUL;
     }
     pFT_Library_Version(library, &FT_Version.major, &FT_Version.minor, &FT_Version.patch);
+    pFT_Done_FreeType(library);
 
     TRACE("FreeType version is %d.%d.%d\n", FT_Version.major, FT_Version.minor, FT_Version.patch);
     return STATUS_SUCCESS;
 
+#ifndef HAVE_STATIC_FREETYPE
 sym_not_found:
     WINE_MESSAGE("Wine cannot find certain functions that it needs from FreeType library.\n");
     dlclose(ft_handle);
     ft_handle = NULL;
     return STATUS_UNSUCCESSFUL;
+#endif
 }
 
 static NTSTATUS process_detach(void *args)
 {
-    pFT_Done_FreeType(library);
     return STATUS_SUCCESS;
 }
 
+/* In single-process mode several processes share this library's data, one after the other or at the
+ * same time, so no FT_Library is kept in it: each face owns the one that it was made with, which
+ * release_font_object takes from the face's glyph slot. */
 static NTSTATUS create_font_object(void *args)
 {
     struct create_font_object_params *params = args;
+    FT_Library library;
     FT_Face face = NULL;
     FT_Error fterror;
+
+    *params->object = 0;
+
+    if ((fterror = pFT_Init_FreeType(&library)) != FT_Err_Ok)
+    {
+        WARN("Failed to init FreeType, error %d.\n", fterror);
+        return STATUS_UNSUCCESSFUL;
+    }
 
     fterror = pFT_New_Memory_Face(library, params->data, params->size, params->index, &face);
     if (fterror != FT_Err_Ok)
     {
         WARN("Failed to create a face object, error %d.\n", fterror);
+        pFT_Done_FreeType(library);
         return STATUS_UNSUCCESSFUL;
     }
 
@@ -199,7 +224,14 @@ static NTSTATUS create_font_object(void *args)
 static NTSTATUS release_font_object(void *args)
 {
     struct release_font_object_params *params = args;
-    pFT_Done_Face(FaceFromObject(params->object));
+    FT_Face face = FaceFromObject(params->object);
+    FT_Library library;
+
+    if (!face) return STATUS_SUCCESS;
+
+    library = face->glyph->library;
+    pFT_Done_Face(face);
+    pFT_Done_FreeType(library);
     return STATUS_SUCCESS;
 }
 
@@ -592,11 +624,11 @@ static NTSTATUS freetype_get_aliased_glyph_bitmap(struct get_glyph_bitmap_params
         ft_bitmap.buffer = params->bitmap;
 
         /* Note: FreeType will only set 'black' bits for us. */
-        if (pFT_Outline_New(library, src->n_points, src->n_contours, &copy) == 0) {
+        if (pFT_Outline_New(glyph->library, src->n_points, src->n_contours, &copy) == 0) {
             pFT_Outline_Copy(src, &copy);
             pFT_Outline_Translate(&copy, -bbox->left << 6, bbox->bottom << 6);
-            pFT_Outline_Get_Bitmap(library, &copy, &ft_bitmap);
-            pFT_Outline_Done(library, &copy);
+            pFT_Outline_Get_Bitmap(glyph->library, &copy, &ft_bitmap);
+            pFT_Outline_Done(glyph->library, &copy);
         }
     }
     else if (glyph->format == FT_GLYPH_FORMAT_BITMAP) {
@@ -638,11 +670,11 @@ static NTSTATUS freetype_get_aa_glyph_bitmap(struct get_glyph_bitmap_params *par
         ft_bitmap.buffer = params->bitmap;
 
         /* Note: FreeType will only set 'black' bits for us. */
-        if (pFT_Outline_New(library, src->n_points, src->n_contours, &copy) == 0) {
+        if (pFT_Outline_New(glyph->library, src->n_points, src->n_contours, &copy) == 0) {
             pFT_Outline_Copy(src, &copy);
             pFT_Outline_Translate(&copy, -bbox->left << 6, bbox->bottom << 6);
-            pFT_Outline_Get_Bitmap(library, &copy, &ft_bitmap);
-            pFT_Outline_Done(library, &copy);
+            pFT_Outline_Get_Bitmap(glyph->library, &copy, &ft_bitmap);
+            pFT_Outline_Done(glyph->library, &copy);
         }
     }
     else if (glyph->format == FT_GLYPH_FORMAT_BITMAP) {
@@ -734,7 +766,7 @@ static NTSTATUS get_glyph_advance(void *args)
     return STATUS_SUCCESS;
 }
 
-#else /* SONAME_LIBFREETYPE */
+#else /* SONAME_LIBFREETYPE || HAVE_STATIC_FREETYPE */
 
 static NTSTATUS process_attach(void *args)
 {
@@ -793,7 +825,7 @@ static NTSTATUS get_design_glyph_metrics(void *args)
     return STATUS_NOT_IMPLEMENTED;
 }
 
-#endif /* SONAME_LIBFREETYPE */
+#endif /* SONAME_LIBFREETYPE || HAVE_STATIC_FREETYPE */
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {

@@ -7,6 +7,7 @@ dnl Changed for Paneport on 2026-11-27: links the macOS loader with the SDK that
 dnl Changed for Paneport on 2026-11-30: configures for the iPhoneOS SDK, which has no IOKit registry, CoreServices, DiskArbitration, ApplicationServices or AppKit.
 dnl Changed for Paneport on 2026-12-03: builds the display driver of single-process mode, wineios.drv, for macOS and iOS.
 dnl Changed for Paneport on 2026-12-05: builds winecoreaudio.drv on iOS too, with the frameworks that iOS has.
+dnl Changed for Paneport on 2026-12-22: builds dwrite's Unix library and sfnt2fon with a FreeType that is linked statically, with --with-freetype=static.
 
 m4_define(WINE_VERSION,regexp(m4_include(VERSION),[version \([-.0-9A-Za-z]+\)],[\1]))
 
@@ -1769,13 +1770,28 @@ then
         [AC_CHECK_HEADERS([ft2build.h])
         if test "$ac_cv_header_ft2build_h" = "yes"
         then
-            WINE_CHECK_SONAME(freetype,FT_Init_FreeType,,[FREETYPE_LIBS=""])
+            if test "x$with_freetype" = xstatic
+            then
+                dnl FREETYPE_LIBS names a static library, so there is no soname. win32u, which only
+                dnl loads FreeType by its soname, is built without it.
+                AC_CACHE_CHECK([for a static FreeType],wine_cv_static_freetype,
+                    [AC_LINK_IFELSE([AC_LANG_CALL([],[FT_Init_FreeType])],
+                                    [wine_cv_static_freetype=yes],[wine_cv_static_freetype=no])])
+                if test "$wine_cv_static_freetype" = yes
+                then
+                    AC_DEFINE(HAVE_STATIC_FREETYPE, 1, [Define to 1 if FreeType is linked statically.])
+                else
+                    FREETYPE_LIBS=""
+                fi
+            else
+                WINE_CHECK_SONAME(freetype,FT_Init_FreeType,,[FREETYPE_LIBS=""])
+            fi
         else
             FREETYPE_CFLAGS=""
             FREETYPE_LIBS=""
         fi])
 fi
-WINE_ERROR_WITH(freetype,[test "x$ac_cv_lib_soname_freetype" = x],
+WINE_ERROR_WITH(freetype,[test "x$ac_cv_lib_soname_freetype" = x -a "x$wine_cv_static_freetype" != xyes],
                 [FreeType ${notice_platform}development files not found. Fonts will not be built.],
                 [enable_fonts])
 
