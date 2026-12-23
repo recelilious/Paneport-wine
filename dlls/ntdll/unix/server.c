@@ -496,7 +496,15 @@ static int wait_select_reply( int wait_fd[2], void *cookie )
         {
             struct pollfd pfd = { .fd = wait_fd[0], .events = POLLIN };
 
-            if (poll( &pfd, 1, -1 ) == -1 && errno == EINTR) continue;
+            if (poll( &pfd, 1, -1 ) == -1)
+            {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN)  /* Apple's system has no memory for the call at the moment */
+                {
+                    usleep( 1000 );
+                    continue;
+                }
+            }
         }
         ret = read( wait_fd[0], &reply, sizeof(reply) );
         if (ret == sizeof(reply))
