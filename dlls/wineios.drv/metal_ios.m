@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
@@ -79,14 +80,32 @@ struct view
 
 static struct view *views;        /* the newest first */
 
-/* The drawables that a swapchain has and whose command buffers are not complete yet. A thread can
- * end while it has one. The wait for them therefore has an end, after which the counter starts
- * anew in another generation, and the old drawables no longer count. */
-static unsigned int pending_presents, generation;
-static pthread_cond_t presents_done = PTHREAD_COND_INITIALIZER;
-static const char generation_key;
+/* A drawable that a swapchain has and whose command buffer is not complete yet. The thread that
+ * took it can end before it presents it, or between the present and the commit, and then nobody
+ * brings it back. The driver therefore knows whose it is, and a wait has an end, after which the
+ * drawables of that time no longer count: a completion that comes later finds no entry with its
+ * number. */
+struct present
+{
+    struct present *next;
+    unsigned int    number;       /* never given twice, unlike the entry's address */
+    pthread_t       thread;       /* the one that took the drawable, while thread_ended is not set */
+    int             presented;    /* present_drawable had it: its command buffer may be on the GPU */
+    int             thread_ended;
+};
 
-static const unsigned int wait_seconds = 2;
+static struct present *presents;
+static unsigned int last_number;
+static pthread_cond_t presents_done = PTHREAD_COND_INITIALIZER;
+static const char number_key;
+
+/* Set to anything but NULL in a thread that took a drawable, for the key's destructor. */
+static pthread_key_t presenter_key;
+static pthread_once_t presenter_once = PTHREAD_ONCE_INIT;
+static int presenter_key_valid;
+
+/* how long a wait lasts at most, and from when only the GPU can end it */
+static const unsigned int wait_ms = 2000, ended_wait_ms = 500;
 
 
 static struct view *layer_owner(void)
@@ -109,36 +128,119 @@ int iosdrv_view_owns_layer( const void *view )
 }
 
 
-static void finish_present( unsigned int present_generation )
+/* With the lock held, as everything on presents. */
+static void finish_present( unsigned int number )
 {
-    if (present_generation != generation || !pending_presents) return;
-    if (!--pending_presents) pthread_cond_broadcast( &presents_done );
+    struct present **link, *present;
+
+    for (link = &presents; (present = *link); link = &present->next)
+    {
+        if (present->number != number) continue;
+        *link = present->next;
+        free( present );
+        pthread_cond_broadcast( &presents_done );  /* only drawables of ended threads may be left */
+        return;
+    }
+}
+
+/* The destructor of presenter_key: a thread that took drawables ends, by itself or by thread
+ * control, which ends it with pthread_exit wherever it is. What it did not present never comes
+ * back, and what it presented comes back only if it committed the command buffer. */
+static void presenter_ended( void *arg )
+{
+    struct present **link, *present;
+
+    iosdrv_lock();
+    for (link = &presents; (present = *link); )
+    {
+        if (!present->thread_ended && pthread_equal( present->thread, pthread_self() ))
+        {
+            if (!present->presented)
+            {
+                *link = present->next;
+                free( present );
+                continue;
+            }
+            present->thread_ended = 1;
+        }
+        link = &present->next;
+    }
+    pthread_cond_broadcast( &presents_done );  /* a wait may be over, or shorter now */
+    iosdrv_unlock();
+}
+
+static void create_presenter_key(void)
+{
+    presenter_key_valid = !pthread_key_create( &presenter_key, presenter_ended );
+}
+
+/* Whether the threads of all drawables that are out have ended, so that only the GPU is left. */
+static int presenters_ended(void)
+{
+    const struct present *present;
+
+    for (present = presents; present; present = present->next) if (!present->thread_ended) return 0;
+    return 1;
+}
+
+static struct timespec time_in( unsigned int milliseconds )
+{
+    struct timespec time;
+
+    clock_gettime( CLOCK_REALTIME, &time );
+    time.tv_sec += milliseconds / 1000;
+    time.tv_nsec += (milliseconds % 1000) * 1000000;
+    if (time.tv_nsec >= 1000000000)
+    {
+        time.tv_sec++;
+        time.tv_nsec -= 1000000000;
+    }
+    return time;
 }
 
 /***********************************************************************
  *           iosdrv_wait_presents
  *
  * Waits until the GPU is done with every drawable that a swapchain has. Gives the lock up while it
- * waits, so the caller reads the state afterwards. The host's main thread calls it in a detach.
+ * waits, so the caller reads the state afterwards. The host's main thread calls it in a detach,
+ * and the player sees a wait there as an app that hangs at the end of a game. Once the threads
+ * that took the drawables have ended, the wait lasts only as long as the GPU may still need for
+ * frames that were committed.
  */
 void iosdrv_wait_presents(void)
 {
-    struct timespec deadline;
+    struct timespec deadline = time_in( wait_ms );
+    int ended = 0;
 
-    clock_gettime( CLOCK_REALTIME, &deadline );
-    deadline.tv_sec += wait_seconds;
-    while (pending_presents)
+    while (presents)
     {
+        if (!ended && presenters_ended())
+        {
+            struct timespec sooner = time_in( ended_wait_ms );
+
+            if (sooner.tv_sec < deadline.tv_sec ||
+                (sooner.tv_sec == deadline.tv_sec && sooner.tv_nsec < deadline.tv_nsec)) deadline = sooner;
+            ended = 1;
+        }
         if (iosdrv_wait( &presents_done, &deadline ) != ETIMEDOUT) continue;
-        pending_presents = 0;
-        generation++;
+        while (presents)
+        {
+            struct present *present = presents;
+
+            fprintf( stderr, "[wineios] gave up a drawable that was %s and whose thread %s\n",
+                     present->presented ? "presented" : "not presented",
+                     present->thread_ended ? "has ended" : "still runs" );
+            presents = present->next;
+            free( present );
+        }
+        pthread_cond_broadcast( &presents_done );  /* another thread may wait as well */
     }
 }
 
 /* For the main thread, which sets the layer's properties only while no swapchain has a drawable. */
 int iosdrv_presents_pending(void)
 {
-    return pending_presents != 0;
+    return presents != NULL;
 }
 
 
@@ -236,18 +338,22 @@ static void *next_drawable( void *handle )
 {
     struct view *view = handle;
     id<CAMetalDrawable> drawable = nil;
+    struct present *present = NULL;
     CAMetalLayer *layer;
-    unsigned int present_generation;
+    unsigned int number = 0;
     sigset_t old_set, pending_set;
-    int presents;
+    int turn;
 
     iosdrv_lock();
-    presents = iosdrv_layer_get() && view->device && layer_owner() == view && iosdrv_layer_has( view->request );
+    turn = iosdrv_layer_get() && view->device && layer_owner() == view && iosdrv_layer_has( view->request );
     iosdrv_unlock();
-    if (presents) iosdrv_wait_for_present();
+    if (turn) iosdrv_wait_for_present();
 
     /* no thread ends inside QuartzCore, which the host's main thread uses too */
     iosdrv_block_signals( &old_set );
+    pthread_once( &presenter_once, create_presenter_key );
+    /* without the key the driver would not learn of the thread's end, and waits as for one that runs */
+    if (presenter_key_valid) pthread_setspecific( presenter_key, &presenter_key );
     iosdrv_lock();
     layer = iosdrv_layer_get();
     if (!layer || !view->device || layer_owner() != view) layer = nil;
@@ -261,9 +367,15 @@ static void *next_drawable( void *handle )
                                                   view->colorspace, view->size.width, view->size.height );
         layer = nil;
     }
+    if (layer && !(present = calloc( 1, sizeof(*present) ))) layer = nil;
     [layer retain];
-    if (layer) pending_presents++;
-    present_generation = generation;
+    if (layer)
+    {
+        number = present->number = ++last_number;
+        present->thread = pthread_self();
+        present->next = presents;
+        presents = present;
+    }
     iosdrv_unlock();
 
     if (layer)
@@ -276,15 +388,15 @@ static void *next_drawable( void *handle )
         if (drawable)
         {
             /* a Wine thread may have no autorelease pool, so nothing here is autoreleased */
-            NSNumber *number = [[NSNumber alloc] initWithUnsignedInt:present_generation];
+            NSNumber *object = [[NSNumber alloc] initWithUnsignedInt:number];
 
-            objc_setAssociatedObject( drawable, &generation_key, number, OBJC_ASSOCIATION_RETAIN_NONATOMIC );
-            [number release];
+            objc_setAssociatedObject( drawable, &number_key, object, OBJC_ASSOCIATION_RETAIN_NONATOMIC );
+            [object release];
         }
         else
         {
             iosdrv_lock();
-            finish_present( present_generation );
+            finish_present( number );
             iosdrv_unlock();
         }
     }
@@ -300,15 +412,19 @@ static void present_drawable( void *command_buffer, void *handle, double minimum
 {
     id<MTLCommandBuffer> commands = command_buffer;
     id<CAMetalDrawable> drawable = handle;
-    unsigned int present_generation = [objc_getAssociatedObject( drawable, &generation_key ) unsignedIntValue];
+    unsigned int number = [objc_getAssociatedObject( drawable, &number_key ) unsignedIntValue];
+    struct present *present;
     sigset_t old_set;
 
     /* no thread ends inside Metal or QuartzCore, as in next_drawable */
     iosdrv_block_signals( &old_set );
+    iosdrv_lock();
+    for (present = presents; present; present = present->next) if (present->number == number) present->presented = 1;
+    iosdrv_unlock();
     [commands addCompletedHandler:^(id<MTLCommandBuffer> completed)
     {
         iosdrv_lock();
-        finish_present( present_generation );
+        finish_present( number );
         iosdrv_unlock();
     }];
     if (minimum_duration > 0.0) [commands presentDrawable:drawable afterMinimumDuration:minimum_duration];
