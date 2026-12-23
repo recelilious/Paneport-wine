@@ -640,7 +640,6 @@ extern int paneport_start_reaper(void);
 #if !defined(__APPLE__) || !TARGET_OS_IPHONE
 # define ProcessPaneportHarnessCall ((PROCESSINFOCLASS)1003)
 extern NTSTATUS paneport_harness_call( void *info, ULONG size );
-extern NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_ptr, ULONG *ret_len );
 #endif
 
 /* the parts of a process's record that go with it, once its last thread has left */
