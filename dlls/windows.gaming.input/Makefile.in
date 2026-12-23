@@ -1,9 +1,11 @@
+# Changed for Paneport on 2026-12-23: builds bridge.c and imports win32u.
 MODULE = windows.gaming.input.dll
-IMPORTS = combase uuid user32 dinput8 setupapi hid
+IMPORTS = combase uuid user32 win32u dinput8 setupapi hid
 
 SOURCES = \
 	async.c \
 	async_private.idl \
+	bridge.c \
 	classes.idl \
 	condition_effect.c \
 	constant_effect.c \
