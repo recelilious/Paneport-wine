@@ -6,6 +6,7 @@
  * Copyright 2002 Jaco Greeff
  * Copyright 2002 TransGaming Technologies Inc.
  * Copyright 2004 Mike McCormack for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 3fef3b5d3a57 by James Hawkins, which deletes the files of broken downloads.
  *
  * Ulrich Czekalla
  * Aric Stewart

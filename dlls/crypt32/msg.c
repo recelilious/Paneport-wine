@@ -1,5 +1,6 @@
 /*
  * Copyright 2007 Juan Lang
+ * Changed for Paneport on 2026-12-23: carries Wine's commit a358d7ecf13b by Michael Nelson, which keeps the order of signed attributes.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

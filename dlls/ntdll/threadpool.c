@@ -3,6 +3,7 @@
  *
  * Copyright (c) 2006 Robert Shearman
  * Copyright (c) 2014-2016 Sebastian Lackner
+ * Changed for Paneport on 2026-12-23: carries Wine's commit c37cb58e4c05 by Elizabeth Figura, which keeps idle threads for 60 seconds.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

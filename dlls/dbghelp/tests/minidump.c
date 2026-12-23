@@ -1,5 +1,6 @@
 /*
  * Copyright 2024 Eric Pouech for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit bcff0d4155f3 by Harrison Short, which tests the thread and the stack pointer of a dump.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

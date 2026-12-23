@@ -3,6 +3,7 @@
  *
  * Copyright 2010 Aric Stewart for CodeWeavers
  * Copyright 2014 Nikolay Sivov for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 48e3b996945f by Nikolay Sivov, which sets the script and the language always.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

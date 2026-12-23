@@ -3,6 +3,7 @@
  *
  * Copyright 1993, 1994 Alexandre Julliard
  * Changed for Paneport on 2026-12-03: knows the desktop window that the server created for this process.
+ * Changed for Paneport on 2026-12-23: carries Wine's commits ae5f89804555 by Octavia Togami and e93c13bec081 by Rémi Bernon, which free the bitmaps of icons and flash a window without a wait.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

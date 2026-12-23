@@ -2,6 +2,7 @@
  * File minidump.c - management of dumps (read & write)
  *
  * Copyright (C) 2004-2005, Eric Pouech
+ * Changed for Paneport on 2026-12-23: carries Wine's commit bcff0d4155f3 by Harrison Short, which writes a dump on the calling thread.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

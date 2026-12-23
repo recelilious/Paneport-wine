@@ -1,6 +1,7 @@
 /*
  * Copyright 2009 Vincent Povirk
  * Copyright 2016 Dmitry Timoshkov
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 6d3de83a2482 by Dmitry Timoshkov, which converts 32bppRGB to 32bppBGRA.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

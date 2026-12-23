@@ -4,6 +4,7 @@
  * Copyright 2011 Huw Davies
  * Copyright 2012, 2014-2022 Nikolay Sivov for CodeWeavers
  * Copyright 2014 Aric Stewart for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit bcd4a666e440 by Nikolay Sivov, which passes over font files that are not supported.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

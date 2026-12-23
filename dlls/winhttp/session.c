@@ -1,5 +1,6 @@
 /*
  * Copyright 2008 Hans Leidekker for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 569e6b6a75a2 by Hans Leidekker, which frees the buffer of long headers.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

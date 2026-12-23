@@ -4,6 +4,7 @@
  * Copyright 1998,1999 Lionel Ulmer
  * Copyright 2000-2002 TransGaming Technologies Inc.
  * Copyright 2007 Vitaliy Margolen
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 9e6034969eaa by Connor McAdams, which lets no other messages in while a device is acquired.
  *
  *
  * This library is free software; you can redistribute it and/or

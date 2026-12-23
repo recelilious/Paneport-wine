@@ -2,6 +2,7 @@
  * Copyright 2006 Juan Lang
  * Changed for Paneport on 2026-12-22: asks the host about a chain whose root the root store does not hold.
  * Changed for Paneport on 2026-12-23: takes the exclusive roots from a config without dwExclusiveFlags, too.
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 563aa5f6fe22 by Vishnunithyasoundhar S, which matches addresses in certificates.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

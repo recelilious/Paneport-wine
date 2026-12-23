@@ -2,6 +2,7 @@
  *    Methods for dealing with opentype font tables
  *
  * Copyright 2014 Aric Stewart for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commits 2b3e3d76664e, 8f0ee18cfaa1, 2be977497d01, 691c9e314313, 42725cb3733c and 506b1585dde5 by Nikolay Sivov, which check the tables of fonts.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

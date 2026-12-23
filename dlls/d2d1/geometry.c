@@ -1,5 +1,6 @@
 /*
  * Copyright 2015 Henri Verbeet for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commits 4d0f243727e1, 7de470a0b98e, 1f6d22635121, 6a4a18ba8108 and 0c62a2b16280 by Nikolay Sivov, which repair arcs and rounded corners.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

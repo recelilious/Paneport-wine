@@ -2,6 +2,7 @@
  * IXmlReader implementation
  *
  * Copyright 2010, 2012-2013, 2016-2017 Nikolay Sivov
+ * Changed for Paneport on 2026-12-23: carries Wine's commits 43cd1bd76273, 581ecf5f4180 and b81d6cd02d62 by Nikolay Sivov, which keep characters whole across reads.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

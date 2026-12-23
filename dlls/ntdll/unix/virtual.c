@@ -12,6 +12,7 @@
  * Changed for Paneport on 2026-12-22: reserves a window of 4 GiB of addresses for a 32-bit process and maps the memory of the process there, translates the limits and image bases that are addresses of the process, gives no page of the window execute permission, compares the zero bits of a view with its address in the process, keeps the other memory of such a process above 4 GiB on a host that has memory below, and serves the ARM64EC code allocations of a 32-bit process on ARM64.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
  * Changed for Paneport on 2026-12-23: says in the host's log when the JIT code pool hands out a range for generated code, and finds no room for an aligned view in a reserved area that holds no aligned address.
+ * Changed for Paneport on 2026-12-23: carries Wine's commits dedead43f26e by Brendan Shanks and 45d4eab6918b by Alexandre Julliard, which correct the ends of a thread's stack and keep the workaround for Rosetta to x86-64.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

@@ -2,6 +2,7 @@
  * Server-side file definitions
  *
  * Copyright (C) 2003 Alexandre Julliard
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 7a89cb87c77d by Piotr Caban, which lets a long timeout not overflow.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

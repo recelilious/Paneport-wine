@@ -2,6 +2,7 @@
  * User controls definitions
  *
  * Copyright 2000 Alexandre Julliard
+ * Changed for Paneport on 2026-12-23: carries Wine's commit cd3e9ba0a76a by Abdullah Ahmed, which keeps all 64 bits of a dialog's result.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

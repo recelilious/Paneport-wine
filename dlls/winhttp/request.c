@@ -3,6 +3,7 @@
  * Copyright 2006 Rob Shearman for CodeWeavers
  * Copyright 2008, 2011 Hans Leidekker for CodeWeavers
  * Copyright 2009 Juan Lang
+ * Changed for Paneport on 2026-12-23: carries Wine's commits 569e6b6a75a2, 99b764e0949c and db8ab14355e1 by Hans Leidekker, which take long headers and wait for slow answers.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

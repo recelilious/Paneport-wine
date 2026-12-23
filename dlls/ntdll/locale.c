@@ -3,6 +3,7 @@
  *
  * Copyright 2004, 2019 Alexandre Julliard
  * Changed for Paneport on 2026-12-22: gives the 64-bit PEB the host addresses of the code page tables, for a 32-bit process that has a window.
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 90d140f6ae82 by Alexandre Julliard, which looks for resources of unknown languages, too.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

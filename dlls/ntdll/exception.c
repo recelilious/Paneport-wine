@@ -3,6 +3,7 @@
  *
  * Copyright 1999 Turchanov Sergey
  * Copyright 1999 Alexandre Julliard
+ * Changed for Paneport on 2026-12-23: carries Wine's commit f80250df922c by Alexandre Julliard, which names the module of an address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

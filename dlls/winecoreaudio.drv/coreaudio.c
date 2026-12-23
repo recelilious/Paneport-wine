@@ -8,6 +8,7 @@
  * Changed for Paneport on 2026-12-05: the render callback of the virtual device takes no lock.
  * Changed for Paneport on 2026-12-05: an event-driven stream of the virtual device has at least 100 ms of buffer.
  * Changed for Paneport on 2026-12-05: the outputs of the virtual device are checked for polling streams too.
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 5a66c3e86945 by Paul Gofman, which lets the time of a position not overflow.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

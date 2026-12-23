@@ -3,6 +3,7 @@
  *
  * Copyright 2000 Jon Griffiths
  * Copyright 2005 Juan Lang
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 91c8ca4b612e by Jacek Caban, which stops an unwind at its target.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

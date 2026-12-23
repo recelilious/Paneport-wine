@@ -8,6 +8,7 @@
  * Copyright 2005 Aric Stewart for CodeWeavers
  * Copyright 2006 Robert Shearman for CodeWeavers
  * Copyright 2011 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commits 3fef3b5d3a57 and cdc6f6c94208 by James Hawkins, which stop caching after a write error.
  *
  * Ulrich Czekalla
  * David Hammerton

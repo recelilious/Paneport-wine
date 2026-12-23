@@ -4,6 +4,7 @@
  * Copyright 2002 Aric Stewart
  * Copyright 2004 Mike McCormack
  * Copyright 2005 Hans Leidekker
+ * Changed for Paneport on 2026-12-23: carries Wine's commits 3fef3b5d3a57 and cdc6f6c94208 by James Hawkins, which test the files of broken downloads.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

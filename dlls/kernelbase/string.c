@@ -1,5 +1,6 @@
 /*
  * Copyright 2019 Nikolay Sivov for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 7384c8babcaa by Alex Henrie, which compares no further than the end of a string.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

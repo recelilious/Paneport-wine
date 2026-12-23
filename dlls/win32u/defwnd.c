@@ -4,6 +4,7 @@
  * Copyright 1993, 1996 Alexandre Julliard
  * Copyright 1995 Alex Korobka
  * Copyright 2022 Jacek Caban for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit e93c13bec081 by Rémi Bernon, which frees the bitmaps of icons.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

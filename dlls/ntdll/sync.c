@@ -5,6 +5,7 @@
  * Copyright 1997, 1998, 1999 Alexandre Julliard
  * Copyright 1999, 2000 Juergen Schmied
  * Copyright 2003 Eric Pouech
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 06c0cb5c5ecc by Paul Gofman, which raises nothing when a critical section is left.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

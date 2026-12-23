@@ -1,5 +1,6 @@
 /*
  * Copyright 2020 Andrew Eikum for CodeWeavers
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 8891603b59c1 by Huw Davies, which takes the period from the device.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

@@ -2,6 +2,7 @@
  * Server-side message queues
  *
  * Copyright (C) 2000 Alexandre Julliard
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 77bf09aaa120 by Marc-Aurel Zent, which stops the repeat of a key on a change of the foreground.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

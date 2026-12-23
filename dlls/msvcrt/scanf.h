@@ -7,6 +7,7 @@
  * Copyright 1997,2000, 2003 Uwe Bonnes
  * Copyright 2000 Jon Griffiths
  * Copyright 2002 Daniel Gudbjartsson
+ * Changed for Paneport on 2026-12-23: carries Wine's commit 62621e50bafe by Vishnunithyasoundhar S, which refuses a null file.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
