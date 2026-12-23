@@ -160,12 +160,14 @@ void forget_unix_lock( struct thread_data *data, void *lock )
  * A system call of single-process mode crashed, and goes back to its program with the exception's
  * code. The locks that the call holds would stay held for the other processes too, so this gives
  * them back, and takes the signals off mask that the call blocked. What a lock guards may be half
- * changed, as it is upstream after such a crash.
+ * changed, as it is upstream after such a crash. A thread that has been ended leaves on its way back
+ * to the program, so neither a wait of the call nor its last lock is a place for that any more.
  */
 void paneport_fault_in_call( struct thread_data *data, const EXCEPTION_RECORD *rec, sigset_t *mask )
 {
     int i, depth = data->lock_depth - data->signal_depth;
 
+    end_parked_wait( data );
     for (i = 1; i < NSIG; i++) if (sigismember( &server_block_set, i ) == 1) sigdelset( mask, i );
     if (depth <= data->guest_lock_depth) return;
 
@@ -190,6 +192,7 @@ void paneport_fault_in_call( struct thread_data *data, const EXCEPTION_RECORD *r
         }
     }
     data->lock_depth = depth + data->signal_depth;
+    data->leaving = FALSE;
 }
 
 
