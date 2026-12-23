@@ -6,6 +6,7 @@
  * Changed for Paneport on 2026-11-30: builds for iOS, which has no bootstrap server to send the task port to.
  * Changed for Paneport on 2026-12-22: keeps the connection to the server and the cache of descriptors in the record of the process, which the reaper closes at the process's end in single-process mode, and sets the signals of the server's calls and the machine once.
  * Changed for Paneport on 2026-12-23: fails only the call when no descriptor is free for one that the server sends, and in single-process mode waits for the server in a call that thread control can end, sends no large request whose data cannot be read, and lets a thread that holds a lock go on until it gives that back when a reply went to a bad pointer.
+ * Changed for Paneport on 2026-12-23: in single-process mode, ends only the thread whose descriptor meets the closing socket of its process, and closes the thread's reply pipe once.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1118,7 +1119,7 @@ void CDECL wine_server_send_fd( int fd )
         if ((ret = sendmsg( get_process()->fd_socket, &msghdr, 0 )) == sizeof(data)) return;
         if (ret >= 0) server_protocol_error( "partial write %d\n", ret );
         if (errno == EINTR) continue;
-        if (errno == EPIPE)
+        if (errno == EPIPE || errno == ENOTCONN)  /* Apple's for an end that closes during the call */
         {
             server_ended_thread( 0 );  /* the request that names the descriptor fails too */
             return;
@@ -1728,7 +1729,14 @@ static int init_thread_pipe( struct thread_data *data )
 
     if (server_pipe( reply_pipe ) == -1) server_protocol_perror( "pipe" );
     data->reply_fd = reply_pipe[0];
-    if (server_pipe( data->wait_fd ) == -1) server_protocol_perror( "pipe" );
+    if (server_pipe( data->wait_fd ) == -1)
+    {
+        int err = errno;
+
+        close( reply_pipe[1] );
+        errno = err;
+        server_protocol_perror( "pipe" );
+    }
     enter_unix_lock();  /* the thread closes the end that only it knows before it leaves */
     wine_server_send_fd( reply_pipe[1] );
     wine_server_send_fd( data->wait_fd[1] );
@@ -1768,7 +1776,7 @@ static unsigned int first_server_call( void *req_ptr, int reply_pipe )
         }
         if (!ret) ret = wait_reply( data->reply_fd, req );
     }
-    if (data->killed) close( reply_pipe );
+    if (data->leaving) close( reply_pipe );  /* else the caller does */
     leave_unix_lock();
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     return ret;
