@@ -10,7 +10,7 @@
  * Changed for Paneport on 2026-12-09: keeps the data pages of an image in the JIT code pool in the pool and reprotects them in place, so that nothing in the pool is ever replaced or unmapped, lowers the maximum protection of an image's pages there to read and write for data and to read and execute for code, keeps the images in the last regions of the pool, as many as the host left with the debugger's maximum protection, and counts and logs every call on the pool's memory that the system refuses.
  * Changed for Paneport on 2026-12-18: on Apple silicon, NtFlushInstructionCache invalidates the instruction cache with sys_icache_invalidate on the execute addresses of the JIT code pool and of committed executable views, instead of flushing nothing on iOS, a build for aarch64 with no way to flush fails to compile, and the flushes and their bytes are counted.
  * Changed for Paneport on 2026-12-22: adds the watch of translated code (__wine_watch_code), which protects whole host pages and leaves the protections of Windows as they are, and on Apple silicon without the JIT code pool gives memory that macOS refuses to make writable and executable its other permissions.
- * Changed for Paneport on 2026-12-23: says in the host's log when the JIT code pool hands out a range for generated code.
+ * Changed for Paneport on 2026-12-23: says in the host's log when the JIT code pool hands out a range for generated code, and finds no room for an aligned view in a reserved area that holds no aligned address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2918,8 +2918,10 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size, 
         for (area = find_mem_area( end ); end > limit_low; end = mem_area_end( --area ))
         {
             if (mem_area_state( area ) != AREA_RESERVED) continue;
-            start = ROUND_ADDR( (char *)mem_area_base( area ) + align_mask, align_mask );
-            if ((char *)end - (char *)start < size) continue;
+            start = max( limit_low, mem_area_base( area ));
+            start = ROUND_ADDR( (char *)start + align_mask, align_mask );
+            /* an area without an aligned address ends before start */
+            if (start >= end || (char *)end - (char *)start < size) continue;
             ptr = ROUND_ADDR( (char *)end - size, align_mask );
             break;
         }
@@ -2932,7 +2934,7 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size, 
             if (mem_area_state( area ) != AREA_RESERVED) continue;
             start = ROUND_ADDR( (char *)start + align_mask, align_mask );
             end = min( limit_high, mem_area_end( area ));
-            if ((char *)end - (char *)start < size) continue;
+            if (start >= end || (char *)end - (char *)start < size) continue;
             ptr = start;
             break;
         }
