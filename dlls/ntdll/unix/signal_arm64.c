@@ -10,6 +10,7 @@
  * Changed for Paneport on 2026-12-23: carries Wine's commit fede0b891ad5 by Jacek Caban, which leaves 16 bytes below the stack pointer alone.
  * Changed for Paneport on 2026-12-23: in single-process mode, has a thread that is interrupted in a system call stop at the call's end or before a callback instead of in its middle, and reads the registers of its program from its syscall frame meanwhile.
  * Changed for Paneport on 2026-12-23: marks the spans in which a system call replaces the registers in the syscall frame, and stops an interrupted thread before them.
+ * Changed for Paneport on 2026-12-23: saves FPCR and FPSR in a Unix call.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2553,6 +2554,11 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "stp q10, q11, [x10, #0x1d0]\n\t"
                    "stp q12, q13, [x10, #0x1f0]\n\t"
                    "stp q14, q15, [x10, #0x210]\n\t"
+                   /* a return that restores the frame's registers loads these two as well */
+                   "mrs x9, FPCR\n\t"
+                   "str w9, [x10, #0x128]\n\t"
+                   "mrs x9, FPSR\n\t"
+                   "str w9, [x10, #0x12c]\n\t"
                    "mov x9, sp\n\t"
                    "stp x30, x9, [x10, #0xf0]\n\t"
                    "mrs x9, NZCV\n\t"
