@@ -558,6 +558,13 @@ extern NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_siz
 extern void DECLSPEC_NORETURN leave_killed_thread(void);
 extern void DECLSPEC_NORETURN leave_marked_callback(void);
 extern void stop_at_return(void);
+#if defined(__aarch64__) || defined(__x86_64__)
+extern void begin_frame_change( struct thread_data *data );
+extern void end_frame_change( struct thread_data *data );
+#else  /* no single-process mode */
+static inline void begin_frame_change( struct thread_data *data ) {}
+static inline void end_frame_change( struct thread_data *data ) {}
+#endif
 extern BOOL begin_parked_wait( struct thread_data *data );
 extern void DECLSPEC_NORETURN abort_process( int status );
 extern void DECLSPEC_NORETURN exit_process( int status );

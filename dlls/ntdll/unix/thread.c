@@ -8,6 +8,7 @@
  * Changed for Paneport on 2026-12-22: in single-process mode, a thread that sets its own priority gets the class of service that fits.
  * Changed for Paneport on 2026-12-23: in single-process mode, a thread's memory goes only once the system has ended the thread.
  * Changed for Paneport on 2026-12-23: has a thread that must stop before a callback go back to the callback's start, and gives the server the registers of another thread too.
+ * Changed for Paneport on 2026-12-23: has the server take no registers from the syscall frame while a debugger waits for those of an exception.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1699,6 +1700,7 @@ NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
     if (!peb->BeingDebugged) return 0;  /* no debugger present */
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+    data->frame_changes++;  /* the debugger gets the registers of the exception, not those of this call */
 
     for (i = 0; i < min( rec->NumberParameters, EXCEPTION_MAXIMUM_PARAMETERS ); i++)
         params[i] = rec->ExceptionInformation[i];
@@ -1738,6 +1740,7 @@ NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
         if (NT_SUCCESS(ret)) contexts_from_server( context, server_contexts );
     }
 
+    end_frame_change( data );
     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     return ret;
 }
@@ -1749,7 +1752,16 @@ NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
 NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL first_chance )
 {
     struct thread_data *data = get_thread_data();
-    NTSTATUS status = send_debug_event( data, rec, context, first_chance );
+    NTSTATUS status;
+
+    /* a thread that was interrupted in this call stops now, so that what others have set of its
+     * registers does not get into those of the exception. In a signal handler it goes on. */
+    if (data->teb)
+    {
+        begin_frame_change( data );
+        end_frame_change( data );
+    }
+    status = send_debug_event( data, rec, context, first_chance );
 
     if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
         return NtContinue( context, FALSE );

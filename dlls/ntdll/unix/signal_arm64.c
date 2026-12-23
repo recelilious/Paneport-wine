@@ -399,7 +399,7 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
  * those registers and not into the new ones. A new frame has no registers yet, and a thread that holds a
  * lock stops at the end of the call.
  */
-static void begin_frame_change( struct thread_data *data )
+void begin_frame_change( struct thread_data *data )
 {
     while (!data->frame_changes++)
     {
@@ -415,7 +415,7 @@ static void begin_frame_change( struct thread_data *data )
 /***********************************************************************
  *           end_frame_change
  */
-static void end_frame_change( struct thread_data *data )
+void end_frame_change( struct thread_data *data )
 {
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
     data->frame_changes--;
