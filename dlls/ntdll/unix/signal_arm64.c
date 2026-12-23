@@ -927,7 +927,9 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
  */
 void call_raise_user_exception_dispatcher( struct thread_data *data )
 {
+    begin_frame_change( data );
     get_syscall_frame(data)->pc = (UINT64)get_process()->pKiRaiseUserExceptionDispatcher;
+    end_frame_change( data );
 }
 
 
