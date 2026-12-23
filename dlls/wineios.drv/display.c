@@ -120,8 +120,8 @@ static void set_display( const pp_wine_display_t *new_display )
  * The bridge's display handler, on the host's main thread, which is no thread of Wine: it calls
  * nothing of win32u. When it returns, no present starts into the layer of a detached display,
  * because each present takes the layer under the lock. A drawable that a swapchain got before may
- * be out still: iosdrv_layer_set waits for those, for two seconds at most, since a thread can end
- * while it has one.
+ * be out still: iosdrv_layer_set waits for those, for two seconds at most, and for half a second
+ * once the threads that took them have ended (metal_ios.m).
  *
  * The host holds the lock of its handler meanwhile, and the driver its own, so the handler commits
  * no transaction of Core Animation, which would lay out the app's views under both. It notes the

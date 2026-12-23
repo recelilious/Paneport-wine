@@ -156,6 +156,30 @@ void paneport_window_log( BOOL error, const char *format, ... )
 
 
 /***********************************************************************
+ *           paneport_code_range_log
+ *
+ * Hands a line to the host's log about a range of the JIT code pool that now holds generated
+ * code, for the memory manager. The time counts from the first range of the session, and the
+ * line starts otherwise than the pool's counters, which Paneport's harness finds by their start.
+ * The caller holds virtual_mutex, which also guards the time of the first range.
+ */
+void paneport_code_range_log( size_t size, unsigned int threads, const struct wine_jit_pool_stats *stats )
+{
+    static LONGLONG first;
+    LARGE_INTEGER now;
+
+    NtQueryPerformanceCounter( &now, NULL );
+    if (!first) first = now.QuadPart;
+    paneport_log( PP_WINE_LOG_INFO, "jit code: range %llu process %04x bytes %llu live_ranges %llu "
+                  "live_bytes %llu threads %u ms %llu",
+                  (unsigned long long)stats->allocations, (unsigned int)GetCurrentProcessId(),
+                  (unsigned long long)size, (unsigned long long)(stats->allocations - stats->frees),
+                  (unsigned long long)stats->code_bytes, threads,
+                  (unsigned long long)((now.QuadPart - first) / 10000) );
+}
+
+
+/***********************************************************************
  *           paneport_fatal
  *
  * Ends the app after a failure that the session cannot survive, since single-process mode
