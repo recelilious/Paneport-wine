@@ -5,6 +5,7 @@
  *           1997 Alex Korobka
  * Copyright 2002,2003 Shachar Shemesh
  * Changed for Paneport on 2026-12-22: keeps the fonts and code pages of each Windows process apart, frees them at its end, and counts the lock.
+ * Changed for Paneport on 2026-12-24: with a FreeType that is linked statically, lists no fonts of Wine's data folder, smooths text unless the registry says not to, and calls the font backend only under the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -24,6 +25,8 @@
 #if 0
 #pragma makedep unix
 #endif
+
+#include "config.h"
 
 #include <limits.h>
 #include <stdarg.h>
@@ -191,7 +194,12 @@ static const WCHAR font_assoc_keyW[] =
     '\\','F','o','n','t','A','s','s','o','c'
 };
 
+/* A static FreeType smooths text when the registry says nothing, as SPI_GETFONTSMOOTHING answers. */
+#ifdef HAVE_STATIC_FREETYPE
+static UINT font_smoothing = GGO_GRAY4_BITMAP;
+#else
 static UINT font_smoothing = GGO_BITMAP;
+#endif
 static UINT subpixel_orientation = GGO_GRAY4_BITMAP;
 static BOOL antialias_fakes = TRUE;
 static struct font_gamma_ramp font_gamma_ramp;
@@ -3938,8 +3946,10 @@ static BOOL font_GetCharWidthInfo( PHYSDEV dev, void *ptr )
     }
 
     info->unk = 0;
+    unix_mutex_lock( &font_lock );
     if (!physdev->font->scalable || !font_funcs->get_char_width_info( physdev->font, info ))
         info->lsb = info->rsb = 0;
+    unix_mutex_unlock( &font_lock );
 
     return TRUE;
 }
@@ -3951,13 +3961,17 @@ static BOOL font_GetCharWidthInfo( PHYSDEV dev, void *ptr )
 static DWORD font_GetFontData( PHYSDEV dev, DWORD table, DWORD offset, void *buf, DWORD size )
 {
     struct font_physdev *physdev = get_font_dev( dev );
+    DWORD ret;
 
     if (!physdev->font)
     {
         dev = GET_NEXT_PHYSDEV( dev, pGetFontData );
         return dev->funcs->pGetFontData( dev, table, offset, buf, size );
     }
-    return font_funcs->get_font_data( physdev->font, table, offset, buf, size );
+    unix_mutex_lock( &font_lock );
+    ret = font_funcs->get_font_data( physdev->font, table, offset, buf, size );
+    unix_mutex_unlock( &font_lock );
+    return ret;
 }
 
 
@@ -4008,7 +4022,9 @@ static DWORD font_GetFontUnicodeRanges( PHYSDEV dev, GLYPHSET *glyphset )
         return dev->funcs->pGetFontUnicodeRanges( dev, glyphset );
     }
 
+    unix_mutex_lock( &font_lock );
     num_ranges = font_funcs->get_unicode_ranges( physdev->font, glyphset );
+    unix_mutex_unlock( &font_lock );
     size = offsetof( GLYPHSET, ranges[num_ranges] );
     if (glyphset)
     {
@@ -4764,9 +4780,11 @@ static UINT init_font_options(void)
                 break;
             }
         }
-        if (get_key_value( key, "FontSmoothing", &val ) && val /* enabled */)
+        if (get_key_value( key, "FontSmoothing", &val ))
         {
-            if (get_key_value( key, "FontSmoothingType", &val ) && val == 2 /* FE_FONTSMOOTHINGCLEARTYPE */)
+            if (!val /* disabled */)
+                font_smoothing = GGO_BITMAP;
+            else if (get_key_value( key, "FontSmoothingType", &val ) && val == 2 /* FE_FONTSMOOTHINGCLEARTYPE */)
                 font_smoothing = subpixel_orientation;
             else
                 font_smoothing = GGO_GRAY4_BITMAP;
@@ -6561,9 +6579,13 @@ static void load_file_system_fonts(void)
     get_fonts_win_dir_path( NULL, path );
     load_directory_fonts( path, 0 );
 
-    /* Wine data directory */
+    /* Wine data directory. Not with a static FreeType: every process would open each file there,
+     * and the external fonts' paths would go into the registry. add_system_font_resource still
+     * takes single files from it. */
+#ifndef HAVE_STATIC_FREETYPE
     get_fonts_data_dir_path( NULL, path );
     load_directory_fonts( path, ADDFONT_EXTERNAL_FONT );
+#endif
 
     /* custom paths */
     /* @@ Wine registry key: HKCU\Software\Wine\Fonts */

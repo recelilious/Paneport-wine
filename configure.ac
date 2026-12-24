@@ -8,6 +8,7 @@ dnl Changed for Paneport on 2026-11-30: configures for the iPhoneOS SDK, which h
 dnl Changed for Paneport on 2026-12-03: builds the display driver of single-process mode, wineios.drv, for macOS and iOS.
 dnl Changed for Paneport on 2026-12-05: builds winecoreaudio.drv on iOS too, with the frameworks that iOS has.
 dnl Changed for Paneport on 2026-12-22: builds dwrite's Unix library and sfnt2fon with a FreeType that is linked statically, with --with-freetype=static.
+dnl Changed for Paneport on 2026-12-24: says that win32u takes a static FreeType too.
 
 m4_define(WINE_VERSION,regexp(m4_include(VERSION),[version \([-.0-9A-Za-z]+\)],[\1]))
 
@@ -1772,8 +1773,8 @@ then
         then
             if test "x$with_freetype" = xstatic
             then
-                dnl FREETYPE_LIBS names a static library, so there is no soname. win32u, which only
-                dnl loads FreeType by its soname, is built without it.
+                dnl FREETYPE_LIBS names a static library, so there is no soname. dwrite and win32u,
+                dnl which link it, take HAVE_STATIC_FREETYPE in its place.
                 AC_CACHE_CHECK([for a static FreeType],wine_cv_static_freetype,
                     [AC_LINK_IFELSE([AC_LANG_CALL([],[FT_Init_FreeType])],
                                     [wine_cv_static_freetype=yes],[wine_cv_static_freetype=no])])
