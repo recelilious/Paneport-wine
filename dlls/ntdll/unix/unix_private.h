@@ -18,6 +18,7 @@
  * Changed for Paneport on 2026-12-23: declares paneport_code_range_log.
  * Changed for Paneport on 2026-12-23: gives the mark in the TEB of a thread that has been ended a second byte, for one that stops at the end of its system call.
  * Changed for Paneport on 2026-12-23: declares the call of the test harness's programs, which no build for iOS has.
+ * Changed for Paneport on 2026-12-24: keeps in a thread's data that its SIGABRT comes from the abort of unix_process.c.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -309,6 +310,7 @@ struct thread_data
     int          signal_depth;      /* Paneport: its signal handlers that count as a lock */
     BOOL         callback_refused;  /* Paneport: the thread had to stop instead of starting a callback */
     volatile int frame_changes;     /* Paneport: its syscall frame does not hold its program's registers now */
+    BOOL         own_abort;         /* Paneport: its next SIGABRT comes from the abort of unix_process.c */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -595,6 +597,11 @@ extern BOOL paneport_tier_map( void *base, size_t size, int unix_prot );
 extern void paneport_tier_unmap( void *base, size_t size );
 extern unsigned int paneport_umask;
 extern void DECLSPEC_NORETURN paneport_fatal( const char *text );
+#ifdef __APPLE__
+extern void DECLSPEC_NORETURN paneport_abort(void);
+#else
+#define paneport_abort abort
+#endif
 extern void paneport_log( int level, const char *format, ... ) __attribute__((format(printf,2,3)));
 extern void paneport_pool_log( BOOL error, const char *format, ... ) __attribute__((format(printf,2,3)));
 extern void paneport_log_counters(void);
