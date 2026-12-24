@@ -1,5 +1,6 @@
 /*
  * Copyright 2014 Austin English
+ * Changed for Paneport on 2026-12-24: gives a caller with a callback the error of a source that was not created.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -5945,6 +5946,7 @@ static HRESULT resolver_handler_end_create(struct source_resolver *resolver, enu
 
         if (SUCCEEDED(RtwqCreateAsyncResult(queued_result->object, data->pCallback, caller_state, &caller_result)))
         {
+            IRtwqAsyncResult_SetStatus(caller_result, queued_result->hr);
             RtwqInvokeCallback(caller_result);
             IRtwqAsyncResult_Release(caller_result);
         }
@@ -6486,7 +6488,11 @@ static HRESULT resolver_end_create_object(struct source_resolver *resolver, enum
     HRESULT hr;
 
     if (FAILED(hr = IRtwqAsyncResult_GetObject(result, &object)))
-        return hr;
+    {
+        /* No object was created, and the status of the caller's result says why. */
+        HRESULT status = IRtwqAsyncResult_GetStatus(result);
+        return FAILED(status) ? status : hr;
+    }
 
     EnterCriticalSection(&resolver->cs);
 
