@@ -6,7 +6,7 @@
  *
  * This file contains the WineEng* functions.
  *
- * Changed for Paneport on 2026-12-24: also works with a FreeType that is linked statically, which then lists no fonts of its own and keeps the smoothing that a font's gasp table would turn off.
+ * Changed for Paneport on 2026-12-24: also works with a FreeType that is linked statically, which then lists no fonts of its own, falls back to Tahoma and keeps the smoothing that a font's gasp table would turn off.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2048,6 +2048,15 @@ static BOOL fontconfig_enum_family_fallbacks( UINT pitch_and_family, int index,
     RtlUTF8ToUnicodeN( buffer, (LF_FACESIZE - 1) * sizeof(WCHAR), &len, str, strlen(str) );
     buffer[len / sizeof(WCHAR)] = 0;
     return TRUE;
+#elif defined(HAVE_STATIC_FREETYPE)
+    /* the only font for text among Wine's own that is not a bitmap font */
+    static const WCHAR tahomaW[] = {'T','a','h','o','m','a',0};
+
+    if (!index)
+    {
+        memcpy( buffer, tahomaW, sizeof(tahomaW) );
+        return TRUE;
+    }
 #endif
     return FALSE;
 }

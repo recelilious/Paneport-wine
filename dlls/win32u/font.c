@@ -5,7 +5,7 @@
  *           1997 Alex Korobka
  * Copyright 2002,2003 Shachar Shemesh
  * Changed for Paneport on 2026-12-22: keeps the fonts and code pages of each Windows process apart, frees them at its end, and counts the lock.
- * Changed for Paneport on 2026-12-24: with a FreeType that is linked statically, lists no fonts of Wine's data folder, smooths text unless the registry says not to, and calls the font backend only under the lock.
+ * Changed for Paneport on 2026-12-24: with a FreeType that is linked statically, lists no fonts of Wine's data folder, smooths text unless the registry says not to, replaces a missing font by Tahoma whatever its charset, and calls the font backend only under the lock.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2331,6 +2331,21 @@ static struct gdi_font_face *find_matching_face( const LOGFONTW *lf, CHARSETINFO
         }
     }
 
+#ifdef HAVE_STATIC_FREETYPE
+    {
+        /* Wine's own fonts cover few charsets, and none of East Asia. A font of the program that has
+         * the charset comes first, then the fallback family with the letters that it has. Without
+         * this, a bitmap font or the first name of the list, Marlett, would be next. The charset
+         * stays the one asked for, or that of the session, so that the A functions still read the
+         * text of the program with its code page. */
+        FONTSIGNATURE any_charset = {{0}};
+
+        if ((face = find_any_face( lf, csi->fs, FALSE, want_vertical ))) return face;
+        if ((face = find_any_face( lf, any_charset, FALSE, want_vertical ))) return face;
+        if (want_vertical && (face = find_any_face( lf, any_charset, FALSE, FALSE ))) return face;
+    }
+#endif
+
     if ((face = find_any_face( lf, csi->fs, can_use_bitmap, want_vertical ))) return face;
     if (csi->fs.fsCsb[0])
     {
@@ -4440,6 +4455,11 @@ static void get_nearest_charset( const WCHAR *family_name, struct gdi_font_face 
         if (csi->fs.fsCsb[0] & face->fs.fsCsb[0]) return;
         font_link = find_gdi_font_link(family_name);
         if (font_link && (csi->fs.fsCsb[0] & font_link->fs.fsCsb[0])) return;
+#ifdef HAVE_STATIC_FREETYPE
+        /* As on Windows, the A functions read text with the code page of the session in every font
+         * but a symbol font. Few of the fonts here cover it. */
+        if (!(face->fs.fsCsb[0] & FS_SYMBOL)) return;
+#endif
     }
     for (i = 0; i < 32; i++)
     {
