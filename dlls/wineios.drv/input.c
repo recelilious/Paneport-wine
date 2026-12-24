@@ -51,7 +51,8 @@ static pp_wine_input_event_t events[64];
 static UINT events_pos, events_count;
 static BOOL events_lost;     /* the host dropped events, and what is held down has yet to be released */
 static BOOL cursor_late;     /* the cursor's layer has yet to follow the mouse */
-static BOOL picture_late;    /* a button came up, and the picture has yet to follow the windows above */
+static BOOL picture_late;    /* a button came up, and the picture has yet to follow the windows above; atomic,
+                              * as it is set under input_mutex and cleared under the driver's lock */
 
 /* held down now, as the server knows it: the driver releases them when events were lost */
 static BYTE keys_down[256];  /* by usage on HID page 7 */
@@ -209,7 +210,7 @@ static BOOL handle_mouse_button( const pp_wine_input_event_t *event )
     if (!down)
     {
         __atomic_and_fetch( &buttons_down, ~(1 << (button - 1)), __ATOMIC_SEQ_CST );
-        picture_late = TRUE;
+        __atomic_store_n( &picture_late, TRUE, __ATOMIC_SEQ_CST );
     }
     return TRUE;
 }
@@ -319,6 +320,16 @@ static void flush_motion( BOOL *moved )
     *moved = FALSE;
 }
 
+/* Whether the event takes the pointer to the nearer window. While a button is down it does not: a
+ * window that is dragged follows the pointer, and would end elsewhere than the player let it go. */
+static BOOL counts_in_picture( const pp_wine_input_event_t *event )
+{
+    if (event->kind == PP_WINE_INPUT_MOUSE_WHEEL) return !buttons_down;
+    if (!event->state || !event->code || event->code > 5) return FALSE;
+    /* its own bit is there already when the thread that sent it before was ended */
+    return !(buttons_down & ~(1 << (event->code - 1)));
+}
+
 static BOOL handle_event( const pp_wine_input_event_t *event, BOOL *moved )
 {
     struct iosdrv_picture picture;
@@ -334,7 +345,7 @@ static BOOL handle_event( const pp_wine_input_event_t *event, BOOL *moved )
         if (picture_is_part( &picture ))
         {
             flush_motion( moved );
-            keep_in_picture( TRUE );
+            if (counts_in_picture( event )) keep_in_picture( TRUE );
         }
         /* fall through */
     case PP_WINE_INPUT_MOUSE_MOVE:
@@ -423,8 +434,8 @@ void iosdrv_process_input( struct iosdrv_process *process )
         if (!killed)
         {
             mouse |= cursor_late;
-            released |= picture_late;
-            cursor_late = picture_late = FALSE;
+            released |= __atomic_load_n( &picture_late, __ATOMIC_SEQ_CST );
+            cursor_late = FALSE;
         }
         unix_mutex_unlock( &input_mutex );
     } while (!killed && __atomic_load_n( &drain_wanted, __ATOMIC_SEQ_CST ));
@@ -434,8 +445,10 @@ void iosdrv_process_input( struct iosdrv_process *process )
 
     if (released)
     {
+        /* a thread that is ended before it has the lock leaves the note to the next one, and with the
+         * lock it is not ended. The note goes first, since a button can come up meanwhile */
         iosdrv_lock();
-        iosdrv_update_picture();
+        if (__atomic_exchange_n( &picture_late, FALSE, __ATOMIC_SEQ_CST )) iosdrv_update_picture();
         iosdrv_unlock();
     }
     if (mouse) iosdrv_update_cursor_position( TRUE );
