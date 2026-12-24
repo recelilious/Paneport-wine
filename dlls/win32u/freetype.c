@@ -6,6 +6,8 @@
  *
  * This file contains the WineEng* functions.
  *
+ * Changed for Paneport on 2026-12-24: also works with a FreeType that is linked statically, which then lists no fonts of its own and keeps the smoothing that a font's gasp table would turn off.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -40,9 +42,9 @@
 #include <assert.h>
 #include <unistd.h>
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(HAVE_STATIC_FREETYPE)
 #include <CoreText/CoreText.h>
-#endif /* __APPLE__ */
+#endif
 
 #ifdef HAVE_FT2BUILD_H
 #include <ft2build.h>
@@ -70,7 +72,12 @@
 #include "wine/debug.h"
 #include "wine/list.h"
 
-#ifdef SONAME_LIBFREETYPE
+/* A static FreeType has no soname and lists no fonts: win32u finds those itself. */
+#ifdef HAVE_STATIC_FREETYPE
+#undef SONAME_LIBFONTCONFIG
+#endif
+
+#if defined(SONAME_LIBFREETYPE) || defined(HAVE_STATIC_FREETYPE)
 
 WINE_DEFAULT_DEBUG_CHANNEL(font);
 
@@ -85,9 +92,13 @@ static FT_Version_t FT_Version;
 static DWORD FT_SimpleVersion;
 #define FT_VERSION_VALUE(major, minor, patch) (((major) << 16) | ((minor) << 8) | (patch))
 
+#ifdef HAVE_STATIC_FREETYPE
+#define MAKE_FUNCPTR(f) static typeof(f) * const p##f = f
+#else
 static void *ft_handle = NULL;
 
 #define MAKE_FUNCPTR(f) static typeof(f) * p##f = NULL
+#endif
 MAKE_FUNCPTR(FT_Done_Face);
 MAKE_FUNCPTR(FT_Get_Char_Index);
 MAKE_FUNCPTR(FT_Get_First_Char);
@@ -95,7 +106,9 @@ MAKE_FUNCPTR(FT_Get_Next_Char);
 MAKE_FUNCPTR(FT_Get_Sfnt_Name);
 MAKE_FUNCPTR(FT_Get_Sfnt_Name_Count);
 MAKE_FUNCPTR(FT_Get_Sfnt_Table);
+#ifndef HAVE_STATIC_FREETYPE
 MAKE_FUNCPTR(FT_Get_TrueType_Engine_Type);
+#endif
 MAKE_FUNCPTR(FT_Get_WinFNT_Header);
 MAKE_FUNCPTR(FT_Init_FreeType);
 MAKE_FUNCPTR(FT_Library_SetLcdFilter);
@@ -278,6 +291,7 @@ static inline FT_Fixed FT_FixedFromFIXED(FIXED f)
     return (FT_Fixed)((int)f.value << 16 | (unsigned int)f.fract);
 }
 
+#ifndef HAVE_STATIC_FREETYPE
 static BOOL is_hinting_enabled(void)
 {
     static int enabled = -1;
@@ -290,6 +304,7 @@ static BOOL is_hinting_enabled(void)
     }
     return enabled;
 }
+#endif /* HAVE_STATIC_FREETYPE */
 
 static BOOL is_subpixel_rendering_enabled( void )
 {
@@ -1355,7 +1370,7 @@ done:
     if (done_set) pFcStrSetDestroy( done_set );
 }
 
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !defined(HAVE_STATIC_FREETYPE)
 
 static void load_mac_font_callback(const void *value, void *context)
 {
@@ -1454,6 +1469,7 @@ static void load_mac_fonts(void)
 
 static BOOL init_freetype(void)
 {
+#ifndef HAVE_STATIC_FREETYPE
     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
     if(!ft_handle) {
         WINE_MESSAGE(
@@ -1500,11 +1516,14 @@ static BOOL init_freetype(void)
     LOAD_FUNCPTR(FT_Vector_Transform)
     LOAD_FUNCPTR(FT_Vector_Unit)
 #undef LOAD_FUNCPTR
+#endif /* HAVE_STATIC_FREETYPE */
 
     if(pFT_Init_FreeType(&library) != 0) {
         ERR("Can't init FreeType library\n");
+#ifndef HAVE_STATIC_FREETYPE
 	dlclose(ft_handle);
         ft_handle = NULL;
+#endif
 	return FALSE;
     }
     pFT_Library_Version(library,&FT_Version.major,&FT_Version.minor,&FT_Version.patch);
@@ -1525,6 +1544,7 @@ static BOOL init_freetype(void)
 
     return TRUE;
 
+#ifndef HAVE_STATIC_FREETYPE
 sym_not_found:
     WINE_MESSAGE(
       "Wine cannot find certain functions that it needs inside the FreeType\n"
@@ -1534,6 +1554,7 @@ sym_not_found:
     dlclose(ft_handle);
     ft_handle = NULL;
     return FALSE;
+#endif /* HAVE_STATIC_FREETYPE */
 }
 
 /*************************************************************
@@ -1541,7 +1562,9 @@ sym_not_found:
  */
 static void freetype_load_fonts(void)
 {
-#ifdef SONAME_LIBFONTCONFIG
+    /* with a static FreeType, none of the system's */
+#ifdef HAVE_STATIC_FREETYPE
+#elif defined(SONAME_LIBFONTCONFIG)
     load_fontconfig_fonts();
 #elif defined(__APPLE__)
     load_mac_fonts();
@@ -1959,6 +1982,7 @@ static FT_Encoding pick_charmap( FT_Face face, int charset )
     return *encs;
 }
 
+#ifndef HAVE_STATIC_FREETYPE
 static BOOL get_gasp_flags( struct gdi_font *font, WORD *flags )
 {
     FT_Face ft_face = get_ft_face( font );
@@ -2002,6 +2026,7 @@ done:
     free( alloced );
     return ret;
 }
+#endif /* HAVE_STATIC_FREETYPE */
 
 /*************************************************************
  * fontconfig_enum_family_fallbacks
@@ -2139,6 +2164,9 @@ static UINT freetype_get_aa_flags( struct gdi_font *font, UINT aa_flags, BOOL an
     case GGO_GRAY4_BITMAP:
     case GGO_GRAY8_BITMAP:
     case WINE_GGO_GRAY16_BITMAP:
+        /* A static FreeType keeps the smoothing: Wine's Tahoma asks for none up to 16 ppem, the
+         * size of most buttons. */
+#ifndef HAVE_STATIC_FREETYPE
         if ((!antialias_fakes || (!font->fake_bold && !font->fake_italic)) && is_hinting_enabled())
         {
             WORD gasp_flags;
@@ -2149,6 +2177,8 @@ static UINT freetype_get_aa_flags( struct gdi_font *font, UINT aa_flags, BOOL an
                 aa_flags = GGO_BITMAP;
             }
         }
+#endif
+        break;
     }
     return aa_flags;
 }
@@ -3908,11 +3938,11 @@ const struct font_backend_funcs *init_freetype_lib(void)
     return &font_funcs;
 }
 
-#else /* SONAME_LIBFREETYPE */
+#else /* SONAME_LIBFREETYPE || HAVE_STATIC_FREETYPE */
 
 const struct font_backend_funcs *init_freetype_lib(void)
 {
     return NULL;
 }
 
-#endif /* SONAME_LIBFREETYPE */
+#endif /* SONAME_LIBFREETYPE || HAVE_STATIC_FREETYPE */
