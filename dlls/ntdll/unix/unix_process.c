@@ -26,12 +26,14 @@
 
 #include "config.h"
 
+#include <assert.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -200,6 +202,86 @@ void paneport_fault_in_call( struct thread_data *data, const EXCEPTION_RECORD *r
     data->lock_depth = depth + data->signal_depth;
     data->leaving = FALSE;
 }
+
+
+#ifdef __APPLE__
+
+/***********************************************************************
+ *           paneport_abort
+ *
+ * Raises SIGABRT for the two functions below, and for those that may not write to the log or have
+ * written why they end the app: a crash record takes the last error in the log as its message. The
+ * mark tells the handler that the signal does not come from the C library's own abort.
+ */
+void DECLSPEC_NORETURN paneport_abort(void)
+{
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+    sigset_t set;
+
+    if (data) data->own_abort = TRUE;
+    sigemptyset( &set );
+    sigaddset( &set, SIGABRT );
+    pthread_sigmask( SIG_UNBLOCK, &set, NULL );
+    raise( SIGABRT );
+    /* the handler of a program's thread does not come back here, so this is the end of the app */
+    signal( SIGABRT, SIG_DFL );
+    for (;;) raise( SIGABRT );
+}
+
+
+/***********************************************************************
+ *           log_abort
+ *
+ * Says in the log what gave up and where.
+ */
+static void log_abort( const char *text, char *caller )
+{
+    struct thread_data *data = thread_data_key_valid ? get_thread_data() : NULL;
+    const char *library = NULL;
+    Dl_info info = { 0 };
+
+    if (data && data->signal_depth) return;  /* a handler may have interrupted the log or the loader */
+    if (dladdr( caller, &info )) library = strrchr( info.dli_fname, '/' );
+    paneport_log( PP_WINE_LOG_ERROR, "thread %04x: %s at %s+0x%lx", data ? (unsigned int)data->tid : 0,
+                  text, library ? library + 1 : "?", (unsigned long)(caller - (char *)info.dli_fbase) );
+}
+
+
+/***********************************************************************
+ *           abort
+ *
+ * Takes the place of the C library's abort in this library and in every Unix library that links it,
+ * winemetal.so of the graphics layer and LLVM in it among them: each finds this one first.
+ *
+ * Apple's abort blocks the signals of all other threads before it raises its own. Upstream that is
+ * the end of one process anyway. In single-process mode the handler sends the thread back to its
+ * program, and every other thread would stand still at its next fault, for ever. This one leaves the
+ * other threads alone, so only the system call fails in which it was called. On a thread that runs no
+ * program it ends the app, as the C library's does.
+ */
+DECLSPEC_EXPORT void DECLSPEC_NORETURN abort(void)
+{
+    log_abort( "abort called", __builtin_return_address( 0 ) );
+    paneport_abort();
+}
+
+
+/***********************************************************************
+ *           __assert_rtn
+ *
+ * What a failed assertion calls. The C library's ends in its own abort.
+ */
+DECLSPEC_EXPORT void DECLSPEC_NORETURN __assert_rtn( const char *func, const char *file, int line, const char *expr )
+{
+    char text[400];
+
+    snprintf( text, sizeof(text), "assertion failed: %s, function %s, %s:%d", expr, func, file, line );
+    fprintf( stderr, "wine: %s\n", text );
+    log_abort( text, __builtin_return_address( 0 ) );
+    paneport_abort();
+}
+
+#endif
 
 
 /***********************************************************************
@@ -2247,6 +2329,9 @@ struct harness_callback_params
 #define HARNESS_CALLBACK  2  /* call back into guest code */
 #define HARNESS_SLEEP     4  /* work in sleeps of the host, not in a loop on the clock */
 #define HARNESS_MEASURE   8  /* return the descriptors and the memory too */
+#define HARNESS_ABORT    16  /* call abort, under the lock if there is one */
+#define HARNESS_ASSERT   32  /* fail an assertion there */
+#define HARNESS_C_ABORT  64  /* call the abort of the C library there, which ends the app */
 
 static pthread_mutex_t harness_mutex = PTHREAD_MUTEX_INITIALIZER;  /* held for no other purpose */
 static LONG harness_turned_back;
@@ -2255,9 +2340,9 @@ static LONG harness_turned_back;
 /***********************************************************************
  *           paneport_harness_call
  *
- * For the tests of the end of a process only: holds a lock, calls back into guest code and works
- * without a safe point, as functions of the Unix side do, but where and for as long as a test
- * wants it. It guards nothing, and a build for iOS does not have it.
+ * For the tests of the end of a process and of an abort only: holds a lock, calls back into guest
+ * code, works without a safe point and gives up, as functions of the Unix side do, but where and for
+ * as long as a test wants it. It guards nothing, and a build for iOS does not have it.
  */
 NTSTATUS paneport_harness_call( void *info, ULONG size )
 {
@@ -2298,6 +2383,17 @@ NTSTATUS paneport_harness_call( void *info, ULONG size )
             if (flags & HARNESS_SLEEP) usleep( 10000 );  /* a signal ends one of them at most */
         InterlockedExchange( &call->state, 2 );
     }
+    if (flags & HARNESS_ABORT) abort();
+    assert( !(flags & HARNESS_ASSERT) );
+#ifdef __APPLE__
+    if (flags & HARNESS_C_ABORT)
+    {
+        void *library = dlopen( "/usr/lib/libSystem.B.dylib", RTLD_LAZY );
+        void (*c_abort)(void) = library ? dlsym( library, "abort" ) : NULL;
+
+        if (c_abort && c_abort != abort) c_abort();
+    }
+#endif
     /* a thread that was turned back leaves here */
     if (flags & HARNESS_LOCK) unix_mutex_unlock( &harness_mutex );
 

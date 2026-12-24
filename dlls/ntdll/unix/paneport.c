@@ -220,7 +220,7 @@ void paneport_fatal( const char *text )
         bridge->log( PP_WINE_LOG_ERROR, text );
         bridge->unmark_thread();
     }
-    abort();
+    paneport_abort();
 }
 
 
@@ -928,7 +928,7 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
     sigset_t set;
     stack_t ss;
 
-    if (!thread) abort();
+    if (!thread) paneport_abort();
 
     /* Darwin keeps whether a thread runs on its signal stack as a flag, which a signal's
      * delivery sets and only its sigreturn clears. The flag set while the thread was stopped
@@ -955,7 +955,7 @@ void paneport_interrupt_entry( struct paneport_save_area *area )
     sigaddset( &set, SIGUSR2 );
     pthread_sigmask( SIG_UNBLOCK, &set, &thread->mask );
     raise( SIGUSR2 );
-    abort();
+    paneport_abort();
 }
 
 

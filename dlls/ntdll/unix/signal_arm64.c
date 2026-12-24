@@ -12,6 +12,7 @@
  * Changed for Paneport on 2026-12-23: marks the spans in which a system call replaces the registers in the syscall frame, and stops an interrupted thread before them.
  * Changed for Paneport on 2026-12-23: saves FPCR and FPSR in a Unix call.
  * Changed for Paneport on 2026-12-23: has a thread that is interrupted while the emulator is about to bring its registers wait for these.
+ * Changed for Paneport on 2026-12-24: in single-process mode, declines a SIGABRT that does not come from the abort of unix_process.c, which ends the app.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2056,6 +2057,14 @@ static uint32_t paneport_guest_fault( pp_guest_fault_t *fault, void *user_data )
 
     if (fault->thread_mark != PP_THREAD_MARK_GUEST || !data)
         return PP_GUEST_FAULT_DECLINED;
+
+    /* An abort of the C library's own has blocked the signals of all other threads, which would stand
+     * still at their next fault, so it ends the app. The abort of unix_process.c marks its signal. */
+    if (fault->signal == SIGABRT)
+    {
+        if (!data->own_abort) return PP_GUEST_FAULT_DECLINED;
+        data->own_abort = FALSE;
+    }
 
     /* a synchronous fault pending when thread control wrote its trampoline's state comes at the
      * trampoline's entry; the faulting instruction runs again after the interruption */
