@@ -256,8 +256,10 @@ static void log_abort( const char *text, char *caller )
  * Apple's abort blocks the signals of all other threads before it raises its own. Upstream that is
  * the end of one process anyway. In single-process mode the handler sends the thread back to its
  * program, and every other thread would stand still at its next fault, for ever. This one leaves the
- * other threads alone, so only the system call fails in which it was called. On a thread that runs no
- * program it ends the app, as the C library's does.
+ * other threads alone, so only the system call fails in which it was called. A thread of the host or
+ * of the server has no call to go back to, and the app ends, as with the C library's. A system thread
+ * of Wine, such as the timer thread of the sound driver, ends its process, or the app when it holds a
+ * lock.
  */
 DECLSPEC_EXPORT void DECLSPEC_NORETURN abort(void)
 {
