@@ -20,6 +20,7 @@
  * Changed for Paneport on 2026-12-23: declares the call of the test harness's programs, which no build for iOS has.
  * Changed for Paneport on 2026-12-24: keeps in a thread's data that its SIGABRT comes from the abort of unix_process.c.
  * Changed for Paneport on 2026-12-26: declares the waitable timers that a process keeps itself in single-process mode.
+ * Changed for Paneport on 2026-12-26: keeps in a thread's data that its start is over.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -330,6 +331,7 @@ struct thread_data
     BOOL         callback_refused;  /* Paneport: the thread had to stop instead of starting a callback */
     volatile int frame_changes;     /* Paneport: its syscall frame does not hold its program's registers now */
     BOOL         own_abort;         /* Paneport: its next SIGABRT comes from the abort of unix_process.c */
+    BOOL         started;           /* Paneport: its start is over, up to the last steps on its kernel stack */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */

@@ -1586,8 +1586,12 @@ void paneport_set_thread_class( int base_priority )
  */
 void paneport_log_first_thread(void)
 {
+    sigset_t old_set;
+
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
     paneport_log( PP_WINE_LOG_INFO, "thread priority: the first guest thread starts at host priority %d",
                   get_host_priority() );
+    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
 }
 
 

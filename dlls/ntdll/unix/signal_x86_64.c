@@ -6,6 +6,7 @@
  * Changed for Paneport on 2026-12-23: in single-process mode, lets a thread that is ended before it has a syscall frame go on to the dispatcher, which ends it.
  * Changed for Paneport on 2026-12-23: in single-process mode, has a thread that is interrupted in a system call stop at the call's end or before a callback instead of in its middle.
  * Changed for Paneport on 2026-12-23: marks the spans in which a system call replaces the registers in the syscall frame, and stops an interrupted thread before them.
+ * Changed for Paneport on 2026-12-26: in single-process mode, lets the first thread of a process that is ended during its start go on to the dispatcher, which ends it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2827,8 +2828,9 @@ static void end_paneport_handler( struct thread_data *data, ucontext_t *sigconte
     ULONG_PTR rsp = RSP_sig(sigcontext);
 
     if (!is_thread_killed( data )) return;
-    /* a new thread runs no code of the program before it has its first frame */
-    if (get_syscall_frame( data ) && !is_inside_signal_stack( data, (void *)rsp ) &&
+    /* a new thread runs no code of the program before its start is over. The first one of a process has a
+     * frame before that, and a stack of its own */
+    if (data->started && !is_inside_signal_stack( data, (void *)rsp ) &&
         !is_inside_syscall( data, rsp ))
         rsp = (ULONG_PTR)get_syscall_frame( data );
     else if (data->parked && !data->lock_depth)
@@ -3181,6 +3183,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     I386_CONTEXT *wow_context;
     void *callback;
 
+    data->started = TRUE;  /* on the kernel stack */
     assert( thread_data->frame_size == frame_size );
     thread_data->instrumentation_callback = &instrumentation_callback;
 

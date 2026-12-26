@@ -13,6 +13,7 @@
  * Changed for Paneport on 2026-12-23: saves FPCR and FPSR in a Unix call.
  * Changed for Paneport on 2026-12-23: has a thread that is interrupted while the emulator is about to bring its registers wait for these.
  * Changed for Paneport on 2026-12-24: in single-process mode, declines a SIGABRT that does not come from the abort of unix_process.c, which ends the app.
+ * Changed for Paneport on 2026-12-26: in single-process mode, lets the first thread of a process that is ended during its start go on to the dispatcher, which ends it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1551,8 +1552,9 @@ static BOOL is_dispatcher_exit( ULONG_PTR pc )
  */
 static BOOL is_user_context( struct thread_data *data, ucontext_t *sigcontext )
 {
-    /* a new thread runs no code of the program before it has its first frame */
-    if (!get_syscall_frame( data )) return FALSE;
+    /* a new thread runs no code of the program before its start is over. The first one of a process has a
+     * frame before that, and a stack of its own */
+    if (!data->started) return FALSE;
     if (is_inside_signal_stack( data, (void *)SP_sig(sigcontext) )) return FALSE;
     return !is_inside_syscall( data, SP_sig(sigcontext) ) || is_dispatcher_exit( PC_sig(sigcontext) );
 }
@@ -2264,6 +2266,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     I386_CONTEXT *i386_context;
     ARM_CONTEXT *arm_context;
 
+    data->started = TRUE;  /* on the kernel stack */
     set_tsd_teb( teb );
 
     context.X0  = (DWORD64)entry;
