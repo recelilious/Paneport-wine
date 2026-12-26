@@ -9,6 +9,7 @@
  * Changed for Paneport on 2026-12-21: asks the lookup cache of lookup_cache.c before it reads a folder to find a name by another case.
  * Changed for Paneport on 2026-12-22: keeps the listings of open folders in the record of the process, and lists a folder through its descriptor, without a change of the Unix process's current directory.
  * Changed for Paneport on 2026-12-23: takes a thread that has been ended out of its wait for a file, and in single-process mode lets one stop or run a system APC in that wait.
+ * Changed for Paneport on 2026-12-26: gives a waitable timer that the process keeps itself to the server before a query or a change of the object.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -7627,6 +7628,7 @@ NTSTATUS WINAPI NtQueryObject( HANDLE handle, OBJECT_INFORMATION_CLASS info_clas
     TRACE("(%p,0x%08x,%p,0x%08x,%p)\n", handle, info_class, ptr, len, used_len);
 
     if (used_len) *used_len = 0;
+    release_local_timer( handle );
 
     switch (info_class)
     {

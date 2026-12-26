@@ -3,6 +3,7 @@
  *
  * Copyright 1996-1998 Marcus Meissner
  * Copyright 2003 CodeWeavers Inc. (Ulrich Czekalla)
+ * Changed for Paneport on 2026-12-26: gives a waitable timer that the process keeps itself to the server before a query or a change of its security.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1005,6 +1006,7 @@ NTSTATUS WINAPI NtQuerySecurityObject( HANDLE handle, SECURITY_INFORMATION info,
     unsigned int buffer_size = 512;
 
     TRACE( "(%p,0x%08x,%p,0x%08x,%p)\n", handle, info, descr, length, retlen );
+    release_local_timer( handle );
 
     for (;;)
     {

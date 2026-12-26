@@ -7,6 +7,7 @@
  * Changed for Paneport on 2026-12-22: keeps the connection to the server and the cache of descriptors in the record of the process, which the reaper closes at the process's end in single-process mode, and sets the signals of the server's calls and the machine once.
  * Changed for Paneport on 2026-12-23: fails only the call when no descriptor is free for one that the server sends, and in single-process mode waits for the server in a call that thread control can end, sends no large request whose data cannot be read, and lets a thread that holds a lock go on until it gives that back when a reply went to a bad pointer.
  * Changed for Paneport on 2026-12-23: in single-process mode, ends only the thread whose descriptor meets the closing socket of its process, and closes the thread's reply pipe once.
+ * Changed for Paneport on 2026-12-26: gives a waitable timer that the process keeps itself to the server before a duplicate or a comparison, and keeps the server's timer of one that the program closes.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2226,6 +2227,9 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE 
 NTSTATUS WINAPI NtCompareObjects( HANDLE first, HANDLE second )
 {
     unsigned int status;
+
+    release_local_timer( first );
+    release_local_timer( second );
 
     SERVER_START_REQ( compare_objects )
     {

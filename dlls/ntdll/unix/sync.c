@@ -7,6 +7,7 @@
  * Copyright 2003 Eric Pouech
  * Changed for Paneport on 2026-12-22: keeps the keyed event, the cache of in-process synchronization objects and the request for a timer resolution in the record of the process.
  * Changed for Paneport on 2026-12-23: in single-process mode, waits on an address for most of a long sleep, which the server can interrupt on Apple's systems too, and measures a relative sleep by a clock that nobody sets.
+ * Changed for Paneport on 2026-12-26: in single-process mode, keeps a waitable timer that only the thread that made it uses in the process, and gives it to the server before any other use.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2145,6 +2146,7 @@ NTSTATUS WINAPI NtMakePermanentObject( HANDLE handle )
     unsigned int ret;
 
     TRACE("%p\n", handle);
+    release_local_timer( handle );
 
     SERVER_START_REQ( set_object_permanence )
     {
@@ -2165,6 +2167,7 @@ NTSTATUS WINAPI NtMakeTemporaryObject( HANDLE handle )
     unsigned int ret;
 
     TRACE("%p\n", handle);
+    release_local_timer( handle );
 
     SERVER_START_REQ( set_object_permanence )
     {
@@ -2188,8 +2191,11 @@ NTSTATUS WINAPI NtMakeTemporaryObject( HANDLE handle )
  * the server, which has the timer from then on.
  *
  * A thread that waits here for a timer that moves goes on to wait in the server. It may then stand behind
- * the thread that made the timer move; Windows promises no order either. If the program closes a timer
- * that a thread waits for, which Windows leaves undefined, that thread's wait fails.
+ * the thread that made the timer move; Windows promises no order either. If NtClose closes a timer that a
+ * thread waits for here, which Windows leaves undefined, that thread's wait fails.
+ *
+ * A thread that is suspended in its wait here still takes the signal when the timer expires, and stops
+ * after that. The server gives a suspended thread nothing.
  *
  * Another process that copies the handle without this one's help copies the server's timer, which is not
  * set here and later serves another timer of this process.
@@ -2309,7 +2315,10 @@ BOOL close_local_timer( HANDLE handle )
     timer = local_timer_entry( handle );
     if (timer->closed || timer->waiting)
     {
+        BOOL waiting = timer->waiting;
+
         move_local_timer( timer );
+        if (waiting && !timer->handle) timer->lost = timer->moves;
         return FALSE;
     }
     timer->closed = TRUE;
@@ -2448,6 +2457,7 @@ static BOOL wait_local_timer( HANDLE handle, BOOLEAN alertable, const LARGE_INTE
                 else if ((ret = monotonic_counter() >= end)) *status = STATUS_TIMEOUT;
             }
             if (ret) timer->waiting = FALSE;
+            else if ((ret = timer->lost == moves + 1)) *status = STATUS_INVALID_HANDLE;
             else if (end != ~(ULONGLONG)0)
             {
                 now = monotonic_counter();

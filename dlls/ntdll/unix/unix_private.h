@@ -19,6 +19,7 @@
  * Changed for Paneport on 2026-12-23: gives the mark in the TEB of a thread that has been ended a second byte, for one that stops at the end of its system call.
  * Changed for Paneport on 2026-12-23: declares the call of the test harness's programs, which no build for iOS has.
  * Changed for Paneport on 2026-12-24: keeps in a thread's data that its SIGABRT comes from the abort of unix_process.c.
+ * Changed for Paneport on 2026-12-26: declares the waitable timers that a process keeps itself in single-process mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -148,6 +149,7 @@ struct local_timer
     DWORD        owner;                 /* the thread that made it, and the only one to use it here */
     ULONGLONG    due;                   /* when it expires, on the monotonic clock */
     LONG         moves;                 /* how often the entry gave a timer to the server */
+    LONG         lost;                  /* the count of moves when NtClose last ended a wait here */
 };
 
 #define LOCAL_TIMERS 64
