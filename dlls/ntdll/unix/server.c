@@ -2158,6 +2158,7 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE 
     int fd = -1;
 
     if (dest) *dest = 0;
+    release_local_timer( source );  /* whichever process the handle belongs to */
 
     if ((options & DUPLICATE_CLOSE_SOURCE) && source_process != NtCurrentProcess())
     {
@@ -2264,6 +2265,12 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
     /* hold fd_cache_mutex to prevent the fd from being added again between the
      * call to remove_fd_from_cache and close_handle */
     server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+
+    if (close_local_timer( handle ))
+    {
+        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+        return STATUS_SUCCESS;
+    }
 
     /* always remove the cached fd; if the server request fails we'll just
      * retrieve it again */

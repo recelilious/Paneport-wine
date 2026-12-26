@@ -7798,6 +7798,8 @@ NTSTATUS WINAPI NtSetInformationObject( HANDLE handle, OBJECT_INFORMATION_CLASS 
 
     TRACE("(%p,0x%08x,%p,0x%08x)\n", handle, info_class, ptr, len);
 
+    release_local_timer( handle );
+
     switch (info_class)
     {
     case ObjectHandleFlagInformation:

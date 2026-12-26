@@ -1065,6 +1065,7 @@ NTSTATUS WINAPI NtSetSecurityObject( HANDLE handle, SECURITY_INFORMATION info, P
     unsigned int status;
 
     TRACE( "%p 0x%08x %p\n", handle, info, descr );
+    release_local_timer( handle );
 
     if (!descr) return STATUS_ACCESS_VIOLATION;
 

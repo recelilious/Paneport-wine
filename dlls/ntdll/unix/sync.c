@@ -2177,6 +2177,276 @@ NTSTATUS WINAPI NtMakeTemporaryObject( HANDLE handle )
 }
 
 
+/***********************************************************************
+ *           Local timers
+ *
+ * Idle workers of some game engines make a timer of a millisecond, wait for it and close it, again and
+ * again, and each of the four steps was a call to the server. In single-process mode the process keeps
+ * the state of such a timer itself for as long as only the thread that made it uses it, sets it for at
+ * most LOCAL_TIMER_MAX and waits for nothing else with it. The server's timer stays behind it, not set,
+ * and serves the next timer once the program has closed this one. Any other use first gives the state to
+ * the server, which has the timer from then on.
+ *
+ * A thread that waits here for a timer that moves goes on to wait in the server. It may then stand behind
+ * the thread that made the timer move; Windows promises no order either. Another process that copies the
+ * handle without this one's help gets a timer that never expires.
+ */
+#define LOCAL_TIMER_MAX TICKSPERSEC
+
+/* the entry that a timer with this handle has if it is a local one */
+static struct local_timer *local_timer_entry( HANDLE handle )
+{
+    return &get_process()->local_timers[(HandleToULong( handle ) >> 2) % LOCAL_TIMERS];
+}
+
+/* a look without the lock, which every caller repeats with it. The handle of a timer that a thread may
+ * rightly use does not change meanwhile. */
+static BOOL is_local_timer( HANDLE handle )
+{
+    return paneport_mode && handle &&
+           __atomic_load_n( &local_timer_entry( handle )->handle, __ATOMIC_RELAXED ) == handle;
+}
+
+/* the functions from here to take_local_timer need fd_cache_mutex */
+static void update_local_timer( struct local_timer *timer )
+{
+    if (!timer->armed || monotonic_counter() < timer->due) return;
+    timer->armed = FALSE;
+    timer->signaled = TRUE;
+}
+
+/* gives a timer to the server, with its state, or ends the server's if the program has closed it */
+static void move_local_timer( struct local_timer *timer )
+{
+    HANDLE handle = timer->handle;
+    unsigned int ret;
+
+    update_local_timer( timer );
+    if (timer->closed)
+    {
+        SERVER_START_REQ( close_handle )
+        {
+            req->handle = wine_server_obj_handle( handle );
+            wine_server_call( req );
+        }
+        SERVER_END_REQ;
+    }
+    else if (timer->armed || timer->signaled)
+    {
+        ULONGLONG now = monotonic_counter();
+        BOOL signaled = timer->signaled;
+
+        SERVER_START_REQ( set_timer )
+        {
+            req->handle = wine_server_obj_handle( handle );
+            req->expire = signaled || timer->due <= now ? -1 : -(timeout_t)(timer->due - now);
+            ret = wine_server_call( req );
+        }
+        SERVER_END_REQ;
+
+        /* the server lets it expire on its next turn, and the caller may look at once */
+        while (signaled && !ret)
+        {
+            SERVER_START_REQ( get_timer_info )
+            {
+                req->handle = wine_server_obj_handle( handle );
+                ret = wine_server_call( req );
+                if (reply->signaled) signaled = FALSE;
+            }
+            SERVER_END_REQ;
+        }
+    }
+    __atomic_store_n( &timer->handle, NULL, __ATOMIC_RELAXED );
+    timer->closed = timer->armed = timer->signaled = timer->waiting = FALSE;
+    InterlockedIncrement( &timer->moves );
+#ifdef USE_FUTEX
+    futex_wake_one( &timer->moves );
+#endif
+}
+
+/* ends the wait for a timer if it has expired */
+static BOOL take_local_timer( struct local_timer *timer )
+{
+    update_local_timer( timer );
+    if (!timer->signaled) return FALSE;
+    if (!timer->manual) timer->signaled = FALSE;
+    return TRUE;
+}
+
+/* before a use of a handle that only the server can serve */
+void release_local_timer( HANDLE handle )
+{
+    struct local_timer *timer;
+    sigset_t sigset;
+
+    if (!is_local_timer( handle )) return;
+    timer = local_timer_entry( handle );
+    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+    if (timer->handle == handle) move_local_timer( timer );
+    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+}
+
+/* Keeps the server's timer of a local one that the program closes. Returns FALSE when the server must
+ * close the handle. The caller holds fd_cache_mutex. */
+BOOL close_local_timer( HANDLE handle )
+{
+    struct local_timer *timer;
+
+    if (!is_local_timer( handle )) return FALSE;
+    timer = local_timer_entry( handle );
+    if (timer->closed || timer->waiting)
+    {
+        move_local_timer( timer );
+        return FALSE;
+    }
+    timer->closed = TRUE;
+    timer->armed = timer->signaled = FALSE;
+    return TRUE;
+}
+
+static BOOL can_be_local_timer( ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr )
+{
+#ifdef USE_FUTEX
+    if (!paneport_mode || access != TIMER_ALL_ACCESS) return FALSE;
+    return !attr || (attr->Length == sizeof(*attr) && !attr->RootDirectory && !attr->ObjectName &&
+                     !attr->SecurityDescriptor &&
+                     !(attr->Attributes & ~(OBJ_CASE_INSENSITIVE | OBJ_OPENIF)));
+#else
+    return FALSE;
+#endif
+}
+
+/* a timer that the program has closed, for a new one, or 0 */
+static HANDLE reuse_local_timer( BOOL manual )
+{
+    struct local_timer *timers = get_process()->local_timers;
+    HANDLE handle = 0;
+    sigset_t sigset;
+    unsigned int i;
+
+    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+    for (i = 0; i < LOCAL_TIMERS && !handle; i++)
+    {
+        if (!timers[i].handle || !timers[i].closed || timers[i].manual != manual) continue;
+        timers[i].closed = FALSE;
+        timers[i].owner = GetCurrentThreadId();
+        handle = timers[i].handle;
+    }
+    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+    return handle;
+}
+
+/* makes a timer that the server has just made a local one, if its entry is free */
+static void add_local_timer( HANDLE handle, BOOL manual )
+{
+    struct local_timer *timer = local_timer_entry( handle );
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+    if (timer->closed) move_local_timer( timer );
+    if (!timer->handle)
+    {
+        timer->manual = manual;
+        timer->owner = GetCurrentThreadId();
+        __atomic_store_n( &timer->handle, handle, __ATOMIC_RELAXED );
+    }
+    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+}
+
+/* returns FALSE when the server must set the timer */
+static BOOL set_local_timer( HANDLE handle, timeout_t when, BOOL plain, BOOLEAN *state )
+{
+    struct local_timer *timer;
+    sigset_t sigset;
+    BOOL ret = FALSE;
+
+    if (!is_local_timer( handle )) return FALSE;
+    timer = local_timer_entry( handle );
+    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+    if (timer->handle == handle)
+    {
+        if (plain && !timer->closed && timer->owner == GetCurrentThreadId() &&
+            when <= 0 && when >= -LOCAL_TIMER_MAX)
+        {
+            update_local_timer( timer );
+            if (state) *state = timer->signaled;
+            timer->signaled = FALSE;
+            timer->armed = TRUE;
+            timer->due = monotonic_counter() - when;
+            ret = TRUE;
+        }
+        else move_local_timer( timer );
+    }
+    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+    return ret;
+}
+
+/* Waits for a timer without the server. Returns FALSE when the thread must wait in the server, for the
+ * time that is then left. */
+static BOOL wait_local_timer( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER **timeout,
+                              LARGE_INTEGER *left, unsigned int *status )
+{
+    ULONGLONG end = ~(ULONGLONG)0;
+    struct local_timer *timer;
+    sigset_t sigset;
+    BOOL ret = FALSE, plain = !alertable;
+
+    if (!is_local_timer( handle )) return FALSE;
+    if (*timeout && (*timeout)->QuadPart != TIMEOUT_INFINITE)
+    {
+        if ((*timeout)->QuadPart > 0) plain = FALSE;  /* a time of the day */
+        else end = monotonic_counter() - (*timeout)->QuadPart;
+    }
+    timer = local_timer_entry( handle );
+    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+    if (timer->handle == handle)
+    {
+        if (!plain || timer->closed || timer->owner != GetCurrentThreadId()) move_local_timer( timer );
+        else if ((ret = take_local_timer( timer ))) *status = STATUS_WAIT_0;
+        else if (!timer->armed) move_local_timer( timer );
+#ifdef USE_FUTEX
+        else
+        {
+            struct thread_data *data = get_thread_data();
+            ULONGLONG now, until = min( timer->due, end );
+            LONG moves = timer->moves;
+
+            timer->waiting = TRUE;
+            while (!ret && timer->moves == moves)
+            {
+                server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+                if ((now = monotonic_counter()) < until)
+                {
+                    struct timespec ts = { .tv_sec = (until - now) / TICKSPERSEC,
+                                           .tv_nsec = (until - now) % TICKSPERSEC * 100 };
+
+                    if (!begin_parked_wait( data ))
+                    {
+                        *status = STATUS_THREAD_IS_TERMINATING;
+                        return TRUE;
+                    }
+                    futex_wait( &timer->moves, moves, &ts );
+                    end_parked_wait( data );
+                }
+                server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+                if (timer->moves != moves) break;
+                if ((ret = take_local_timer( timer ))) *status = STATUS_WAIT_0;
+                else if ((ret = monotonic_counter() >= end)) *status = STATUS_TIMEOUT;
+            }
+            if (ret) timer->waiting = FALSE;
+            else if (end != ~(ULONGLONG)0)
+            {
+                now = monotonic_counter();
+                left->QuadPart = now < end ? -(LONGLONG)(end - now) : 0;
+                *timeout = left;
+            }
+        }
+#endif
+    }
+    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+    return ret;
+}
+
 /**************************************************************************
  *		NtCreateTimer (NTDLL.@)
  */
@@ -2186,12 +2456,14 @@ NTSTATUS WINAPI NtCreateTimer( HANDLE *handle, ACCESS_MASK access, const OBJECT_
     unsigned int ret;
     data_size_t len;
     struct object_attributes *objattr;
+    BOOL local = can_be_local_timer( access, attr );
 
     TRACE( "access %#x, name %s, type %u\n", access,
            attr ? debugstr_us(attr->ObjectName) : "(null)", type );
 
     *handle = 0;
     if (type != NotificationTimer && type != SynchronizationTimer) return STATUS_INVALID_PARAMETER;
+    if (local && (*handle = reuse_local_timer( type == NotificationTimer ))) return STATUS_SUCCESS;
     if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_timer )
@@ -2205,6 +2477,7 @@ NTSTATUS WINAPI NtCreateTimer( HANDLE *handle, ACCESS_MASK access, const OBJECT_
     SERVER_END_REQ;
 
     free( objattr );
+    if (local && !ret) add_local_timer( *handle, type == NotificationTimer );
     return ret;
 
 }
@@ -2247,6 +2520,8 @@ NTSTATUS WINAPI NtSetTimer( HANDLE handle, const LARGE_INTEGER *when, PTIMER_APC
 
     TRACE( "(%p,%p,%p,%p,%08x,0x%08x,%p)\n", handle, when, callback, arg, resume, period, state );
 
+    if (set_local_timer( handle, when->QuadPart, !callback && !resume && !period, state )) return ret;
+
     SERVER_START_REQ( set_timer )
     {
         req->handle   = wine_server_obj_handle( handle );
@@ -2273,6 +2548,8 @@ NTSTATUS WINAPI NtCancelTimer( HANDLE handle, BOOLEAN *state )
     unsigned int ret;
 
     TRACE( "handle %p, state %p\n", handle, state );
+
+    release_local_timer( handle );
 
     SERVER_START_REQ( cancel_timer )
     {
@@ -2301,6 +2578,8 @@ NTSTATUS WINAPI NtQueryTimer( HANDLE handle, TIMER_INFORMATION_CLASS class,
     {
     case TimerBasicInformation:
         if (len < sizeof(TIMER_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+
+        release_local_timer( handle );
 
         SERVER_START_REQ( get_timer_info )
         {
@@ -2358,6 +2637,7 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
     for (i = 0; i < count; i++)
     {
         if (is_pseudo_handle( handles[i] )) return STATUS_INVALID_HANDLE;
+        release_local_timer( handles[i] );
     }
 
     if ((ret = inproc_wait( count, handles, type, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
@@ -2380,11 +2660,18 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
  */
 NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
+    LARGE_INTEGER left;
     union select_op select_op;
     UINT flags = SELECT_INTERRUPTIBLE;
     unsigned int ret;
 
     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
+
+    if (wait_local_timer( handle, alertable, &timeout, &left, &ret ))
+    {
+        TRACE( "-> %#x\n", ret );
+        return ret;
+    }
 
     if ((ret = inproc_wait( 1, &handle, WaitAny, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
     {
@@ -2414,6 +2701,7 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
     TRACE( "signal %p, wait %p, alertable %u, timeout %s\n", signal, wait, alertable, debugstr_timeout(timeout) );
 
     if (!signal) return STATUS_INVALID_HANDLE;
+    release_local_timer( wait );
 
     if ((ret = inproc_signal_and_wait( signal, wait, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
         return ret;

@@ -136,6 +136,22 @@ struct code_range
 
 #define CODE_RANGES 4
 
+/* A waitable timer whose state this process keeps to itself, in single-process mode (sync.c) */
+struct local_timer
+{
+    HANDLE       handle;                /* the server's timer behind it, which is not set, or 0 */
+    BOOL         closed;                /* the program has closed it, and the next one can have it */
+    BOOL         manual;                /* a manual-reset timer */
+    BOOL         armed;                 /* it is set and has not expired */
+    BOOL         signaled;
+    BOOL         waiting;               /* its owner waits for it */
+    DWORD        owner;                 /* the thread that made it, and the only one to use it here */
+    ULONGLONG    due;                   /* when it expires, on the monotonic clock */
+    LONG         moves;                 /* how often the entry gave a timer to the server */
+};
+
+#define LOCAL_TIMERS 64
+
 struct ntdll_process
 {
     struct unix_process unix_process;   /* the part that every Unix library sees */
@@ -202,6 +218,7 @@ struct ntdll_process
     int          inproc_fd;
     struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
     BOOL         timer_resolution_requested;
+    struct local_timer local_timers[LOCAL_TIMERS]; /* protected by fd_mutex */
 
     /* system.c */
     EXECUTION_STATE execution_state;
@@ -953,6 +970,8 @@ extern void dbg_init(void);
 extern void dbg_init_options(void);
 
 extern void close_inproc_sync( HANDLE handle );
+extern BOOL close_local_timer( HANDLE handle );
+extern void release_local_timer( HANDLE handle );
 
 extern NTSTATUS call_user_apc_dispatcher( CONTEXT *context_ptr, unsigned int flags, ULONG_PTR arg1, ULONG_PTR arg2,
                                           ULONG_PTR arg3, PNTAPCFUNC func, NTSTATUS status );
