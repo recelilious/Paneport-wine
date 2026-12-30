@@ -7,7 +7,7 @@
  * This file contains the WineEng* functions.
  *
  * Changed for Paneport on 2026-12-24: also works with a FreeType that is linked statically, which then lists no fonts of its own, falls back to Tahoma and keeps the smoothing that a font's gasp table would turn off.
- * Changed for Paneport on 2026-12-30: gives the cubic outlines of CFF fonts as such in GGO_BEZIER and as quadratic curves in GGO_NATIVE.
+ * Changed for Paneport on 2026-12-30: gives the cubic outlines of CFF fonts as such in GGO_BEZIER and as quadratic curves in GGO_NATIVE, and the faces 'Noto Sans Mono CJK ...' the metrics of the classic East Asian families of Windows.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1582,6 +1582,31 @@ static inline USHORT get_fixed_windescent(USHORT windescent)
     return abs((SHORT)windescent);
 }
 
+/* The half-width faces of Noto Sans CJK stand for SimSun, MS Gothic and their like, and get the
+ * metrics of these: a cell of one em, and an average width of half an em in a fixed pitch, so that
+ * two Latin letters are as wide as a Chinese one. */
+static BOOL has_classic_metrics(FT_Face ft_face)
+{
+    static const char prefix[] = "Noto Sans Mono CJK ";
+
+    return ft_face->family_name && !strncmp(ft_face->family_name, prefix, sizeof(prefix) - 1);
+}
+
+/* the tables are those that FreeType has read for this face alone */
+static void set_classic_metrics(FT_Face ft_face)
+{
+    TT_OS2 *os2 = pFT_Get_Sfnt_Table(ft_face, ft_sfnt_os2);
+    TT_HoriHeader *hhea = pFT_Get_Sfnt_Table(ft_face, ft_sfnt_hhea);
+
+    if (!os2 || !hhea) return;
+    os2->usWinAscent = hhea->Ascender = ft_face->units_per_EM * 880 / 1000;
+    os2->usWinDescent = ft_face->units_per_EM * 120 / 1000;
+    hhea->Descender = -os2->usWinDescent;
+    /* one unit more than half an em, so that an odd size rounds up, as the advance of a letter does */
+    os2->xAvgCharWidth = ft_face->units_per_EM / 2 + 1;
+    os2->panose[PAN_PROPORTION_INDEX] = PAN_PROP_MONOSPACED;
+}
+
 static int calc_ppem_for_height(FT_Face ft_face, int height)
 {
     TT_OS2 *pOS2;
@@ -2118,6 +2143,7 @@ static BOOL freetype_load_font( struct gdi_font *font )
     if (pFT_New_Memory_Face( library, data_ptr, data_size, font->face_index, &ft_face )) return FALSE;
 
     data->ft_face = ft_face;
+    if (has_classic_metrics( ft_face )) set_classic_metrics( ft_face );
     font->scalable = FT_IS_SCALABLE( ft_face );
     if (!font->fs.fsCsb[0]) get_fontsig( ft_face, &font->fs );
     if (!font->ntmFlags) font->ntmFlags = get_ntm_flags( ft_face );
@@ -3268,9 +3294,12 @@ static UINT freetype_get_glyph_outline( struct gdi_font *font, UINT glyph, UINT 
 
     /* Some poorly-created fonts contain glyphs that exceed the boundaries set
      * by the text metrics. The proper behavior is to clip the glyph metrics to
-     * fit within the maximums specified in the text metrics. */
-    if (freetype_set_outline_text_metrics(base_font) ||
-        freetype_set_bitmap_text_metrics(base_font)) {
+     * fit within the maximums specified in the text metrics. The letters of a
+     * face with classic metrics reach out of its cell of one em, as the tails
+     * of g and y do, and are clipped only when it is linked to another font. */
+    if ((font != base_font || !has_classic_metrics(ft_face)) &&
+        (freetype_set_outline_text_metrics(base_font) ||
+         freetype_set_bitmap_text_metrics(base_font))) {
         TEXTMETRICW *ptm = &base_font->otm.otmTextMetrics;
         INT top = min( metrics.horiBearingY, ptm->tmAscent << 6 );
         INT bottom = max( metrics.horiBearingY - metrics.height, -(ptm->tmDescent << 6) );
