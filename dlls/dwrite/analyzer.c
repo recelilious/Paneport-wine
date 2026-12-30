@@ -3,6 +3,7 @@
  *
  * Copyright 2011 Aric Stewart for CodeWeavers
  * Copyright 2012, 2014 Nikolay Sivov for CodeWeavers
+ * Changed for Paneport on 2026-12-30: the system's fallback takes the shapes of East Asian letters by the language of the locale, or by that of the session, and gives a letter that no font has to Tahoma alone, so that the text after it is still mapped.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2516,6 +2517,22 @@ static UINT32 fallback_font_get_supported_length(IDWriteFont3 *font, IDWriteText
     return mapped;
 }
 
+/* The system's fallback names its East Asian locales by script or language, so that zh-CN, for
+ * example, is to be looked up as zh-Hans. */
+static const WCHAR *get_cjk_locale(const WCHAR *name)
+{
+    static const WCHAR *const locales[] = { L"zh-Hans", L"zh-Hant", L"ja", L"ko" };
+    WCHAR parent[LOCALE_NAME_MAX_LENGTH];
+    unsigned int i;
+
+    if (!GetLocaleInfoEx(name, LOCALE_SPARENT, parent, ARRAY_SIZE(parent))) parent[0] = 0;
+
+    for (i = 0; i < ARRAY_SIZE(locales); ++i)
+        if (!wcsicmp(name, locales[i]) || !wcsicmp(parent, locales[i])) return locales[i];
+
+    return NULL;
+}
+
 static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallback, IDWriteTextAnalysisSource *source,
         UINT32 position, UINT32 text_length, DWRITE_FONT_WEIGHT weight, DWRITE_FONT_STYLE style,
         DWRITE_FONT_STRETCH stretch, IDWriteFont **ret_font, UINT32 *ret_length, float *scale)
@@ -2525,12 +2542,16 @@ static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallbac
     const struct fallback_data *data;
     const WCHAR *locale_name = NULL;
     struct fallback_locale *locale;
-    UINT32 i, length = 0, mapped;
+    UINT32 i, length = 0, mapped, first, letter;
+    WCHAR session[LOCALE_NAME_MAX_LENGTH];
+    const WCHAR *families[2], *cjk;
     IDWriteFont3 *font;
+    BOOL is_system;
     HRESULT hr;
 
     /* ~0u is a marker for system fallback data */
-    data = fallback->data.count == ~0u ? &system_fallback : &fallback->data;
+    is_system = fallback->data.count == ~0u;
+    data = is_system ? &system_fallback : &fallback->data;
 
     /* We will try to map as much of given input as GetLocaleName() says. It's assumed that returned length covers
        whole span of characters set with that locale, so callback is only used once. */
@@ -2540,6 +2561,14 @@ static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallbac
     length = length ? min(length, text_length) : text_length;
     if (!locale_name) locale_name = L"";
 
+    /* Text in another language takes the East Asian shapes of the session's. */
+    if (is_system)
+    {
+        if (!(cjk = get_cjk_locale(locale_name)) && GetSystemDefaultLocaleName(session, ARRAY_SIZE(session)))
+            cjk = get_cjk_locale(session);
+        if (cjk) locale_name = cjk;
+    }
+
     /* Lookup locale entry once, if specific locale is missing neutral one will be returned. */
     locale = font_fallback_get_locale(&data->locales, locale_name, true);
 
@@ -2548,23 +2577,21 @@ static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallbac
     /* Find a mapping for given locale. */
     text_source_get_next_u32_char(&context);
     mapping = find_fallback_mapping(data, locale, context.ch);
-    mapped = text_source_get_char_length(&context);
+    first = context.ch;
+    mapped = letter = text_source_get_char_length(&context);
     while (!text_source_get_next_u32_char(&context))
     {
-        if (find_fallback_mapping(data, locale, context.ch) != mapping) break;
+        /* A selector stays with the letter before it. */
+        if (is_system && fallback_is_uvs(&context))
+        {
+            if (letter == mapped) letter += text_source_get_char_length(&context);
+        }
+        else if (find_fallback_mapping(data, locale, context.ch) != mapping) break;
         mapped += text_source_get_char_length(&context);
     }
 
-    if (!mapping)
-    {
-        *ret_font = NULL;
-        *ret_length = mapped;
-
-        return S_OK;
-    }
-
     /* Go through families in the mapping, use first family that supports some of the input. */
-    for (i = 0; i < mapping->families_count; ++i)
+    for (i = 0; mapping && i < mapping->families_count; ++i)
     {
         if (SUCCEEDED(create_matching_font(mapping->collection ? mapping->collection : fallback->systemcollection,
                 mapping->families[i], weight, style, stretch, &IID_IDWriteFont3, (void **)&font)))
@@ -2582,9 +2609,39 @@ static HRESULT fallback_map_characters(const struct dwrite_fontfallback *fallbac
         }
     }
 
-    /* Mapping was found, but either font couldn't be created or there's no font that supports given input. */
+    /* The last resort of the system's fallback, for a letter that can be seen: Tahoma, which keeps
+     * an apostrophe narrow, or the family that the locale has for Chinese letters. A letter that
+     * neither has goes to Tahoma alone, because a caller that gets no font gives up on all of the
+     * text that follows. */
+    context.ch = first;
+    if (is_system && first >= ' ' && !(first >= 0x7f && first < 0xa0) && !fallback_is_uvs(&context))
+    {
+        families[0] = L"Tahoma";
+        families[1] = find_fallback_mapping(data, locale, 0x4e00)->families[0];
+
+        for (i = 0; i <= ARRAY_SIZE(families); ++i)
+        {
+            if (FAILED(create_matching_font(fallback->systemcollection, families[i % ARRAY_SIZE(families)],
+                    weight, style, stretch, &IID_IDWriteFont3, (void **)&font)))
+                continue;
+
+            if (i == ARRAY_SIZE(families))
+                *ret_length = letter;
+            else if (!(*ret_length = fallback_font_get_supported_length(font, source, position, mapped)))
+            {
+                IDWriteFont3_Release(font);
+                continue;
+            }
+
+            *ret_font = (IDWriteFont *)font;
+
+            return S_OK;
+        }
+    }
+
+    /* No font supports the input: none of its mapping could be created or has it, or it has none. */
     *ret_font = NULL;
-    *ret_length = length;
+    *ret_length = mapping ? length : mapped;
 
     return S_OK;
 }
