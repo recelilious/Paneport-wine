@@ -5,7 +5,7 @@
  * Copyright 2003,2004 Mike McCormack
  * Copyright 2004,2005 Dmitry Timoshkov
  * Copyright 2009 Detlef Riekenberg
- * Changed for Paneport on 2026-12-30: maps to the East Asian font of the session's language before any other that has the code page.
+ * Changed for Paneport on 2026-12-30: tries the code pages that are not of East Asia first, and then maps to the East Asian font of the session's language before any other that has the code page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1358,11 +1358,13 @@ static HRESULT map_font(HDC hdc, DWORD codepages, HFONT src_font, HFONT *dst_fon
     BOOL ret;
     UINT i;
     struct map_font_enum_data enum_data;
-    /* Many fonts of East Asia have the code pages of each other's languages, and the first of them
-     * by name need not have the shapes of the session's. So the dialog font of the session is tried
-     * first, for each of the code pages, then the first link of Tahoma, which is that font where the
-     * dialog font is Tahoma, and then any. */
-    static const WCHAR *const names[] = { L"MS Shell Dlg", L"MS UI Gothic", L"" };
+    /* The code pages that are not of East Asia come first, with any font, so that a Cyrillic letter
+     * or an apostrophe, which East Asian code pages have too, gets a Latin font. Many fonts of East
+     * Asia have the code pages of each other's languages, and the first of them by name need not
+     * have the shapes of the session's. So for those the dialog font of the session is tried first,
+     * for each of the code pages, then the first link of Tahoma, which is that font where the dialog
+     * font is Tahoma, and then any. */
+    static const WCHAR *const names[] = { L"", L"MS Shell Dlg", L"MS UI Gothic", L"" };
     static const DWORD east_asia = FS_JISJAPAN | FS_CHINESESIMP | FS_WANSUNG | FS_CHINESETRAD | FS_JOHAB;
 
     if (hdc == NULL || src_font == NULL) return E_FAIL;
@@ -1376,7 +1378,8 @@ static HRESULT map_font(HDC hdc, DWORD codepages, HFONT src_font, HFONT *dst_fon
     for (i = 0; i < 32 * ARRAY_SIZE(names); i++)
     {
         mask = 1u << (i % 32);
-        if ((codepages & mask) && (!*names[i / 32] || (mask & east_asia)))
+        /* the first round is of the other code pages, the rest are of East Asia */
+        if ((codepages & mask) && !(mask & east_asia) == (i < 32))
         {
             Csb[0] = mask;
             Csb[1] = 0x0;
