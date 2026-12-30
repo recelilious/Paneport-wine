@@ -6,6 +6,7 @@
  * Copyright 2002,2003 Shachar Shemesh
  * Changed for Paneport on 2026-12-22: keeps the fonts and code pages of each Windows process apart, frees them at its end, and counts the lock.
  * Changed for Paneport on 2026-12-24: with a FreeType that is linked statically, lists no fonts of Wine's data folder, smooths text unless the registry says not to, replaces a missing font by Tahoma whatever its charset, which stays the one asked for or the session's, and calls the font backend only under the lock.
+ * Changed for Paneport on 2026-12-30: a font that a program adds under a name that is only a replacement is used under that name, by its native and its English name, until it is removed, and RemoveFontResource takes the vertical faces away with the others.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -892,7 +893,8 @@ static struct gdi_font_face *find_face_from_full_name( const WCHAR *full_name )
 
 static const struct list *get_family_face_list( const struct gdi_font_family *family )
 {
-    return family->replacement ? &family->replacement->faces : &family->faces;
+    /* a replacement stands in only while no font of that name is there */
+    return family->replacement && list_empty( &family->faces ) ? &family->replacement->faces : &family->faces;
 }
 
 static struct gdi_font_face *family_find_face_from_filename( struct gdi_font_family *family, const WCHAR *file_name )
@@ -1109,7 +1111,8 @@ static int remove_font( const WCHAR *file, DWORD flags )
         LIST_FOR_EACH_ENTRY_SAFE( face, face_next, &family->faces, struct gdi_font_face, entry )
         {
             if (!face->file) continue;
-            if (LOWORD(face->flags) != LOWORD(flags)) continue;
+            /* the flag of a vertical face is none that the program gave */
+            if ((LOWORD(face->flags) & ~ADDFONT_VERTICAL_FONT) != LOWORD(flags)) continue;
             if (!wcsicmp( face->file, file ))
             {
                 TRACE( "removing matching face %s refcount %d\n", debugstr_w(face->file), face->refcount );
@@ -1253,6 +1256,13 @@ int add_gdi_face( const WCHAR *family_name, const WCHAR *second_name,
     }
     release_family( family );
     ret++;
+
+    /* The second name of a family is registered only when the family is created, so a font also
+     * joins a replacement that has its second name. */
+    if (second_name && second_name[0] && facename_compare( family_name, second_name, LF_FACESIZE - 1 ) &&
+        (family = find_family_from_name( second_name )) && family->replacement)
+        add_gdi_face( second_name, NULL, style, fullname, file, data_ptr, data_size, index, fs,
+                      ntmflags, weight, version, flags, size );
 
     if (fs.fsCsb[0] & FS_DBCS_MASK)
     {
