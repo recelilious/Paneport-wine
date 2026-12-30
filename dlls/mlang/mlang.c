@@ -5,6 +5,7 @@
  * Copyright 2003,2004 Mike McCormack
  * Copyright 2004,2005 Dmitry Timoshkov
  * Copyright 2009 Detlef Riekenberg
+ * Changed for Paneport on 2026-12-30: maps to the East Asian font of the session's language before any other that has the code page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1357,6 +1358,12 @@ static HRESULT map_font(HDC hdc, DWORD codepages, HFONT src_font, HFONT *dst_fon
     BOOL ret;
     UINT i;
     struct map_font_enum_data enum_data;
+    /* Many fonts of East Asia have the code pages of each other's languages, and the first of them
+     * by name need not have the shapes of the session's. So the dialog font of the session is tried
+     * first, for each of the code pages, then the first link of Tahoma, which is that font where the
+     * dialog font is Tahoma, and then any. */
+    static const WCHAR *const names[] = { L"MS Shell Dlg", L"MS UI Gothic", L"" };
+    static const DWORD east_asia = FS_JISJAPAN | FS_CHINESESIMP | FS_WANSUNG | FS_CHINESETRAD | FS_JOHAB;
 
     if (hdc == NULL || src_font == NULL) return E_FAIL;
 
@@ -1366,10 +1373,10 @@ static HRESULT map_font(HDC hdc, DWORD codepages, HFONT src_font, HFONT *dst_fon
     GetObjectW(src_font, sizeof(enum_data.src_lf), &enum_data.src_lf);
     enum_data.src_lf.lfWidth = 0;
 
-    for (i = 0; i < 32; i++)
+    for (i = 0; i < 32 * ARRAY_SIZE(names); i++)
     {
-        mask = (DWORD)(1 << i);
-        if (codepages & mask)
+        mask = 1u << (i % 32);
+        if ((codepages & mask) && (!*names[i / 32] || (mask & east_asia)))
         {
             Csb[0] = mask;
             Csb[1] = 0x0;
@@ -1393,13 +1400,14 @@ static HRESULT map_font(HDC hdc, DWORD codepages, HFONT src_font, HFONT *dst_fon
             if (found_cached) return S_OK;
 
             font_attr.lfCharSet = (BYTE)charset_info.ciCharset;
-            font_attr.lfFaceName[0] = 0;
+            wcscpy(font_attr.lfFaceName, names[i / 32]);
             font_attr.lfPitchAndFamily = 0;
 
             enum_data.charset = charset_info.ciCharset;
             enum_data.mask = mask;
 
-            if (!EnumFontFamiliesExW(hdc, &font_attr, map_font_enum_proc, (LPARAM)&enum_data, 0))
+            EnumFontFamiliesExW(hdc, &font_attr, map_font_enum_proc, (LPARAM)&enum_data, 0);
+            if (enum_data.font)
             {
                 font_list_entry = malloc(sizeof(*font_list_entry));
                 if (font_list_entry == NULL) return E_OUTOFMEMORY;
