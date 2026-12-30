@@ -6,7 +6,7 @@
  * Copyright 2002,2003 Shachar Shemesh
  * Changed for Paneport on 2026-12-22: keeps the fonts and code pages of each Windows process apart, frees them at its end, and counts the lock.
  * Changed for Paneport on 2026-12-24: with a FreeType that is linked statically, lists no fonts of Wine's data folder, smooths text unless the registry says not to, replaces a missing font by Tahoma whatever its charset, which stays the one asked for or the session's, and calls the font backend only under the lock.
- * Changed for Paneport on 2026-12-30: a font that a program adds under a name that is only a replacement is used under that name, by its native and its English name, until it is removed, and RemoveFontResource takes the vertical faces away with the others.
+ * Changed for Paneport on 2026-12-30: a font that a program adds under a name that is only a replacement is used under that name, by its native and its English name, until it is removed, and RemoveFontResource takes the vertical faces away with the others. EnumFontFamiliesEx walks the faces that a family had when it reached it, and keeps a face that it has given out until it is past it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -80,6 +80,7 @@ struct gdi_font_face
 {
     struct list   entry;
     unsigned int  refcount;
+    unsigned int  holds;                 /* the references of refcount that enumerations hold */
     WCHAR        *style_name;
     WCHAR        *full_name;
     WCHAR        *file;
@@ -1111,6 +1112,7 @@ static int remove_font( const WCHAR *file, DWORD flags )
         LIST_FOR_EACH_ENTRY_SAFE( face, face_next, &family->faces, struct gdi_font_face, entry )
         {
             if (!face->file) continue;
+            if (face->refcount == face->holds) continue;  /* removed, but still walked */
             /* the flag of a vertical face is none that the program gave */
             if ((LOWORD(face->flags) & ~ADDFONT_VERTICAL_FONT) != LOWORD(flags)) continue;
             if (!wcsicmp( face->file, file ))
@@ -3487,13 +3489,32 @@ static BOOL enum_face_charsets( const struct gdi_font_family *family, struct gdi
     return TRUE;
 }
 
+/* enum_face_charsets() releases font_lock around its callback, and another thread may then remove
+ * the font. The walk holds the face that it gave out last, and with it the family, until it holds
+ * the next one. */
+static void hold_face( struct gdi_font_face **held, struct gdi_font_face *face )
+{
+    if (face)
+    {
+        face->refcount++;
+        face->holds++;
+    }
+    if (*held)
+    {
+        (*held)->holds--;
+        release_face( *held );
+    }
+    *held = face;
+}
+
 /*************************************************************
  * font_EnumFonts
  */
 static BOOL font_EnumFonts( PHYSDEV dev, LOGFONTW *lf, font_enum_proc proc, LPARAM lparam )
 {
     struct gdi_font_family *family;
-    struct gdi_font_face *face;
+    struct gdi_font_face *face, *held = NULL;
+    const struct list *faces;
     struct enum_charset enum_charsets[32];
     UINT count, charset;
 
@@ -3519,11 +3540,14 @@ static BOOL font_EnumFonts( PHYSDEV dev, LOGFONTW *lf, font_enum_proc proc, LPAR
         WINE_RB_FOR_EACH_ENTRY( family, &family_name_tree, struct gdi_font_family, name_entry )
         {
             if (!family_matches(family, face_name)) continue;
-            LIST_FOR_EACH_ENTRY( face, get_family_face_list(family), struct gdi_font_face, entry )
+            /* asked once, as a font that is added during the walk changes the answer */
+            faces = get_family_face_list(family);
+            LIST_FOR_EACH_ENTRY( face, faces, struct gdi_font_face, entry )
             {
                 if (!face_matches( family->family_name, face, face_name )) continue;
+                hold_face( &held, face );
                 if (!enum_face_charsets( family, face, enum_charsets, count, proc, lparam, orig_name ))
-                    return FALSE; /* enum_face_charsets() unlocked font_lock */
+                    goto stopped;
 	    }
 	}
     }
@@ -3533,12 +3557,21 @@ static BOOL font_EnumFonts( PHYSDEV dev, LOGFONTW *lf, font_enum_proc proc, LPAR
         WINE_RB_FOR_EACH_ENTRY( family, &family_name_tree, struct gdi_font_family, name_entry )
         {
             face = LIST_ENTRY( list_head(get_family_face_list(family)), struct gdi_font_face, entry );
+            hold_face( &held, face );
             if (!enum_face_charsets( family, face, enum_charsets, count, proc, lparam, NULL ))
-                return FALSE; /* enum_face_charsets() unlocked font_lock */
+                goto stopped;
 	}
     }
+    hold_face( &held, NULL );
     unix_mutex_unlock( &font_lock );
     return TRUE;
+
+stopped:
+    /* enum_face_charsets() unlocked font_lock */
+    unix_mutex_lock( &font_lock );
+    hold_face( &held, NULL );
+    unix_mutex_unlock( &font_lock );
+    return FALSE;
 }
 
 
