@@ -7,6 +7,7 @@
  * This file contains the WineEng* functions.
  *
  * Changed for Paneport on 2026-12-24: also works with a FreeType that is linked statically, which then lists no fonts of its own, falls back to Tahoma and keeps the smoothing that a font's gasp table would turn off.
+ * Changed for Paneport on 2026-12-30: gives the cubic outlines of CFF fonts as such in GGO_BEZIER and as quadratic curves in GGO_NATIVE.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2902,6 +2903,87 @@ static DWORD get_subpixel_glyph_bitmap( FT_GlyphSlot glyph, FT_BBox bbox, UINT f
     return needed;
 }
 
+static BOOL is_cubic_outline(const FT_Outline *outline)
+{
+    int i;
+
+    for (i = 0; i < outline->n_points; i++)
+        if (FT_CURVE_TAG(outline->tags[i]) == FT_Curve_Tag_Cubic) return TRUE;
+    return FALSE;
+}
+
+/* The outline of a CFF font has cubic Beziers, each with two control points and an end point.
+ * GGO_BEZIER gives them as they are, as TT_PRIM_CSPLINE. GGO_NATIVE gives two quadratic Beziers
+ * for each, as Windows does, and so holds nothing that a TrueType outline does not. */
+static unsigned int get_cubic_glyph_outline(FT_Outline *outline, WORD curve_type, char *buf)
+{
+    TTPOLYGONHEADER *pph;
+    TTPOLYCURVE *ppc;
+    unsigned int needed = 0, point, contour, first_pt, last_pt, pph_start, cpfx;
+    FT_Vector curve[3];
+    WORD type;
+
+    for (contour = 0; contour < outline->n_contours; contour++)
+    {
+        /* the last curve of a contour may end at its start point, which the outline has once */
+        first_pt = contour ? outline->contours[contour - 1] + 1 : 0;
+        last_pt = outline->contours[contour];
+        if (first_pt == last_pt) continue; /* Ignore contours containing one point */
+        point = first_pt + 1;
+
+        pph_start = needed;
+        pph = (TTPOLYGONHEADER *)(buf + needed);
+        if (buf)
+        {
+            pph->dwType = TT_POLYGON_TYPE;
+            FTVectorToPOINTFX(&outline->points[first_pt], &pph->pfxStart);
+        }
+        needed += sizeof(*pph);
+        while (point <= last_pt)
+        {
+            ppc = (TTPOLYCURVE *)(buf + needed);
+            if (FT_CURVE_TAG(outline->tags[point]) == FT_Curve_Tag_On)
+            {
+                type = TT_PRIM_LINE;
+                for (cpfx = 0; point <= last_pt && FT_CURVE_TAG(outline->tags[point]) == FT_Curve_Tag_On; cpfx++, point++)
+                    if (buf) FTVectorToPOINTFX(&outline->points[point], &ppc->apfx[cpfx]);
+            }
+            else
+            {
+                type = curve_type;
+                curve[0] = outline->points[point];
+                curve[1] = outline->points[point + 1];
+                curve[2] = outline->points[point + 2 <= last_pt ? point + 2 : first_pt];
+                if (type == TT_PRIM_QSPLINE)
+                {
+                    /* each control point goes three quarters of the way from its end of the curve */
+                    curve[0].x = (outline->points[point - 1].x + 3 * curve[0].x) / 4;
+                    curve[0].y = (outline->points[point - 1].y + 3 * curve[0].y) / 4;
+                    curve[1].x = (curve[2].x + 3 * curve[1].x) / 4;
+                    curve[1].y = (curve[2].y + 3 * curve[1].y) / 4;
+                }
+                if (buf)
+                {
+                    FTVectorToPOINTFX(&curve[0], &ppc->apfx[0]);
+                    FTVectorToPOINTFX(&curve[1], &ppc->apfx[1]);
+                    FTVectorToPOINTFX(&curve[2], &ppc->apfx[2]);
+                }
+                cpfx = 3;
+                point += 3;
+            }
+            if (buf)
+            {
+                ppc->wType = type;
+                ppc->cpfx = cpfx;
+            }
+            needed += sizeof(*ppc) + (cpfx - 1) * sizeof(POINTFX);
+        }
+        if (buf)
+            pph->cb = needed - pph_start;
+    }
+    return needed;
+}
+
 static unsigned int get_native_glyph_outline(FT_Outline *outline, unsigned int buflen, char *buf)
 {
     TTPOLYGONHEADER *pph;
@@ -2909,6 +2991,8 @@ static unsigned int get_native_glyph_outline(FT_Outline *outline, unsigned int b
     unsigned int needed = 0, point = 0, contour, first_pt;
     unsigned int pph_start, cpfx;
     DWORD type;
+
+    if (is_cubic_outline(outline)) return get_cubic_glyph_outline(outline, TT_PRIM_QSPLINE, buf);
 
     for (contour = 0; contour < outline->n_contours; contour++)
     {
@@ -2999,6 +3083,8 @@ static unsigned int get_bezier_glyph_outline(FT_Outline *outline, unsigned int b
     DWORD pph_start, cpfx, type;
     FT_Vector cubic_control[4];
     unsigned int needed = 0;
+
+    if (is_cubic_outline(outline)) return get_cubic_glyph_outline(outline, TT_PRIM_CSPLINE, buf);
 
     for (contour = 0; contour < outline->n_contours; contour++)
     {
