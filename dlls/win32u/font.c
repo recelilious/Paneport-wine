@@ -4498,11 +4498,6 @@ static void get_nearest_charset( const WCHAR *family_name, struct gdi_font_face 
         if (csi->fs.fsCsb[0] & face->fs.fsCsb[0]) return;
         font_link = find_gdi_font_link(family_name);
         if (font_link && (csi->fs.fsCsb[0] & font_link->fs.fsCsb[0])) return;
-#ifdef HAVE_STATIC_FREETYPE
-        /* As on Windows, the A functions read text with the code page of the session in every font
-         * but a symbol font. Few of the fonts here cover it. */
-        if (!(face->fs.fsCsb[0] & FS_SYMBOL)) return;
-#endif
     }
     for (i = 0; i < 32; i++)
     {
