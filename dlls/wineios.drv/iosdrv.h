@@ -64,7 +64,8 @@ struct iosdrv_process
     BOOL        ended;           /* it has ended for Windows and shows nothing any more, though a thread
                                   * of it may still run; set under the lock, also read without */
     struct list mode_entry;      /* in the list of the processes that set a display mode (display.c) */
-    UINT        mode_ratio;      /* the last mode that it set, as the driver keeps the current one */
+    UINT        mode_index;      /* the last mode that it set, as the driver keeps the current one */
+    UINT        mode_depth;
     UINT        mode_frequency;
     SIZE        old_size;        /* the monitor's old size, while a thread of it tells the windows of
                                   * a change, else 0 (event.c) */
@@ -118,6 +119,7 @@ extern BOOL iosdrv_active_wanted(void);
 extern void iosdrv_activate_later(void);  /* lock held */
 extern void iosdrv_compose_later(void);  /* lock held */
 extern void iosdrv_get_mode_size( SIZE *size );  /* lock held */
+extern void iosdrv_get_windows_canvas( struct iosdrv_canvas *canvas );  /* lock held */
 extern SIZE iosdrv_monitor_size(void);
 extern void iosdrv_update_picture(void);  /* lock held */
 extern void iosdrv_get_picture( struct iosdrv_picture *picture );  /* with the signals blocked */

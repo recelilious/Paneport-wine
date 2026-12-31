@@ -55,11 +55,16 @@ struct iosdrv_canvas
     unsigned int x, y, picture_width, picture_height;
 };
 
+extern struct iosdrv_area iosdrv_picture_monitor( int mode_width, int mode_height, int screen_width,
+                                                  int screen_height );
+extern void iosdrv_picture_image( struct iosdrv_canvas *canvas, int mode_width, int mode_height,
+                                  const struct iosdrv_area *place );
 extern void iosdrv_picture_fit( struct iosdrv_picture *picture, const struct iosdrv_rect *window, int mode_width,
                                 int mode_height, int screen_width, int screen_height,
-                                const struct iosdrv_area *frame );
+                                const struct iosdrv_area *place, const struct iosdrv_area *frame );
 extern void iosdrv_picture_extend( struct iosdrv_picture *picture, const struct iosdrv_rect *above, int mode_width,
-                                   int mode_height, const struct iosdrv_area *frame );
+                                   int mode_height, const struct iosdrv_area *place,
+                                   const struct iosdrv_area *frame );
 extern void iosdrv_picture_canvas( const struct iosdrv_picture *picture, double width, double height,
                                    int screen_width, int screen_height, struct iosdrv_canvas *canvas );
 extern void iosdrv_picture_to_monitor( const struct iosdrv_picture *picture, double x, double y,

@@ -37,9 +37,10 @@ WINE_DEFAULT_DEBUG_CHANNEL(iosdrv);
 
 /* A top-level window. The driver keeps a copy of the pixels of its surface, and composes the
  * copies of the visible windows, from the bottom to the top, into the image of the whole monitor
- * that it presents. That is slow and enough: a game presents into the layer itself, through a
- * view of metal_ios.m, and what GDI draws is a launcher or a message box. While a game has the
- * layer, only the windows above its own show, in a layer of their own (overlay_ios.m). */
+ * that it presents, with black beside the monitor where the mode has another shape than the
+ * screen. That is slow and enough: a game presents into the layer itself, through a view of
+ * metal_ios.m, and what GDI draws is a launcher or a message box. While a game has the layer, only
+ * the windows above its own show, in a layer of their own (overlay_ios.m). */
 struct window
 {
     struct list entry;    /* in the list of windows, the topmost first */
@@ -115,13 +116,14 @@ static BOOL painted_rect( const struct window *window, const RECT *area, RECT *r
     return rect->left < rect->right && rect->top < rect->bottom;
 }
 
-/* Paints the window over an image of the area of the monitor, with premultiplied alpha. Lock held. */
-static void paint_window( DWORD *bits, const RECT *area, const struct window *window )
+/* Paints the window over an image of the area of the monitor, with premultiplied alpha, but only
+ * inside the clip, which lies in the area. Lock held. */
+static void paint_window( DWORD *bits, const RECT *area, const RECT *clip, const struct window *window )
 {
     int x0 = window->rect.left + window->origin.x, y0 = window->rect.top + window->origin.y, x, y;
     RECT rect;
 
-    if (!painted_rect( window, area, &rect )) return;
+    if (!painted_rect( window, clip, &rect )) return;
     for (y = rect.top; y < rect.bottom; y++)
     {
         const DWORD *src = window->pixels + (size_t)(y - y0) * window->size.cx;
@@ -212,7 +214,7 @@ static void show_windows_above( HWND hwnd )
         {
             LIST_FOR_EACH_ENTRY_REV( window, &windows, struct window, entry )
             {
-                if (above) paint_window( bits, &area, window );
+                if (above) paint_window( bits, &area, &area, window );
                 else above = window == own;
             }
             image = iosdrv_cursor_image_create( bits, area.right - area.left, area.bottom - area.top );
@@ -242,8 +244,9 @@ void iosdrv_update_overlay(void)
  */
 void iosdrv_compose(void)
 {
+    struct iosdrv_canvas canvas;
     struct window *window;
-    RECT area = {0};
+    RECT area, monitor = {0};
     SIZE size;
     int x;
 
@@ -255,20 +258,26 @@ void iosdrv_compose(void)
     if (!iosdrv_layer_get() || iosdrv_view_has_layer()) return;
 
     iosdrv_get_mode_size( &size );
-    if (size.cx != screen_size.cx || size.cy != screen_size.cy)
+    iosdrv_get_windows_canvas( &canvas );
+    if (canvas.width != screen_size.cx || canvas.height != screen_size.cy)
     {
         free( screen );
         screen_size.cx = screen_size.cy = 0;
-        if (!(screen = malloc( (size_t)size.cx * size.cy * sizeof(*screen) ))) return;
-        screen_size = size;
+        if (!(screen = malloc( (size_t)canvas.width * canvas.height * sizeof(*screen) ))) return;
+        screen_size.cx = canvas.width;
+        screen_size.cy = canvas.height;
     }
-    for (x = 0; x < size.cx * size.cy; x++) screen[x] = 0xff000000;
+    for (x = 0; x < screen_size.cx * screen_size.cy; x++) screen[x] = 0xff000000;
 
-    area.right = size.cx;
-    area.bottom = size.cy;
-    LIST_FOR_EACH_ENTRY_REV( window, &windows, struct window, entry ) paint_window( screen, &area, window );
+    /* the image in the monitor's coordinates. A window that hangs over the monitor's edge ends
+     * there, so that it stays black beside the mode */
+    SetRect( &area, -(int)canvas.x, -(int)canvas.y, canvas.width - canvas.x, canvas.height - canvas.y );
+    monitor.right = size.cx;
+    monitor.bottom = size.cy;
+    LIST_FOR_EACH_ENTRY_REV( window, &windows, struct window, entry )
+        paint_window( screen, &area, &monitor, window );
 
-    if (!iosdrv_layer_present( screen, size.cx, size.cy, size.cx * sizeof(*screen) ))
+    if (!iosdrv_layer_present( screen, screen_size.cx, screen_size.cy, screen_size.cx * sizeof(*screen) ))
         WARN( "the layer gave no drawable\n" );
 }
 

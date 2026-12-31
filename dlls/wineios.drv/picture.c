@@ -38,13 +38,51 @@ static int is_whole( const struct iosdrv_area *area )
 }
 
 
+/***********************************************************************
+ *           iosdrv_picture_monitor
+ *
+ * Where the whole monitor lies in the layer: in its own shape, with square pixels, as large as
+ * fits, and centered. A mode whose shape differs from the screen's by less than half a percent
+ * fills the layer, since black borders of a few pixels would be worse than that.
+ */
+struct iosdrv_area iosdrv_picture_monitor( int mode_width, int mode_height, int screen_width, int screen_height )
+{
+    struct iosdrv_area area = { 0, 0, 1, 1 };
+    double shape;
+
+    if (mode_width <= 0 || mode_height <= 0 || screen_width <= 0 || screen_height <= 0) return area;
+    shape = (double)mode_width * screen_height / ((double)mode_height * screen_width);
+    if (fabs( shape - 1 ) < 0.005) return area;
+    if (shape < 1) area.width = shape;
+    else area.height = 1 / shape;
+    area.x = (1 - area.width) / 2;
+    area.y = (1 - area.height) / 2;
+    return area;
+}
+
+
+/* The image of the windows: the mode's pixels in the middle, and as many beside them as give it the
+ * layer's shape, so that the layer can stretch it over all of itself as it does any image. */
+void iosdrv_picture_image( struct iosdrv_canvas *canvas, int mode_width, int mode_height,
+                           const struct iosdrv_area *place )
+{
+    canvas->picture_width = mode_width;
+    canvas->picture_height = mode_height;
+    canvas->width = lround( mode_width / place->width );
+    canvas->height = lround( mode_height / place->height );
+    /* rounded as for a swapchain's image (iosdrv_picture_canvas), so that both lie at one place */
+    canvas->x = lround( place->x * canvas->width );
+    canvas->y = lround( place->y * canvas->height );
+}
+
+
 /* Places the source in its own shape, as large as fits into the frame, and centered there. */
 static void place_source( struct iosdrv_picture *picture, int mode_width, int mode_height,
-                          const struct iosdrv_area *frame )
+                          const struct iosdrv_area *place, const struct iosdrv_area *frame )
 {
     /* in fractions of the layer, at the size that the monitor has there without a frame */
-    double width = (double)(picture->source.right - picture->source.left) / mode_width;
-    double height = (double)(picture->source.bottom - picture->source.top) / mode_height;
+    double width = (double)(picture->source.right - picture->source.left) / mode_width * place->width;
+    double height = (double)(picture->source.bottom - picture->source.top) / mode_height * place->height;
     double scale = fmin( frame->width / width, frame->height / height );
 
     picture->area.width = width * scale;
@@ -65,10 +103,11 @@ static struct iosdrv_area rect_to_layer( const struct iosdrv_picture *picture, c
  *
  * Shows the window in its own shape, as large as fits into the frame, and centered there. A window
  * that covers the monitor, or none, shows the monitor, which fills a frame that is the whole layer
- * exactly. The mode's pixels are the screen's, scaled.
+ * exactly if its place is the whole layer too. The place gives the scale of the mode's pixels.
  */
 void iosdrv_picture_fit( struct iosdrv_picture *picture, const struct iosdrv_rect *window, int mode_width,
-                         int mode_height, int screen_width, int screen_height, const struct iosdrv_area *frame )
+                         int mode_height, int screen_width, int screen_height,
+                         const struct iosdrv_area *place, const struct iosdrv_area *frame )
 {
     const struct iosdrv_rect monitor = { 0, 0, mode_width, mode_height }, none = { 0, 0, 0, 0 };
     int covers = !window || window->left >= window->right || window->top >= window->bottom ||
@@ -80,9 +119,9 @@ void iosdrv_picture_fit( struct iosdrv_picture *picture, const struct iosdrv_rec
     picture->above = none;
     picture->area = picture->image = *frame;
     if (mode_width <= 0 || mode_height <= 0 || screen_width <= 0 || screen_height <= 0) return;
-    if (covers && is_whole( frame )) return;
+    if (covers && is_whole( frame ) && is_whole( place )) return;
 
-    place_source( picture, mode_width, mode_height, frame );
+    place_source( picture, mode_width, mode_height, place, frame );
     picture->image = picture->area;
 }
 
@@ -96,7 +135,7 @@ void iosdrv_picture_fit( struct iosdrv_picture *picture, const struct iosdrv_rec
  * must see such a window and touch it, or the game seems to hang.
  */
 void iosdrv_picture_extend( struct iosdrv_picture *picture, const struct iosdrv_rect *above, int mode_width,
-                            int mode_height, const struct iosdrv_area *frame )
+                            int mode_height, const struct iosdrv_area *place, const struct iosdrv_area *frame )
 {
     static const double tolerance = 1e-9;
     struct iosdrv_area area;
@@ -113,7 +152,7 @@ void iosdrv_picture_extend( struct iosdrv_picture *picture, const struct iosdrv_
     if (above->top < picture->source.top) picture->source.top = above->top;
     if (above->right > picture->source.right) picture->source.right = above->right;
     if (above->bottom > picture->source.bottom) picture->source.bottom = above->bottom;
-    place_source( picture, mode_width, mode_height, frame );
+    place_source( picture, mode_width, mode_height, place, frame );
     picture->image = rect_to_layer( picture, &picture->window );
 }
 
