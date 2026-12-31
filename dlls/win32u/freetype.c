@@ -7,7 +7,7 @@
  * This file contains the WineEng* functions.
  *
  * Changed for Paneport on 2026-12-24: also works with a FreeType that is linked statically, which then lists no fonts of its own, falls back to Tahoma and keeps the smoothing that a font's gasp table would turn off.
- * Changed for Paneport on 2026-12-30: gives the cubic outlines of CFF fonts as such in GGO_BEZIER and as quadratic curves in GGO_NATIVE, and the faces 'Noto Sans Mono CJK ...' the metrics of the classic East Asian families of Windows.
+ * Changed for Paneport on 2026-12-30: gives the cubic outlines of CFF fonts as such in GGO_BEZIER and as quadratic curves in GGO_NATIVE, and the faces 'Noto Sans Mono CJK ...' the metrics of the classic East Asian families of Windows, with a linked one made small enough for the cell of the font that it is linked to.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2104,6 +2104,19 @@ static DWORD get_ttc_offset( FT_Face ft_face, UINT face_index )
     return GET_BE_DWORD( offset );
 }
 
+/* A linked letter is clipped to the cell of the base font, which at the same positive height holds
+ * less than the em of a face with classic metrics, whose Chinese letters fill it. Such a face is
+ * loaded with an em no larger than the ascent of the base font, which is what Windows 11 does with
+ * SimSun behind Tahoma, but for the heights where SimSun has bitmaps. */
+static int fit_ppem_to_cell(int ppem, struct gdi_font *base_font)
+{
+    const TEXTMETRICW *tm = &base_font->otm.otmTextMetrics;
+
+    if (!freetype_set_outline_text_metrics(base_font) &&
+        !freetype_set_bitmap_text_metrics(base_font)) return ppem;
+    return max(min(ppem, tm->tmAscent), 1);
+}
+
 /*************************************************************
  * freetype_load_font
  */
@@ -2160,6 +2173,8 @@ static BOOL freetype_load_font( struct gdi_font *font )
         /* load the VDMX table if we have one */
         font->ppem = load_VDMX( font, font->lf.lfHeight );
         if (font->ppem == 0) font->ppem = calc_ppem_for_height( ft_face, font->lf.lfHeight );
+        if (font->base_font && font->lf.lfHeight >= 0 && has_classic_metrics( ft_face ))
+            font->ppem = fit_ppem_to_cell( font->ppem, font->base_font );
         TRACE( "height %d => ppem %d\n", font->lf.lfHeight, font->ppem );
         height = font->ppem;
         font->ttc_item_offset = get_ttc_offset( ft_face, font->face_index );
