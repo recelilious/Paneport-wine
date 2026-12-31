@@ -7,7 +7,7 @@
  * This file contains the WineEng* functions.
  *
  * Changed for Paneport on 2026-12-24: also works with a FreeType that is linked statically, which then lists no fonts of its own, falls back to Tahoma and keeps the smoothing that a font's gasp table would turn off.
- * Changed for Paneport on 2026-12-30: gives the cubic outlines of CFF fonts as such in GGO_BEZIER and as quadratic curves in GGO_NATIVE, and the faces 'Noto Sans Mono CJK ...' the metrics of the classic East Asian families of Windows, with a linked one made small enough for the cell of the font that it is linked to.
+ * Changed for Paneport on 2026-12-30: gives the cubic outlines of CFF fonts as such in GGO_BEZIER and as quadratic curves in GGO_NATIVE, and the faces 'Noto Sans Mono CJK ...' the metrics of the classic East Asian families of Windows, with a linked one made small enough for the cell of the font that it is linked to and, under a requested width, a Chinese letter as wide as two Latin ones.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2478,6 +2478,7 @@ static FT_Vector get_advance_metric( struct gdi_font *font, FT_Pos base_advance,
     FT_Vector adv;
     FT_Fixed em_scale = 0;
     BOOL fixed_pitch_full = FALSE;
+    UINT avg_advance = 0;
     struct gdi_font *incoming_font = font->base_font ? font->base_font : font;
 
     adv.x = base_advance;
@@ -2489,7 +2490,6 @@ static FT_Vector get_advance_metric( struct gdi_font *font, FT_Pos base_advance,
        halfwidth characters. */
     if (freetype_set_outline_text_metrics(incoming_font) &&
         !(incoming_font->otm.otmTextMetrics.tmPitchAndFamily & TMPF_FIXED_PITCH)) {
-        UINT avg_advance;
         em_scale = pFT_MulDiv(incoming_font->ppem, 1 << 16, get_ft_face(incoming_font)->units_per_EM);
         avg_advance = pFT_MulFix(incoming_font->ntmAvgWidth, em_scale);
         fixed_pitch_full = (avg_advance > 0 &&
@@ -2503,10 +2503,18 @@ static FT_Vector get_advance_metric( struct gdi_font *font, FT_Pos base_advance,
         pFT_Vector_Transform(&adv, transMat);
         if (fixed_pitch_full && adv.y == 0) {
             FT_Vector vec;
-            vec.x = incoming_font->ntmAvgWidth;
             vec.y = 0;
-            pFT_Vector_Transform(&vec, transMat);
-            adv.x = (pFT_MulFix(vec.x, em_scale) * 2) << 6;
+            if (has_classic_metrics(get_ft_face(incoming_font))) {
+                /* twice the average as it is rounded for a Latin letter, so that at an odd size
+                 * too a requested width makes two of those as wide as a Chinese one */
+                vec.x = (avg_advance * 2) << 6;
+                pFT_Vector_Transform(&vec, transMat);
+                adv.x = vec.x;
+            } else {
+                vec.x = incoming_font->ntmAvgWidth;
+                pFT_Vector_Transform(&vec, transMat);
+                adv.x = (pFT_MulFix(vec.x, em_scale) * 2) << 6;
+            }
         }
     }
 
