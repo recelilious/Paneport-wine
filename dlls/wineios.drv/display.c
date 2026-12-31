@@ -70,6 +70,10 @@ static UINT current_frequency; /* the current mode's refresh rate */
 static struct list modes = LIST_INIT( modes );  /* the processes that set a mode, the last one first */
 static BOOL active_wanted;     /* the program should have focus: the display is attached */
 static BOOL activation_changed; /* no thread has posted the last change of active_wanted yet */
+static BOOL depth_unchecked;    /* no thread has looked at win32u's depth since a process ended */
+
+/* the lparam of the change of the settings that is for win32u's depth alone (iosdrv_restore_depth) */
+static const char depth_only;
 
 /* The part of the layer that a swapchain's picture may take, which is all of it: a layout that has
  * the controls beside the picture will set a smaller one. */
@@ -121,6 +125,11 @@ static BOOL mode_listed( UINT mode )
 void iosdrv_get_mode_size( SIZE *size )
 {
     mode_size( current_mode, size );
+}
+
+UINT iosdrv_get_mode_depth(void)
+{
+    return current_depth;
 }
 
 /* Where the current mode's monitor lies in the layer. The fractions of the screen fill it, whatever
@@ -354,7 +363,8 @@ void iosdrv_compose_later(void)
  * windows without those of the process. It also posts the focus that the program should have once
  * more: a thread of the process may have taken that change and ended before it posted it, and a post
  * too many changes nothing. A change of the size that a thread of the process left unfinished goes to
- * the same thread. The caller wakes the threads. Lock held.
+ * the same thread. So does the depth, which win32u may still have from the process's mode
+ * (iosdrv_restore_depth). The caller wakes the threads. Lock held.
  */
 void iosdrv_end_display( struct iosdrv_process *process )
 {
@@ -376,6 +386,7 @@ void iosdrv_end_display( struct iosdrv_process *process )
     process->old_size.cx = 0;
     display_changed = TRUE;
     activation_changed = TRUE;
+    depth_unchecked = TRUE;
 }
 
 /* Has the next thread that has a window post the focus that the program should have. Lock held. */
@@ -389,12 +400,16 @@ void iosdrv_activate_later(void)
  * activation is the change of focus that no thread has posted yet: 1 to give it, 0 to take it and -1
  * for none. The unfinished size is the monitor's old one when a thread that was ended had not told
  * all windows of its change, or 0. The process has it from here on, to hand it on if this thread is
- * ended too. A thread whose process has ended leaves all of it to the threads of the others. */
-BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation, SIZE *unfinished )
+ * ended too. check_depth asks for iosdrv_restore_depth, after the end of a process. If the end of this
+ * thread's process stops that call, the end asks for it again. A thread whose process has ended leaves
+ * all of it to the threads of the others. */
+BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation, SIZE *unfinished,
+                                 BOOL *check_depth )
 {
     BOOL ret = FALSE;
 
     *activation = -1;
+    *check_depth = FALSE;
     iosdrv_lock();
     if (!process->ended)
     {
@@ -405,6 +420,8 @@ BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation
         unfinished_size.cx = 0;
         if (activation_changed) *activation = active_wanted;
         activation_changed = FALSE;
+        *check_depth = depth_unchecked;
+        depth_unchecked = FALSE;
     }
     iosdrv_unlock();
     return ret;
@@ -440,6 +457,37 @@ static void fill_mode( DEVMODEW *mode, UINT index, UINT depth, UINT frequency )
 
 
 /***********************************************************************
+ *           iosdrv_restore_depth
+ *
+ * win32u keeps the depth of the last change of the settings that it made and reports it over the
+ * driver's (source_get_current_settings in win32u/sysparams.c). The end of a process changes the
+ * driver's mode without win32u, so a game that set 8 bits and ended would leave every later program
+ * with 8 bits. Only another change through win32u writes the depth again. Without a lock.
+ */
+void iosdrv_restore_depth(void)
+{
+    DEVMODEW reported = { .dmSize = sizeof(reported) }, mode;
+    UINT depth;
+
+    if (!NtUserEnumDisplaySettings( NULL, ENUM_CURRENT_SETTINGS, &reported, 0 )) return;
+
+    iosdrv_lock();
+    depth = current_depth;
+    /* win32u keeps nothing but the depth of this call, since it reads the mode from the driver again
+     * right after. So the call names the screen's own size, which every list of modes has, unlike a
+     * size that was set before the screen changed. */
+    fill_mode( &mode, 0, depth, 0 );
+    iosdrv_unlock();
+    if (reported.dmBitsPerPel == depth) return;
+
+    mode.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT;
+    /* win32u's list of modes can be older than the screen's size */
+    NtUserCallNoParam( NtUserCallNoParam_DisplayModeChanged );
+    NtUserChangeDisplaySettings( NULL, &mode, NULL, 0, (void *)&depth_only );
+}
+
+
+/***********************************************************************
  *           ChangeDisplaySettings   (IOSDRV.@)
  */
 LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd,
@@ -451,6 +499,17 @@ LONG iosdrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HW
     UINT i;
 
     if (!process) return DISP_CHANGE_FAILED;
+
+    if (lparam == &depth_only)
+    {
+        /* The driver changes nothing and the process gets no mode to undo. A program that set another
+         * depth meanwhile has its own call write it, so this one fails then and writes nothing. */
+        iosdrv_lock();
+        if (displays->dmBitsPerPel == current_depth) ret = DISP_CHANGE_SUCCESSFUL;
+        else ret = DISP_CHANGE_FAILED;
+        iosdrv_unlock();
+        return ret;
+    }
 
     iosdrv_lock();
     for (i = 0; i < MODE_COUNT && !process->ended; i++)

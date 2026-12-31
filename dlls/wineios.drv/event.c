@@ -271,7 +271,13 @@ void iosdrv_look_for_cursor(void)
  * on as the unfinished one. */
 static void handle_display_change( struct iosdrv_process *process, SIZE unfinished )
 {
-    SIZE old = iosdrv_desktop_size(), size = iosdrv_monitor_size();
+    SIZE old = iosdrv_desktop_size(), size;
+    UINT depth;
+
+    iosdrv_lock();
+    size = iosdrv_monitor_size();
+    depth = iosdrv_get_mode_depth();
+    iosdrv_unlock();
 
     if (old.cx != size.cx || old.cy != size.cy || unfinished.cx)
     {
@@ -285,7 +291,7 @@ static void handle_display_change( struct iosdrv_process *process, SIZE unfinish
         iosdrv_set_desktop_size( size );
         iosdrv_fit_windows( old );
         if (unfinished.cx) iosdrv_fit_windows( unfinished );
-        NtUserMessageCall( HWND_BROADCAST, WM_DISPLAYCHANGE, 32, MAKELPARAM( size.cx, size.cy ),
+        NtUserMessageCall( HWND_BROADCAST, WM_DISPLAYCHANGE, depth, MAKELPARAM( size.cx, size.cy ),
                            NULL, NtUserSendNotifyMessage, FALSE );
 
         iosdrv_lock();
@@ -310,15 +316,18 @@ BOOL iosdrv_ProcessEvents( DWORD mask )
     struct thread_data *data = get_thread_data();
     char buffer[64];
     SIZE unfinished;
+    BOOL check_depth;
     int activation;
 
     if (!data) return FALSE;
     while (read( data->read_fd, buffer, sizeof(buffer) ) > 0) /* nothing */;
 
-    if (iosdrv_take_display_change( data->process, &activation, &unfinished ))
+    if (iosdrv_take_display_change( data->process, &activation, &unfinished, &check_depth ))
         handle_display_change( data->process, unfinished );
     /* after the windows were fitted to the monitor, whose posts thus come first */
     if (activation >= 0) iosdrv_post_activation( activation );
+    /* also when the size stayed. After the fitting, since it tells the windows of a change itself. */
+    if (check_depth) iosdrv_restore_depth();
 
     if (data->cursor_moved)
     {

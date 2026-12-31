@@ -113,12 +113,15 @@ extern BOOL iosdrv_process_ended( const struct iosdrv_process *process );
 
 /* display.c */
 extern BOOL iosdrv_init_display(void);
-extern BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation, SIZE *unfinished );
+extern BOOL iosdrv_take_display_change( struct iosdrv_process *process, int *activation, SIZE *unfinished,
+                                        BOOL *check_depth );
+extern void iosdrv_restore_depth(void);  /* on a thread that has a window, without a lock */
 extern void iosdrv_end_display( struct iosdrv_process *process );
 extern BOOL iosdrv_active_wanted(void);
 extern void iosdrv_activate_later(void);  /* lock held */
 extern void iosdrv_compose_later(void);  /* lock held */
 extern void iosdrv_get_mode_size( SIZE *size );  /* lock held */
+extern UINT iosdrv_get_mode_depth(void);  /* lock held */
 extern void iosdrv_get_windows_canvas( struct iosdrv_canvas *canvas );  /* lock held */
 extern SIZE iosdrv_monitor_size(void);
 extern void iosdrv_update_picture(void);  /* lock held */
