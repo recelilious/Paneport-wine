@@ -1,6 +1,8 @@
 /*
  * HLSL optimization and code generation
  *
+ * Changed for Paneport on 2027-01-01: keeps casts of one value to two base types apart.
+ *
  * Copyright 2019-2020 Zebediah Figura for CodeWeavers
  *
  * This library is free software; you can redistribute it and/or
@@ -3911,6 +3913,10 @@ static bool is_same_vectorizable_source(struct hlsl_ir_node *a, struct hlsl_ir_n
 static bool is_same_vectorizable_expr(struct hlsl_ir_expr *a, struct hlsl_ir_expr *b)
 {
     if (a->op != b->op)
+        return false;
+
+    /* Casts of one source to different base types are different expressions. */
+    if (a->node.data_type->e.numeric.type != b->node.data_type->e.numeric.type)
         return false;
 
     for (size_t j = 0; j < HLSL_MAX_OPERANDS; ++j)
