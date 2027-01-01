@@ -1,4 +1,6 @@
 /*
+ * Changed for Paneport on 2027-01-01: averages texels for a linear, triangle and box filter.
+ *
  * Copyright 2025 Connor McAdams for CodeWeavers
  *
  * This library is free software; you can redistribute it and/or
@@ -488,11 +490,6 @@ static BOOL d3dx_size_is_half(struct volume *src, struct volume *dst)
 {
     return (max(src->width / 2, 1) == dst->width) && (max(src->height / 2, 1) == dst->height)
         && (max(src->depth / 2, 1) == dst->depth);
-}
-
-static BOOL d3dx_size_is_pow2(struct volume *size)
-{
-    return is_pow2(size->width) && is_pow2(size->height) && is_pow2(size->depth);
 }
 
 static const char *debug_volume(const struct volume *volume)
@@ -2555,8 +2552,9 @@ static void convert_argb_pixel(const uint8_t *src_ptr, const struct pixel_format
 {
     unsigned int i;
 
+    /* The short way shifts integers, which breaks floats. */
     if (format_types_match(src_fmt, dst_fmt) && src_fmt->bytes_per_pixel <= 4 && dst_fmt->bytes_per_pixel <= 4
-            && !conv_flags)
+            && src_fmt->rgb_type != CTYPE_FLOAT && !conv_flags)
     {
         DWORD channels[4];
         DWORD val;
@@ -2715,68 +2713,150 @@ static inline void vec4_scale(struct vec4 *out, const float scale)
     out->w *= scale;
 }
 
-static void box_filter_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT src_slice_pitch,
+/*
+ * One axis of a linear filter: the texels of the source on both sides of the
+ * center of a destination texel, and their weights. A center on a texel needs
+ * no second one.
+ */
+struct linear_axis
+{
+    uint32_t count;
+    uint32_t idx[2];
+    float weight[2];
+};
+
+static void get_linear_axis(uint32_t pos, uint32_t src_size, uint32_t dst_size, BOOL mirror, struct linear_axis *axis)
+{
+    /* The distance from the center of the first source texel, in source texels, times unit. */
+    const int64_t center = (2 * (int64_t)pos + 1) * src_size - dst_size;
+    const int64_t unit = 2 * (int64_t)dst_size;
+    const int64_t first = center < 0 ? -1 : center / unit;
+
+    axis->weight[1] = (float)(center - first * unit) / unit;
+    axis->weight[0] = 1.0f - axis->weight[1];
+    axis->count = axis->weight[1] > 0.0f ? 2 : 1;
+
+    /* Like native, the picture repeats past its edges unless a mirror flag is given. */
+    if (first < 0)
+        axis->idx[0] = mirror ? 0 : src_size - 1;
+    else
+        axis->idx[0] = first;
+    if (first + 1 >= src_size)
+        axis->idx[1] = mirror ? src_size - 1 : 0;
+    else
+        axis->idx[1] = first + 1;
+}
+
+/*
+ * With both sRGB flags native averages the squares of the colors, and not
+ * their 2.2th powers as its conversions do.
+ */
+static inline BOOL is_srgb_average(uint32_t filter_flags)
+{
+    return (filter_flags & D3DX_FILTER_SRGB) == D3DX_FILTER_SRGB;
+}
+
+static void linear_filter_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT src_slice_pitch,
         const struct volume *src_size, const struct pixel_format_desc *src_format, BYTE *dst, UINT dst_row_pitch,
         UINT dst_slice_pitch, const struct volume *dst_size, const struct pixel_format_desc *dst_format,
-        const struct d3dx_color_key *color_key, const PALETTEENTRY *palette, uint32_t conv_flags)
+        const struct d3dx_color_key *color_key, const PALETTEENTRY *palette, uint32_t filter_flags, uint32_t conv_flags)
 {
-    /* Color keys are always represented in D3DFMT_A8R8G8B8 format. */
-    const struct pixel_format_desc *ck_format = color_key ? get_d3dx_pixel_format_info(D3DX_PIXEL_FORMAT_B8G8R8A8_UNORM) : NULL;
-    struct argb_conversion_info conv_info, ck_conv_info;
+    const BOOL srgb_average = is_srgb_average(filter_flags);
+    struct linear_axis ax, ay, az;
     struct d3dx_color color, tmp;
-    unsigned int i;
-    UINT x, y, z;
+    uint32_t x, y, z, i, j, k;
 
     TRACE("src %p, src_row_pitch %u, src_slice_pitch %u, src_size %p, src_format %p, dst %p, "
             "dst_row_pitch %u, dst_slice_pitch %u, dst_size %p, dst_format %p, color_key %s, palette %p.\n",
             src, src_row_pitch, src_slice_pitch, src_size, src_format, dst, dst_row_pitch, dst_slice_pitch, dst_size,
             dst_format, debug_d3dx_color_key(color_key), palette);
 
-    init_argb_conversion_info(src_format, dst_format, &conv_info);
-
-    if (color_key)
-        init_argb_conversion_info(src_format, ck_format, &ck_conv_info);
-
     color.rgb_range = get_range_for_component_type(src_format->rgb_type);
     color.a_range = get_range_for_component_type(src_format->a_type);
-    for (z = 0; z < src_size->depth; z += 2)
+    for (z = 0; z < dst_size->depth; ++z)
     {
-        BYTE *dst_slice_ptr = dst + (z >> 1) * dst_slice_pitch;
-        const BYTE *src_slice_ptr = src + src_slice_pitch * z;
-
-        for (y = 0; y < src_size->height; y += 2)
+        get_linear_axis(z, src_size->depth, dst_size->depth, !!(filter_flags & D3DX_FILTER_MIRROR_W), &az);
+        for (y = 0; y < dst_size->height; ++y)
         {
-            const BYTE *src_row_ptr = src_slice_ptr + src_row_pitch * y;
-            BYTE *dst_ptr = dst_slice_ptr + (y >> 1) * dst_row_pitch;
+            BYTE *dst_ptr = dst + z * dst_slice_pitch + y * dst_row_pitch;
 
-            for (x = 0; x < src_size->width; x += 2)
+            get_linear_axis(y, src_size->height, dst_size->height, !!(filter_flags & D3DX_FILTER_MIRROR_V), &ay);
+            for (x = 0; x < dst_size->width; ++x)
             {
-                const BYTE *src_ptr = src_row_ptr + x * src_format->bytes_per_pixel;
-
+                get_linear_axis(x, src_size->width, dst_size->width, !!(filter_flags & D3DX_FILTER_MIRROR_U), &ax);
                 memset(&color.value, 0, sizeof(color.value));
-                for (i = 0; i < (src_size->depth > 1 ? 2 : 1); ++i)
+                for (i = 0; i < az.count; ++i)
                 {
-                    const BYTE *ptr = src_ptr + i * src_slice_pitch;
+                    for (j = 0; j < ay.count; ++j)
+                    {
+                        const BYTE *row = src + az.idx[i] * src_slice_pitch + ay.idx[j] * src_row_pitch;
 
-                    linear_color_from_format(src_format, ptr, palette, color_key, conv_flags, &tmp);
-                    vec4_add(&color.value, &tmp.value);
-
-                    linear_color_from_format(src_format, ptr + src_format->bytes_per_pixel, palette,
-                            color_key, conv_flags, &tmp);
-                    vec4_add(&color.value, &tmp.value);
-
-                    ptr += src_row_pitch;
-                    linear_color_from_format(src_format, ptr, palette, color_key, conv_flags, &tmp);
-                    vec4_add(&color.value, &tmp.value);
-
-                    linear_color_from_format(src_format, ptr + src_format->bytes_per_pixel, palette,
-                            color_key, conv_flags, &tmp);
-                    vec4_add(&color.value, &tmp.value);
+                        for (k = 0; k < ax.count; ++k)
+                        {
+                            linear_color_from_format(src_format, row + ax.idx[k] * src_format->bytes_per_pixel,
+                                    palette, color_key, conv_flags, &tmp);
+                            if (srgb_average)
+                            {
+                                tmp.value.x *= tmp.value.x;
+                                tmp.value.y *= tmp.value.y;
+                                tmp.value.z *= tmp.value.z;
+                            }
+                            vec4_scale(&tmp.value, az.weight[i] * ay.weight[j] * ax.weight[k]);
+                            vec4_add(&color.value, &tmp.value);
+                        }
+                    }
                 }
 
-                vec4_scale(&color.value, src_size->depth > 1 ? 0.125f : 0.25f);
+                if (srgb_average)
+                {
+                    color.value.x = sqrtf(color.value.x);
+                    color.value.y = sqrtf(color.value.y);
+                    color.value.z = sqrtf(color.value.z);
+                }
                 format_from_linear_color(dst_format, &color, conv_flags, dst_ptr);
                 dst_ptr += dst_format->bytes_per_pixel;
+            }
+        }
+    }
+}
+
+/* Whether a picture of four channels of 8 bits gets half its size in each direction that it has. */
+static BOOL is_rgba8_half(const struct pixel_format_desc *desc, const struct volume *src_size,
+        const struct volume *dst_size)
+{
+    return (desc->format == D3DX_PIXEL_FORMAT_R8G8B8A8_UNORM || desc->format == D3DX_PIXEL_FORMAT_B8G8R8A8_UNORM)
+            && (src_size->width == 2 * dst_size->width || (src_size->width == 1 && dst_size->width == 1))
+            && (src_size->height == 2 * dst_size->height || (src_size->height == 1 && dst_size->height == 1))
+            && src_size->depth == 1 && dst_size->depth == 1;
+}
+
+/*
+ * The linear filter for the levels of most pictures. It gives the values of
+ * linear_filter_argb_pixels() without a conversion of each texel.
+ */
+static void halve_rgba8_pixels(const BYTE *src, UINT src_row_pitch, const struct volume *src_size, BYTE *dst,
+        UINT dst_row_pitch, const struct volume *dst_size, uint32_t filter_flags)
+{
+    const uint32_t right = src_size->width > 1 ? 4 : 0, below = src_size->height > 1 ? src_row_pitch : 0;
+    const BOOL srgb_average = is_srgb_average(filter_flags);
+    uint32_t x, y, i;
+
+    for (y = 0; y < dst_size->height; ++y)
+    {
+        const BYTE *src_ptr = src + 2 * y * src_row_pitch;
+        BYTE *dst_ptr = dst + y * dst_row_pitch;
+
+        for (x = 0; x < dst_size->width; ++x, src_ptr += 8, dst_ptr += 4)
+        {
+            for (i = 0; i < 4; ++i)
+            {
+                const uint32_t a = src_ptr[i], b = src_ptr[i + right];
+                const uint32_t c = src_ptr[i + below], d = src_ptr[i + below + right];
+
+                if (srgb_average && i < 3)
+                    dst_ptr[i] = sqrtf((a * a + b * b + c * c + d * d) * 0.25f) + 0.5f;
+                else
+                    dst_ptr[i] = (a + b + c + d + 2) / 4;
             }
         }
     }
@@ -3250,17 +3330,10 @@ HRESULT d3dx_load_pixels_from_pixels(struct d3dx_pixels *dst_pixels,
         return E_NOTIMPL;
     }
 
-    /*
-     * Check to see if we potentially need to change to linear or triangle
-     * filtering.
-     */
+    /* At half the size a box filter has the weights of a linear one. */
     if ((filter_flags & 0xf) == D3DX_FILTER_BOX)
-    {
-        if (d3dx_size_is_half(&src_size, &dst_size))
-            filter_flags = !d3dx_size_is_pow2(&src_size) ? ((filter_flags & ~0xf) | D3DX_FILTER_LINEAR) : filter_flags;
-        else
-            filter_flags = (filter_flags & ~0xf) | D3DX_FILTER_TRIANGLE;
-    }
+        filter_flags = (filter_flags & ~0xf)
+                | (d3dx_size_is_half(&src_size, &dst_size) ? D3DX_FILTER_LINEAR : D3DX_FILTER_TRIANGLE);
 
     if (is_index_format(src_desc) && (src_desc->block_width > 1))
     {
@@ -3357,28 +3430,34 @@ HRESULT d3dx_load_pixels_from_pixels(struct d3dx_pixels *dst_pixels,
         d3dx_ck = &d3dx_color_key;
     }
 
-    if ((filter_flags & 0xf) == D3DX_FILTER_NONE)
+    /* Without a change of the size every filter takes each texel as it is. */
+    if ((filter_flags & 0xf) == D3DX_FILTER_NONE || (src_size.width == dst_size.width
+            && src_size.height == dst_size.height && src_size.depth == dst_size.depth))
     {
         convert_argb_pixels(src_pixels->data, src_pixels->row_pitch, src_pixels->slice_pitch, &src_size, src_desc,
                 (BYTE *)dst_pixels->data, dst_pixels->row_pitch, dst_pixels->slice_pitch, &dst_size, dst_desc,
                 d3dx_ck, src_pixels->palette, conv_flags);
     }
-    else if ((filter_flags & 0xf) == D3DX_FILTER_BOX)
+    else if ((filter_flags & 0xf) == D3DX_FILTER_POINT)
     {
-        box_filter_argb_pixels(src_pixels->data, src_pixels->row_pitch, src_pixels->slice_pitch, &src_size,
-                src_desc, (BYTE *)dst_pixels->data, dst_pixels->row_pitch, dst_pixels->slice_pitch, &dst_size,
-                dst_desc, d3dx_ck, src_pixels->palette, conv_flags);
-    }
-    else /* if ((filter & 0xf) == D3DX_FILTER_POINT) */
-    {
-        if ((filter_flags & 0xf) != D3DX_FILTER_POINT)
-            FIXME("Unhandled filter %#x.\n", filter_flags);
-
-        /* Always apply a point filter until D3DX_FILTER_LINEAR,
-         * D3DX_FILTER_TRIANGLE and D3DX_FILTER_BOX are implemented. */
         point_filter_argb_pixels(src_pixels->data, src_pixels->row_pitch, src_pixels->slice_pitch, &src_size,
                 src_desc, (BYTE *)dst_pixels->data, dst_pixels->row_pitch, dst_pixels->slice_pitch, &dst_size,
                 dst_desc, d3dx_ck, src_pixels->palette, conv_flags);
+    }
+    else if (src_desc == dst_desc && !d3dx_ck && !conv_flags && is_rgba8_half(src_desc, &src_size, &dst_size))
+    {
+        halve_rgba8_pixels(src_pixels->data, src_pixels->row_pitch, &src_size, (BYTE *)dst_pixels->data,
+                dst_pixels->row_pitch, &dst_size, filter_flags);
+    }
+    else
+    {
+        /* Native's triangle filter also takes a little of the texels farther away. */
+        if ((filter_flags & 0xf) == D3DX_FILTER_TRIANGLE)
+            FIXME("Using a linear filter for filter %#x.\n", filter_flags);
+
+        linear_filter_argb_pixels(src_pixels->data, src_pixels->row_pitch, src_pixels->slice_pitch, &src_size,
+                src_desc, (BYTE *)dst_pixels->data, dst_pixels->row_pitch, dst_pixels->slice_pitch, &dst_size,
+                dst_desc, d3dx_ck, src_pixels->palette, filter_flags, conv_flags);
     }
 
 exit:
