@@ -1,4 +1,6 @@
 /*
+ * Changed for Paneport on 2027-01-01: compiles shaders from files and resources.
+ *
  * Copyright 2021 Nikolay Sivov for CodeWeavers
  *
  * This library is free software; you can redistribute it and/or
@@ -264,11 +266,26 @@ HRESULT WINAPI D3DX10PreprocessShaderFromMemory(const char *data, SIZE_T data_si
     return hr;
 }
 
+static HRESULT compile_shader(const void *data, SIZE_T data_size, const char *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3D10Blob **shader, ID3D10Blob **error_messages)
+{
+#if D3DX10_SDK_VERSION < 40
+    return D3DCompileFromMemory(data, data_size, filename, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
+            entry_point, target, sflags, eflags, (ID3DBlob **)shader, (ID3DBlob **)error_messages);
+#else
+    return D3DCompile(data, data_size, filename, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
+            entry_point, target, sflags, eflags, (ID3DBlob **)shader, (ID3DBlob **)error_messages);
+#endif
+}
+
 HRESULT WINAPI D3DX10CompileFromMemory(const char *data, SIZE_T data_size, const char *filename,
         const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point,
         const char *target, UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader,
         ID3D10Blob **error_messages, HRESULT *hresult)
 {
+    HRESULT hr;
+
     TRACE("data %s, data_size %Iu, filename %s, defines %p, include %p, entry_point %s, target %s, "
             "sflags %#x, eflags %#x, pump %p, shader %p, error_messages %p, hresult %p.\n",
             debugstr_an(data, data_size), data_size, debugstr_a(filename), defines, include,
@@ -278,13 +295,120 @@ HRESULT WINAPI D3DX10CompileFromMemory(const char *data, SIZE_T data_size, const
     if (pump)
         FIXME("Unimplemented ID3DX10ThreadPump handling.\n");
 
-#if D3DX10_SDK_VERSION < 40
-    return D3DCompileFromMemory(data, data_size, NULL, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
-            entry_point, target, sflags, eflags, (ID3DBlob **)shader, (ID3DBlob **)error_messages);
-#else
-    return D3DCompile(data, data_size, NULL, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
-            entry_point, target, sflags, eflags, (ID3DBlob **)shader, (ID3DBlob **)error_messages);
-#endif
+    hr = compile_shader(data, data_size, NULL, defines, include, entry_point, target, sflags, eflags,
+            shader, error_messages);
+    if (hresult)
+        *hresult = hr;
+    return hr;
+}
+
+HRESULT WINAPI D3DX10CompileFromFileW(const WCHAR *filename, const D3D10_SHADER_MACRO *defines,
+        ID3D10Include *include, const char *entry_point, const char *target, UINT sflags, UINT eflags,
+        ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages, HRESULT *hresult)
+{
+    char filename_a[MAX_PATH];
+    void *buffer = NULL;
+    uint32_t size = 0;
+    HRESULT hr;
+
+    TRACE("filename %s, defines %p, include %p, entry_point %s, target %s, sflags %#x, eflags %#x, "
+            "pump %p, shader %p, error_messages %p, hresult %p.\n",
+            debugstr_w(filename), defines, include, debugstr_a(entry_point), debugstr_a(target),
+            sflags, eflags, pump, shader, error_messages, hresult);
+
+    if (!filename)
+        return E_FAIL;
+
+    if (pump)
+        FIXME("The thread pump is not used.\n");
+
+    if (shader)
+        *shader = NULL;
+    if (error_messages)
+        *error_messages = NULL;
+
+    if (!include)
+        include = (ID3D10Include *)D3D_COMPILE_STANDARD_FILE_INCLUDE;
+
+    if ((hr = d3dx_load_file(filename, &buffer, &size)) == ERROR_FILE_NOT_FOUND)
+        hr = D3D10_ERROR_FILE_NOT_FOUND;
+    if (SUCCEEDED(hr))
+    {
+        /* The name gives the folder that the include handler starts from. */
+        if (!WideCharToMultiByte(CP_ACP, 0, filename, -1, filename_a, sizeof(filename_a), NULL, NULL))
+            filename_a[0] = 0;
+        hr = compile_shader(buffer, size, filename_a, defines, include, entry_point, target, sflags, eflags,
+                shader, error_messages);
+        free(buffer);
+    }
+    if (hresult)
+        *hresult = hr;
+    return hr;
+}
+
+HRESULT WINAPI D3DX10CompileFromFileA(const char *filename, const D3D10_SHADER_MACRO *defines,
+        ID3D10Include *include, const char *entry_point, const char *target, UINT sflags, UINT eflags,
+        ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages, HRESULT *hresult)
+{
+    WCHAR *filename_w;
+    HRESULT hr;
+    int len;
+
+    TRACE("filename %s, defines %p, include %p, entry_point %s, target %s, sflags %#x, eflags %#x, "
+            "pump %p, shader %p, error_messages %p, hresult %p.\n",
+            debugstr_a(filename), defines, include, debugstr_a(entry_point), debugstr_a(target),
+            sflags, eflags, pump, shader, error_messages, hresult);
+
+    if (!filename)
+        return E_FAIL;
+
+    len = MultiByteToWideChar(CP_ACP, 0, filename, -1, NULL, 0);
+    if (!(filename_w = malloc(len * sizeof(*filename_w))))
+        return E_OUTOFMEMORY;
+    MultiByteToWideChar(CP_ACP, 0, filename, -1, filename_w, len);
+
+    hr = D3DX10CompileFromFileW(filename_w, defines, include, entry_point, target, sflags, eflags,
+            pump, shader, error_messages, hresult);
+    free(filename_w);
+
+    return hr;
+}
+
+HRESULT WINAPI D3DX10CompileFromResourceA(HMODULE module, const char *resource, const char *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages,
+        HRESULT *hresult)
+{
+    uint32_t size;
+    void *data;
+    HRESULT hr;
+
+    TRACE("module %p, resource %s, filename %s, pump %p.\n",
+            module, debugstr_a(resource), debugstr_a(filename), pump);
+
+    if (FAILED(hr = d3dx_load_resource_a(module, resource, &data, &size)))
+        return hr;
+    return D3DX10CompileFromMemory(data, size, filename, defines, include, entry_point, target, sflags, eflags,
+            pump, shader, error_messages, hresult);
+}
+
+/* The name of the file only shows in messages, and D3DX10CompileFromMemory() does not use it. */
+HRESULT WINAPI D3DX10CompileFromResourceW(HMODULE module, const WCHAR *resource, const WCHAR *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages,
+        HRESULT *hresult)
+{
+    uint32_t size;
+    void *data;
+    HRESULT hr;
+
+    TRACE("module %p, resource %s, filename %s, pump %p.\n",
+            module, debugstr_w(resource), debugstr_w(filename), pump);
+
+    if (FAILED(hr = d3dx_load_resource_w(module, resource, &data, &size)))
+        return hr;
+    return D3DX10CompileFromMemory(data, size, NULL, defines, include, entry_point, target, sflags, eflags,
+            pump, shader, error_messages, hresult);
 }
 
 #endif

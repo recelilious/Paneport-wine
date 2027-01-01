@@ -1,4 +1,7 @@
 /*
+ * Changed for Paneport on 2027-01-01: declares the functions that compile shaders from files
+ * and resources.
+ *
  * Copyright 2015 Alistair Leslie-Hughes
  *
  * This library is free software; you can redistribute it and/or
@@ -25,6 +28,23 @@ HRESULT WINAPI D3DX10CompileFromMemory(const char *data, SIZE_T data_size, const
         const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point,
         const char *target, UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader,
         ID3D10Blob **error_messages, HRESULT *hresult);
+
+HRESULT WINAPI D3DX10CompileFromFileA(const char *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages,
+        HRESULT *hresult);
+HRESULT WINAPI D3DX10CompileFromFileW(const WCHAR *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages,
+        HRESULT *hresult);
+HRESULT WINAPI D3DX10CompileFromResourceA(HMODULE module, const char *resource, const char *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages,
+        HRESULT *hresult);
+HRESULT WINAPI D3DX10CompileFromResourceW(HMODULE module, const WCHAR *resource, const WCHAR *filename,
+        const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point, const char *target,
+        UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader, ID3D10Blob **error_messages,
+        HRESULT *hresult);
 
 HRESULT WINAPI D3DX10CreateEffectFromFileA(const char *filename, const D3D10_SHADER_MACRO *defines,
         ID3D10Include *include, const char *profile, UINT hlslflags, UINT fxflags, ID3D10Device *device,

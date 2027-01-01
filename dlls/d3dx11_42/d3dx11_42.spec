@@ -1,10 +1,11 @@
-# Changed for Paneport on 2027-01-01: exports the functions that create shader resource views.
+# Changed for Paneport on 2027-01-01: exports the functions that create shader resource views
+# and compile shaders.
 @ stdcall D3DX11CheckVersion(long long)
 @ stdcall -import D3DX11CompileFromFileA(str ptr ptr str str long long ptr ptr ptr ptr)
 @ stdcall -import D3DX11CompileFromFileW(wstr ptr ptr str str long long ptr ptr ptr ptr)
 @ stdcall -import D3DX11CompileFromMemory(ptr long str ptr ptr str str long long ptr ptr ptr ptr)
-@ stub D3DX11CompileFromResourceA
-@ stub D3DX11CompileFromResourceW
+@ stdcall -import D3DX11CompileFromResourceA(long str str ptr ptr str str long long ptr ptr ptr ptr)
+@ stdcall -import D3DX11CompileFromResourceW(long wstr wstr ptr ptr str str long long ptr ptr ptr ptr)
 @ stub D3DX11ComputeNormalMap
 @ stub D3DX11CreateAsyncCompilerProcessor
 @ stdcall -import D3DX11CreateAsyncFileLoaderA(str ptr)
