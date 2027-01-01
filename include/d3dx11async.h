@@ -1,5 +1,6 @@
 /*
- * Changed for Paneport on 2027-01-01: declares the functions that compile shaders from resources.
+ * Changed for Paneport on 2027-01-01: declares the functions that compile shaders from resources,
+ * and the one that creates a thread pump.
  *
  * Copyright 2016 Matteo Bruni for CodeWeavers
  *
@@ -26,6 +27,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+HRESULT WINAPI D3DX11CreateThreadPump(UINT io_threads, UINT proc_threads, ID3DX11ThreadPump **pump);
 
 HRESULT WINAPI D3DX11CreateAsyncFileLoaderA(const char *file_name, ID3DX11DataLoader **loader);
 HRESULT WINAPI D3DX11CreateAsyncFileLoaderW(const WCHAR *file_name, ID3DX11DataLoader **loader);

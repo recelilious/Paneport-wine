@@ -1,5 +1,5 @@
 /*
- * Changed for Paneport on 2027-01-01: compiles shaders from resources.
+ * Changed for Paneport on 2027-01-01: compiles shaders from resources, and creates a thread pump.
  *
  * Copyright 2016 Matteo Bruni for CodeWeavers
  *
@@ -18,6 +18,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#define COBJMACROS
 #include "d3dx11.h"
 #include "d3dcompiler.h"
 #include "dxhelpers.h"
@@ -207,6 +208,153 @@ static const ID3DX11DataLoaderVtbl resourcedataloadervtbl =
     resourcedataloader_Decompress,
     resourcedataloader_Destroy
 };
+
+/*
+ * A thread pump without threads: AddWorkItem() does the whole work, and the
+ * functions of this library that take a pump are done when they return. A
+ * program that waits for its items finds them ready.
+ */
+struct thread_pump
+{
+    ID3DX11ThreadPump ID3DX11ThreadPump_iface;
+    LONG refcount;
+};
+
+static inline struct thread_pump *impl_from_ID3DX11ThreadPump(ID3DX11ThreadPump *iface)
+{
+    return CONTAINING_RECORD(iface, struct thread_pump, ID3DX11ThreadPump_iface);
+}
+
+static HRESULT WINAPI thread_pump_QueryInterface(ID3DX11ThreadPump *iface, REFIID riid, void **out)
+{
+    static const GUID iid_unknown = {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+    static const GUID iid_pump = {0xc93fecfa, 0x6967, 0x478a, {0xab, 0xbc, 0x40, 0x2d, 0x90, 0x62, 0x1f, 0xcb}};
+
+    TRACE("iface %p, riid %s, out %p.\n", iface, debugstr_guid(riid), out);
+
+    if (IsEqualGUID(riid, &iid_unknown) || IsEqualGUID(riid, &iid_pump))
+    {
+        ID3DX11ThreadPump_AddRef(iface);
+        *out = iface;
+        return S_OK;
+    }
+
+    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(riid));
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI thread_pump_AddRef(ID3DX11ThreadPump *iface)
+{
+    struct thread_pump *pump = impl_from_ID3DX11ThreadPump(iface);
+    ULONG refcount = InterlockedIncrement(&pump->refcount);
+
+    TRACE("%p increasing refcount to %lu.\n", iface, refcount);
+    return refcount;
+}
+
+static ULONG WINAPI thread_pump_Release(ID3DX11ThreadPump *iface)
+{
+    struct thread_pump *pump = impl_from_ID3DX11ThreadPump(iface);
+    ULONG refcount = InterlockedDecrement(&pump->refcount);
+
+    TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
+    if (!refcount)
+        free(pump);
+    return refcount;
+}
+
+static HRESULT WINAPI thread_pump_AddWorkItem(ID3DX11ThreadPump *iface, ID3DX11DataLoader *loader,
+        ID3DX11DataProcessor *processor, HRESULT *result, void **object)
+{
+    SIZE_T size;
+    void *data;
+    HRESULT hr;
+
+    TRACE("iface %p, loader %p, processor %p, result %p, object %p.\n", iface, loader, processor, result, object);
+
+    if (SUCCEEDED(hr = ID3DX11DataLoader_Load(loader))
+            && SUCCEEDED(hr = ID3DX11DataLoader_Decompress(loader, &data, &size))
+            && SUCCEEDED(hr = ID3DX11DataProcessor_Process(processor, data, size)))
+        hr = ID3DX11DataProcessor_CreateDeviceObject(processor, object);
+
+    /* The pump owns both from here on, also when they fail. */
+    ID3DX11DataLoader_Destroy(loader);
+    ID3DX11DataProcessor_Destroy(processor);
+    if (result)
+        *result = hr;
+    return S_OK;
+}
+
+static UINT WINAPI thread_pump_GetWorkItemCount(ID3DX11ThreadPump *iface)
+{
+    TRACE("iface %p.\n", iface);
+    return 0;
+}
+
+static HRESULT WINAPI thread_pump_WaitForAllItems(ID3DX11ThreadPump *iface)
+{
+    TRACE("iface %p.\n", iface);
+    return S_OK;
+}
+
+static HRESULT WINAPI thread_pump_ProcessDeviceWorkItems(ID3DX11ThreadPump *iface, UINT count)
+{
+    TRACE("iface %p, count %u.\n", iface, count);
+    return S_OK;
+}
+
+static HRESULT WINAPI thread_pump_PurgeAllItems(ID3DX11ThreadPump *iface)
+{
+    TRACE("iface %p.\n", iface);
+    return S_OK;
+}
+
+static HRESULT WINAPI thread_pump_GetQueueStatus(ID3DX11ThreadPump *iface, UINT *io_queue, UINT *process_queue,
+        UINT *device_queue)
+{
+    TRACE("iface %p, io_queue %p, process_queue %p, device_queue %p.\n",
+            iface, io_queue, process_queue, device_queue);
+
+    if (io_queue)
+        *io_queue = 0;
+    if (process_queue)
+        *process_queue = 0;
+    if (device_queue)
+        *device_queue = 0;
+    return S_OK;
+}
+
+static const ID3DX11ThreadPumpVtbl thread_pump_vtbl =
+{
+    thread_pump_QueryInterface,
+    thread_pump_AddRef,
+    thread_pump_Release,
+    thread_pump_AddWorkItem,
+    thread_pump_GetWorkItemCount,
+    thread_pump_WaitForAllItems,
+    thread_pump_ProcessDeviceWorkItems,
+    thread_pump_PurgeAllItems,
+    thread_pump_GetQueueStatus
+};
+
+HRESULT WINAPI D3DX11CreateThreadPump(UINT io_threads, UINT proc_threads, ID3DX11ThreadPump **pump)
+{
+    struct thread_pump *object;
+
+    TRACE("io_threads %u, proc_threads %u, pump %p.\n", io_threads, proc_threads, pump);
+
+    if (!pump)
+        return E_FAIL;
+
+    if (!(object = calloc(1, sizeof(*object))))
+        return E_OUTOFMEMORY;
+
+    object->ID3DX11ThreadPump_iface.lpVtbl = &thread_pump_vtbl;
+    object->refcount = 1;
+    *pump = &object->ID3DX11ThreadPump_iface;
+    return S_OK;
+}
 
 HRESULT WINAPI D3DX11CompileFromMemory(const char *data, SIZE_T data_size, const char *filename,
         const D3D10_SHADER_MACRO *defines, ID3D10Include *include, const char *entry_point,
