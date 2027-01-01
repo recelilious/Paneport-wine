@@ -1,7 +1,8 @@
 /*
  * HLSL parser
  *
- * Changed for Paneport on 2027-01-01: takes the common type before it negates in a subtraction.
+ * Changed for Paneport on 2027-01-01: takes the common type before it negates in a subtraction,
+ * and negates a bool as an int.
  *
  * Copyright 2008 Stefan Dösinger
  * Copyright 2012 Matteo Bruni for CodeWeavers
@@ -9825,7 +9826,13 @@ unary_expr:
         }
     | '-' unary_expr
         {
-            add_unary_arithmetic_expr(ctx, $2, HLSL_OP1_NEG, node_from_block($2), &@1);
+            struct hlsl_ir_node *arg = node_from_block($2);
+            const struct hlsl_type *type = arg->data_type;
+
+            /* A bool has no negation. The native compiler gives it that of an int. */
+            if (hlsl_is_numeric_type(type) && type->e.numeric.type == HLSL_TYPE_BOOL)
+                arg = add_cast(ctx, $2, arg, hlsl_change_base_type(ctx, type, HLSL_TYPE_INT), &@1);
+            add_unary_arithmetic_expr(ctx, $2, HLSL_OP1_NEG, arg, &@1);
             $$ = $2;
         }
     | '~' unary_expr
