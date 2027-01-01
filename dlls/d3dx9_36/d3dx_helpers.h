@@ -1,5 +1,6 @@
 /*
- * Changed for Paneport on 2027-01-01: declares the helpers for the sRGB formats of DXGI.
+ * Changed for Paneport on 2027-01-01: declares the helpers for the sRGB formats of DXGI,
+ * and formats that can only be copied.
  *
  * Copyright 2025 Connor McAdams for CodeWeavers
  *
@@ -231,6 +232,11 @@ enum d3dx_pixel_format_id
     D3DX_PIXEL_FORMAT_G8R8_G8B8_UNORM,
     D3DX_PIXEL_FORMAT_UYVY,
     D3DX_PIXEL_FORMAT_YUY2,
+    D3DX_PIXEL_FORMAT_R11G11B10_FLOAT,
+    D3DX_PIXEL_FORMAT_R9G9B9E5_SHAREDEXP,
+    D3DX_PIXEL_FORMAT_BC6H_UF16,
+    D3DX_PIXEL_FORMAT_BC6H_SF16,
+    D3DX_PIXEL_FORMAT_BC7_UNORM,
     D3DX_PIXEL_FORMAT_COUNT,
 };
 

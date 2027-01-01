@@ -1,6 +1,6 @@
 /*
  * Changed for Paneport on 2027-01-01: creates shader resource views from pictures,
- * and loads pictures from and into sRGB formats.
+ * and loads pictures from and into sRGB formats and more formats of DDS files.
  *
  * Copyright 2016 Andrey Gusev
  *
@@ -136,6 +136,12 @@ static DXGI_FORMAT dxgi_format_from_d3dx_pixel_format_id(enum d3dx_pixel_format_
         case D3DX_PIXEL_FORMAT_BC5_UNORM:               return DXGI_FORMAT_BC5_UNORM;
         case D3DX_PIXEL_FORMAT_BC5_SNORM:               return DXGI_FORMAT_BC5_SNORM;
         case D3DX_PIXEL_FORMAT_R16G16B16A16_SNORM:      return DXGI_FORMAT_R16G16B16A16_SNORM;
+        case D3DX_PIXEL_FORMAT_R11G11B10_FLOAT:         return DXGI_FORMAT_R11G11B10_FLOAT;
+        case D3DX_PIXEL_FORMAT_R9G9B9E5_SHAREDEXP:      return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        case D3DX_PIXEL_FORMAT_BC6H_UF16:               return DXGI_FORMAT_BC6H_UF16;
+        case D3DX_PIXEL_FORMAT_BC6H_SF16:               return DXGI_FORMAT_BC6H_SF16;
+        case D3DX_PIXEL_FORMAT_BC7_UNORM:               return DXGI_FORMAT_BC7_UNORM;
+        case D3DX_PIXEL_FORMAT_R8_SNORM:                return DXGI_FORMAT_R8_SNORM;
         case D3DX_PIXEL_FORMAT_R8G8B8A8_SNORM:          return DXGI_FORMAT_R8G8B8A8_SNORM;
         case D3DX_PIXEL_FORMAT_R8G8_SNORM:              return DXGI_FORMAT_R8G8_SNORM;
         case D3DX_PIXEL_FORMAT_R16G16_SNORM:            return DXGI_FORMAT_R16G16_SNORM;
@@ -278,7 +284,7 @@ static HRESULT d3dx11_image_info_from_d3dx_image(D3DX11_IMAGE_INFO *info, struct
     {
         case D3DX_IMAGE_FILE_FORMAT_DDS_DXT10:
             format = dxgi_format_from_d3dx_pixel_format_id(image->format);
-            if (d3dx_dxgi_format_is_srgb(image->dxgi_format))
+            if (format != DXGI_FORMAT_UNKNOWN && d3dx_dxgi_format_is_srgb(image->dxgi_format))
                 format = image->dxgi_format;
             break;
 
@@ -450,6 +456,9 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX11_IMAGE_LOAD_INFO 
     if (!load_info->MipLevels || load_info->MipLevels == D3DX11_DEFAULT || load_info->MipLevels == D3DX11_FROM_FILE)
         load_info->MipLevels = (load_info->MipLevels == D3DX11_FROM_FILE) ? img_info.MipLevels : max_mip_level_count;
     load_info->MipLevels = min(max_mip_level_count, load_info->MipLevels);
+    /* No level can be made in these formats, so the texture gets those of the file. */
+    if (is_packed_format(fmt_desc))
+        load_info->MipLevels = min(load_info->MipLevels, img_info.MipLevels - load_info->FirstMipLevel);
 
     if ((load_info->Width != image.size.width) || (load_info->Height != image.size.height)
             || (load_info->Depth != image.size.depth) || (load_info->MipLevels != image.mip_levels)

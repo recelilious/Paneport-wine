@@ -1,6 +1,6 @@
 /*
  * Changed for Paneport on 2027-01-01: averages texels for a linear, triangle and box filter,
- * and knows the sRGB formats of DXGI.
+ * and knows the sRGB formats of DXGI and some that can only be copied.
  *
  * Copyright 2025 Connor McAdams for CodeWeavers
  *
@@ -151,6 +151,15 @@ static const struct pixel_format_desc formats[] =
     {D3DX_PIXEL_FORMAT_G8R8_G8B8_UNORM,          { 0,  0,  0,  0}, { 0,  0,  0,  0},  1, 2, 1,  4, CTYPE_EMPTY, CTYPE_UNORM, FMT_FLAG_PACKED},
     {D3DX_PIXEL_FORMAT_UYVY,                     { 0,  0,  0,  0}, { 0,  0,  0,  0},  1, 2, 1,  4, CTYPE_EMPTY, CTYPE_UNORM, FMT_FLAG_PACKED},
     {D3DX_PIXEL_FORMAT_YUY2,                     { 0,  0,  0,  0}, { 0,  0,  0,  0},  1, 2, 1,  4, CTYPE_EMPTY, CTYPE_UNORM, FMT_FLAG_PACKED},
+    /*
+     * Only a copy is known for these. The flag for packed formats keeps them
+     * from a conversion.
+     */
+    {D3DX_PIXEL_FORMAT_R11G11B10_FLOAT,          { 0,  0,  0,  0}, { 0,  0,  0,  0},  4, 1, 1,  4, CTYPE_EMPTY, CTYPE_FLOAT, FMT_FLAG_PACKED|FMT_FLAG_DXGI},
+    {D3DX_PIXEL_FORMAT_R9G9B9E5_SHAREDEXP,       { 0,  0,  0,  0}, { 0,  0,  0,  0},  4, 1, 1,  4, CTYPE_EMPTY, CTYPE_FLOAT, FMT_FLAG_PACKED|FMT_FLAG_DXGI},
+    {D3DX_PIXEL_FORMAT_BC6H_UF16,                { 0,  0,  0,  0}, { 0,  0,  0,  0},  1, 4, 4, 16, CTYPE_EMPTY, CTYPE_FLOAT, FMT_FLAG_DXT|FMT_FLAG_PACKED|FMT_FLAG_DXGI},
+    {D3DX_PIXEL_FORMAT_BC6H_SF16,                { 0,  0,  0,  0}, { 0,  0,  0,  0},  1, 4, 4, 16, CTYPE_EMPTY, CTYPE_FLOAT, FMT_FLAG_DXT|FMT_FLAG_PACKED|FMT_FLAG_DXGI},
+    {D3DX_PIXEL_FORMAT_BC7_UNORM,                { 0,  0,  0,  0}, { 0,  0,  0,  0},  1, 4, 4, 16, CTYPE_UNORM, CTYPE_UNORM, FMT_FLAG_DXT|FMT_FLAG_PACKED|FMT_FLAG_DXGI},
     /* marks last element */
     {D3DX_PIXEL_FORMAT_COUNT,                    { 0,  0,  0,  0}, { 0,  0,  0,  0},  0, 1, 1,  0, CTYPE_EMPTY, CTYPE_EMPTY, 0           },
 };
@@ -454,6 +463,12 @@ enum d3dx_pixel_format_id d3dx_pixel_format_id_from_dxgi_format(uint32_t format)
         case DXGI_FORMAT_BC4_SNORM:                return D3DX_PIXEL_FORMAT_BC4_SNORM;
         case DXGI_FORMAT_BC5_UNORM:                return D3DX_PIXEL_FORMAT_BC5_UNORM;
         case DXGI_FORMAT_BC5_SNORM:                return D3DX_PIXEL_FORMAT_BC5_SNORM;
+        case DXGI_FORMAT_R11G11B10_FLOAT:          return D3DX_PIXEL_FORMAT_R11G11B10_FLOAT;
+        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:       return D3DX_PIXEL_FORMAT_R9G9B9E5_SHAREDEXP;
+        case DXGI_FORMAT_BC6H_UF16:                return D3DX_PIXEL_FORMAT_BC6H_UF16;
+        case DXGI_FORMAT_BC6H_SF16:                return D3DX_PIXEL_FORMAT_BC6H_SF16;
+        case DXGI_FORMAT_BC7_UNORM_SRGB:
+        case DXGI_FORMAT_BC7_UNORM:                return D3DX_PIXEL_FORMAT_BC7_UNORM;
         case DXGI_FORMAT_R8G8B8A8_SNORM:           return D3DX_PIXEL_FORMAT_R8G8B8A8_SNORM;
         case DXGI_FORMAT_R8G8_SNORM:               return D3DX_PIXEL_FORMAT_R8G8_SNORM;
         case DXGI_FORMAT_R16G16_SNORM:             return D3DX_PIXEL_FORMAT_R16G16_SNORM;
@@ -475,6 +490,7 @@ BOOL d3dx_dxgi_format_is_srgb(uint32_t format)
         case DXGI_FORMAT_BC1_UNORM_SRGB:
         case DXGI_FORMAT_BC2_UNORM_SRGB:
         case DXGI_FORMAT_BC3_UNORM_SRGB:
+        case DXGI_FORMAT_BC7_UNORM_SRGB:
             return TRUE;
 
         default:
@@ -3347,6 +3363,7 @@ HRESULT d3dx_load_pixels_from_pixels(struct d3dx_pixels *dst_pixels,
     const struct d3dx_color_key *d3dx_ck = NULL;
     struct d3dx_color_key d3dx_color_key;
     uint32_t conv_flags;
+    BOOL whole_blocks;
     HRESULT hr = S_OK;
 
     TRACE("dst_pixels %s, dst_desc %p, src_pixels %s, src_desc %p, filter_flags %#x, color_key %#x.\n",
@@ -3373,10 +3390,16 @@ HRESULT d3dx_load_pixels_from_pixels(struct d3dx_pixels *dst_pixels,
     else
         dst_size = dst_size_aligned;
 
+    /*
+     * The blocks of BC6H and BC7 can only be copied. Only the levels of a
+     * picture have these formats, so a block that is not full is the last one.
+     */
+    whole_blocks = (is_compressed_format(dst_desc) && is_packed_format(dst_desc))
+            || (!(dst_size.width % dst_desc->block_width) && !(dst_size.height % dst_desc->block_height));
+
     /* Everything matches, simply copy the pixels. */
-    if (src_desc->format == dst_desc->format
-            && (dst_size.width == src_size.width && !(dst_size.width % dst_desc->block_width))
-            && (dst_size.height == src_size.height && !(dst_size.height % dst_desc->block_height))
+    if (src_desc->format == dst_desc->format && whole_blocks
+            && dst_size.width == src_size.width && dst_size.height == src_size.height
             && (dst_size.depth == src_size.depth)
             && color_key == 0
             && !conv_flags
