@@ -1276,6 +1276,7 @@ static HRESULT d3d10_load_texture_from_texture(struct d3dx_texture_info *src_inf
         unsigned int dst_sub_rsrc_idx = (dst_first_layer + i) * dst_info->levels + dst_first_level;
         D3D10_BOX src_level_box = *src_box;
         D3D10_BOX dst_level_box = *dst_box;
+        D3D10_BOX copy_box;
 
         for (j = 0; j < level_load_count; ++j)
         {
@@ -1308,7 +1309,14 @@ static HRESULT d3d10_load_texture_from_texture(struct d3dx_texture_info *src_inf
             if (FAILED(hr))
                 goto exit;
 
-            ID3D10Device_CopySubresourceRegion(device, dst_rsrc, dst_sub_rsrc_idx + j, 0, 0, 0, dst_staging, 0, &dst_level_box);
+            /*
+             * A level of a block compressed texture that is smaller than a block is copied as one
+             * whole block. A box that ends inside a block is not copied at all.
+             */
+            copy_box = dst_level_box;
+            copy_box.right = (copy_box.right + dst_info->fmt->block_width - 1) & ~(dst_info->fmt->block_width - 1);
+            copy_box.bottom = (copy_box.bottom + dst_info->fmt->block_height - 1) & ~(dst_info->fmt->block_height - 1);
+            ID3D10Device_CopySubresourceRegion(device, dst_rsrc, dst_sub_rsrc_idx + j, 0, 0, 0, dst_staging, 0, &copy_box);
             d3d10_box_get_next_level(&src_level_box);
             d3d10_box_get_next_level(&dst_level_box);
         }
@@ -1585,4 +1593,29 @@ HRESULT WINAPI D3DX10CreateShaderResourceViewFromMemory(ID3D10Device *device, co
     if (hresult)
         *hresult = hr;
     return hr;
+}
+
+/* Programs save screenshots with these. An error is better than the end of the program. */
+HRESULT WINAPI D3DX10SaveTextureToFileW(ID3D10Resource *texture, D3DX10_IMAGE_FILE_FORMAT format,
+        const WCHAR *filename)
+{
+    FIXME("texture %p, format %u, filename %s stub!\n", texture, format, debugstr_w(filename));
+
+    return E_NOTIMPL;
+}
+
+HRESULT WINAPI D3DX10SaveTextureToFileA(ID3D10Resource *texture, D3DX10_IMAGE_FILE_FORMAT format,
+        const char *filename)
+{
+    FIXME("texture %p, format %u, filename %s stub!\n", texture, format, debugstr_a(filename));
+
+    return E_NOTIMPL;
+}
+
+HRESULT WINAPI D3DX10SaveTextureToMemory(ID3D10Resource *texture, D3DX10_IMAGE_FILE_FORMAT format,
+        ID3D10Blob **buffer, UINT flags)
+{
+    FIXME("texture %p, format %u, buffer %p, flags %#x stub!\n", texture, format, buffer, flags);
+
+    return E_NOTIMPL;
 }

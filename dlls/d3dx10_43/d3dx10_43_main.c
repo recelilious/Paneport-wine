@@ -1,4 +1,6 @@
 /*
+ * Changed for Paneport on 2027-01-01: fills the mip levels in D3DX10FilterTexture().
+ *
  * D3DX10 main file
  *
  * Copyright (c) 2010 Owen Rudge for CodeWeavers
@@ -32,6 +34,7 @@
 
 #include "d3d10_1.h"
 #include "d3dx10.h"
+#include "d3dx_helpers.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3dx);
 
@@ -150,9 +153,26 @@ HRESULT WINAPI D3DX10CreateDeviceAndSwapChain(IDXGIAdapter *adapter, D3D10_DRIVE
 
 HRESULT WINAPI D3DX10FilterTexture(ID3D10Resource *texture, UINT src_level, UINT filter)
 {
-    FIXME("texture %p, src_level %u, filter %#x stub!\n", texture, src_level, filter);
+    D3DX10_TEXTURE_LOAD_INFO info = { 0 };
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("texture %p, src_level %u, filter %#x.\n", texture, src_level, filter);
+
+    if (src_level == D3DX10_DEFAULT)
+        src_level = 0;
+    if (!filter || filter == D3DX10_DEFAULT)
+        filter = D3DX10_FILTER_LINEAR;
+    if (FAILED(hr = d3dx_validate_filter(filter)))
+        return hr;
+
+    /* The levels are loaded in turn, so each one is made of the level that was made before it. */
+    info.SrcFirstMip = src_level;
+    info.DstFirstMip = src_level + 1;
+    info.NumMips = D3DX10_DEFAULT;
+    info.NumElements = D3DX10_DEFAULT;
+    info.Filter = filter;
+    info.MipFilter = filter;
+    return D3DX10LoadTextureFromTexture(texture, &info, texture);
 }
 
 HRESULT WINAPI D3DX10GetFeatureLevel1(ID3D10Device *device, ID3D10Device1 **device1)

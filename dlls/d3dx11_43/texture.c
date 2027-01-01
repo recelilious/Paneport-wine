@@ -1,6 +1,7 @@
 /*
  * Changed for Paneport on 2027-01-01: creates shader resource views from pictures,
- * and loads pictures from and into sRGB formats and more formats of DDS files.
+ * and loads pictures from and into sRGB formats and more formats of DDS files,
+ * and fills the mip levels in D3DX11FilterTexture().
  *
  * Copyright 2016 Andrey Gusev
  *
@@ -29,6 +30,8 @@
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(d3dx);
+
+#define D3DERR_INVALIDCALL  0x8876086c
 
 /*
  * These are mappings from legacy DDS header formats to DXGI formats. Some
@@ -1004,6 +1007,107 @@ HRESULT WINAPI D3DX11CreateTextureFromMemory(ID3D11Device *device, const void *d
     hr = create_texture(device, data, data_size, load_info, texture);
     if (hresult)
         *hresult = hr;
+    return hr;
+}
+
+HRESULT WINAPI D3DX11FilterTexture(ID3D11DeviceContext *context, ID3D11Resource *texture, UINT src_level, UINT filter)
+{
+    const struct pixel_format_desc *fmt_desc;
+    D3D11_TEXTURE2D_DESC desc, staging_desc;
+    D3D11_RESOURCE_DIMENSION dimension;
+    ID3D11Texture2D *staging;
+    ID3D11Device *device;
+    unsigned int i, j;
+    HRESULT hr;
+
+    TRACE("context %p, texture %p, src_level %u, filter %#x.\n", context, texture, src_level, filter);
+
+    if (!context || !texture)
+        return D3DERR_INVALIDCALL;
+    if (src_level == D3DX11_DEFAULT)
+        src_level = 0;
+    if (!filter || filter == D3DX11_DEFAULT)
+        filter = D3DX11_FILTER_LINEAR;
+    if (FAILED(hr = d3dx_validate_filter(filter)))
+        return hr;
+
+    ID3D11Resource_GetType(texture, &dimension);
+    if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+    {
+        FIXME("Unhandled resource dimension %d.\n", dimension);
+        return E_NOTIMPL;
+    }
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)texture, &desc);
+    if (desc.Usage == D3D11_USAGE_IMMUTABLE)
+        return D3DERR_INVALIDCALL;
+    if (src_level >= desc.MipLevels - 1)
+        return S_OK;
+
+    fmt_desc = get_d3dx_pixel_format_info(d3dx_pixel_format_id_from_dxgi_format(desc.Format));
+    if (!is_conversion_from_supported(fmt_desc) || !is_conversion_to_supported(fmt_desc))
+        return E_NOTIMPL;
+    if (d3dx_dxgi_format_is_srgb(desc.Format))
+        filter |= D3DX11_FILTER_SRGB;
+
+    staging_desc = desc;
+    staging_desc.Usage = D3D11_USAGE_STAGING;
+    staging_desc.BindFlags = 0;
+    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+    staging_desc.MiscFlags = 0;
+    ID3D11Resource_GetDevice(texture, &device);
+    hr = ID3D11Device_CreateTexture2D(device, &staging_desc, NULL, &staging);
+    ID3D11Device_Release(device);
+    if (FAILED(hr))
+        return hr;
+    ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging, texture);
+
+    for (i = 0; i < desc.ArraySize; ++i)
+    {
+        struct volume src_size = { desc.Width, desc.Height, 1 };
+
+        d3dx_get_mip_level_size(&src_size, src_level);
+        for (j = src_level; j < desc.MipLevels - 1; ++j)
+        {
+            const RECT src_rect = { 0, 0, src_size.width, src_size.height };
+            const unsigned int src_idx = i * desc.MipLevels + j;
+            D3D11_MAPPED_SUBRESOURCE src_map, dst_map;
+            struct d3dx_pixels src_pixels, dst_pixels;
+            struct volume dst_size = src_size;
+            RECT dst_rect;
+
+            d3dx_get_next_mip_level_size(&dst_size);
+            SetRect(&dst_rect, 0, 0, dst_size.width, dst_size.height);
+            hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, src_idx, D3D11_MAP_READ, 0, &src_map);
+            if (FAILED(hr))
+                goto exit;
+            hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, src_idx + 1, D3D11_MAP_READ_WRITE, 0,
+                    &dst_map);
+            if (SUCCEEDED(hr))
+            {
+                set_d3dx_pixels(&src_pixels, src_map.pData, src_map.RowPitch, src_map.DepthPitch, NULL,
+                        src_size.width, src_size.height, 1, &src_rect);
+                set_d3dx_pixels(&dst_pixels, dst_map.pData, dst_map.RowPitch, dst_map.DepthPitch, NULL,
+                        dst_size.width, dst_size.height, 1, &dst_rect);
+                hr = d3dx_load_pixels_from_pixels(&dst_pixels, fmt_desc, &src_pixels, fmt_desc, filter, 0);
+                ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, src_idx + 1);
+            }
+            ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, src_idx);
+            if (FAILED(hr))
+                goto exit;
+            src_size = dst_size;
+        }
+    }
+
+    /* The copies come last, so that no Map() has to wait for one of them. */
+    for (i = 0; i < desc.ArraySize; ++i)
+    {
+        for (j = src_level + 1; j < desc.MipLevels; ++j)
+            ID3D11DeviceContext_CopySubresourceRegion(context, texture, i * desc.MipLevels + j, 0, 0, 0,
+                    (ID3D11Resource *)staging, i * desc.MipLevels + j, NULL);
+    }
+
+exit:
+    ID3D11Texture2D_Release(staging);
     return hr;
 }
 
