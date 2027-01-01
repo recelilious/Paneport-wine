@@ -833,6 +833,9 @@ HRESULT WINAPI D3DX11CreateTextureFromResourceW(ID3D11Device *device, HMODULE mo
 static HRESULT create_shader_resource_view(ID3D11Device *device, const void *data, SIZE_T size,
         D3DX11_IMAGE_LOAD_INFO *load_info, ID3D11ShaderResourceView **view)
 {
+    D3D11_SHADER_RESOURCE_VIEW_DESC view_desc, *desc = NULL;
+    D3D11_RESOURCE_DIMENSION dimension;
+    D3D11_TEXTURE2D_DESC texture_desc;
     ID3D11Resource *texture;
     HRESULT hr;
 
@@ -840,9 +843,25 @@ static HRESULT create_shader_resource_view(ID3D11Device *device, const void *dat
         return hr;
 
     /* Without a description the view has the format, the kind and all mip
-     * levels of the texture. The view holds the only reference to it. */
+     * levels of the texture. Of a picture with several slices native shows
+     * the first one, and the shader of the program then reads a Texture2D. */
+    ID3D11Resource_GetType(texture, &dimension);
+    if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+    {
+        ID3D11Texture2D_GetDesc((ID3D11Texture2D *)texture, &texture_desc);
+        if (texture_desc.ArraySize > 1 && !(texture_desc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE))
+        {
+            view_desc.Format = texture_desc.Format;
+            view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            view_desc.Texture2D.MostDetailedMip = 0;
+            view_desc.Texture2D.MipLevels = texture_desc.MipLevels;
+            desc = &view_desc;
+        }
+    }
+
+    /* The view holds the only reference to the texture. */
     *view = NULL;
-    hr = ID3D11Device_CreateShaderResourceView(device, texture, NULL, view);
+    hr = ID3D11Device_CreateShaderResourceView(device, texture, desc, view);
     if (FAILED(hr))
         WARN("View creation failed, hr %#lx.\n", hr);
     ID3D11Resource_Release(texture);
