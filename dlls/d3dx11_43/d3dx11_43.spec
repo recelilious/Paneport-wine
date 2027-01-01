@@ -1,3 +1,4 @@
+# Changed for Paneport on 2027-01-01: exports the functions that create shader resource views.
 @ stdcall D3DX11CheckVersion(long long)
 @ stdcall D3DX11CompileFromFileA(str ptr ptr str str long long ptr ptr ptr ptr)
 @ stdcall D3DX11CompileFromFileW(wstr ptr ptr str str long long ptr ptr ptr ptr)
@@ -15,11 +16,11 @@
 @ stub D3DX11CreateAsyncShaderResourceViewProcessor
 @ stub D3DX11CreateAsyncTextureInfoProcessor
 @ stub D3DX11CreateAsyncTextureProcessor
-@ stub D3DX11CreateShaderResourceViewFromFileA
-@ stub D3DX11CreateShaderResourceViewFromFileW
+@ stdcall D3DX11CreateShaderResourceViewFromFileA(ptr str ptr ptr ptr ptr)
+@ stdcall D3DX11CreateShaderResourceViewFromFileW(ptr wstr ptr ptr ptr ptr)
 @ stdcall D3DX11CreateShaderResourceViewFromMemory(ptr ptr long ptr ptr ptr ptr)
-@ stub D3DX11CreateShaderResourceViewFromResourceA
-@ stub D3DX11CreateShaderResourceViewFromResourceW
+@ stdcall D3DX11CreateShaderResourceViewFromResourceA(ptr long str ptr ptr ptr ptr)
+@ stdcall D3DX11CreateShaderResourceViewFromResourceW(ptr long wstr ptr ptr ptr ptr)
 @ stdcall D3DX11CreateTextureFromFileA(ptr str ptr ptr ptr ptr)
 @ stdcall D3DX11CreateTextureFromFileW(ptr wstr ptr ptr ptr ptr)
 @ stdcall D3DX11CreateTextureFromMemory(ptr ptr long ptr ptr ptr ptr)

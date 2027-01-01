@@ -1,4 +1,6 @@
 /*
+ * Changed for Paneport on 2027-01-01: creates shader resource views from pictures.
+ *
  * Copyright 2016 Andrey Gusev
  *
  * This library is free software; you can redistribute it and/or
@@ -772,14 +774,139 @@ HRESULT WINAPI D3DX11CreateTextureFromResourceW(ID3D11Device *device, HMODULE mo
     return hr;
 }
 
+static HRESULT create_shader_resource_view(ID3D11Device *device, const void *data, SIZE_T size,
+        D3DX11_IMAGE_LOAD_INFO *load_info, ID3D11ShaderResourceView **view)
+{
+    ID3D11Resource *texture;
+    HRESULT hr;
+
+    if (FAILED((hr = create_texture(device, data, size, load_info, &texture))))
+        return hr;
+
+    /* Without a description the view has the format, the kind and all mip
+     * levels of the texture. The view holds the only reference to it. */
+    *view = NULL;
+    hr = ID3D11Device_CreateShaderResourceView(device, texture, NULL, view);
+    if (FAILED(hr))
+        WARN("View creation failed, hr %#lx.\n", hr);
+    ID3D11Resource_Release(texture);
+    return hr;
+}
+
+HRESULT WINAPI D3DX11CreateShaderResourceViewFromFileA(ID3D11Device *device, const char *src_file,
+        D3DX11_IMAGE_LOAD_INFO *load_info, ID3DX11ThreadPump *pump,
+        ID3D11ShaderResourceView **view, HRESULT *hresult)
+{
+    WCHAR *buffer;
+    int str_len;
+    HRESULT hr;
+
+    TRACE("device %p, src_file %s, load_info %p, pump %p, view %p, hresult %p.\n",
+            device, debugstr_a(src_file), load_info, pump, view, hresult);
+
+    if (!device)
+        return E_INVALIDARG;
+    if (!src_file)
+        return E_FAIL;
+
+    if (!(str_len = MultiByteToWideChar(CP_ACP, 0, src_file, -1, NULL, 0)))
+        return HRESULT_FROM_WIN32(GetLastError());
+
+    if (!(buffer = malloc(str_len * sizeof(*buffer))))
+        return E_OUTOFMEMORY;
+
+    MultiByteToWideChar(CP_ACP, 0, src_file, -1, buffer, str_len);
+    hr = D3DX11CreateShaderResourceViewFromFileW(device, buffer, load_info, pump, view, hresult);
+
+    free(buffer);
+
+    return hr;
+}
+
+HRESULT WINAPI D3DX11CreateShaderResourceViewFromFileW(ID3D11Device *device, const WCHAR *src_file,
+        D3DX11_IMAGE_LOAD_INFO *load_info, ID3DX11ThreadPump *pump,
+        ID3D11ShaderResourceView **view, HRESULT *hresult)
+{
+    void *buffer = NULL;
+    DWORD size = 0;
+    HRESULT hr;
+
+    TRACE("device %p, src_file %s, load_info %p, pump %p, view %p, hresult %p.\n",
+            device, debugstr_w(src_file), load_info, pump, view, hresult);
+
+    if (!device)
+        return E_INVALIDARG;
+    if (!src_file)
+        return E_FAIL;
+
+    /* The view is there when the call returns, so a wait for the pump finds
+     * nothing left to do. */
+    if (pump)
+        FIXME("The thread pump is not used.\n");
+
+    if (SUCCEEDED((hr = load_file(src_file, &buffer, &size))))
+    {
+        hr = create_shader_resource_view(device, buffer, size, load_info, view);
+        free(buffer);
+    }
+    if (hresult)
+        *hresult = hr;
+    return hr;
+}
+
+HRESULT WINAPI D3DX11CreateShaderResourceViewFromResourceA(ID3D11Device *device, HMODULE module,
+        const char *resource, D3DX11_IMAGE_LOAD_INFO *load_info, ID3DX11ThreadPump *pump,
+        ID3D11ShaderResourceView **view, HRESULT *hresult)
+{
+    uint32_t size;
+    void *buffer;
+    HRESULT hr;
+
+    TRACE("device %p, module %p, resource %s, load_info %p, pump %p, view %p, hresult %p.\n",
+            device, module, debugstr_a(resource), load_info, pump, view, hresult);
+
+    if (FAILED((hr = d3dx_load_resource_a(module, resource, &buffer, &size))))
+        return hr;
+    return D3DX11CreateShaderResourceViewFromMemory(device, buffer, size, load_info, pump, view, hresult);
+}
+
+HRESULT WINAPI D3DX11CreateShaderResourceViewFromResourceW(ID3D11Device *device, HMODULE module,
+        const WCHAR *resource, D3DX11_IMAGE_LOAD_INFO *load_info, ID3DX11ThreadPump *pump,
+        ID3D11ShaderResourceView **view, HRESULT *hresult)
+{
+    uint32_t size;
+    void *buffer;
+    HRESULT hr;
+
+    TRACE("device %p, module %p, resource %s, load_info %p, pump %p, view %p, hresult %p.\n",
+            device, module, debugstr_w(resource), load_info, pump, view, hresult);
+
+    if (FAILED((hr = d3dx_load_resource_w(module, resource, &buffer, &size))))
+        return hr;
+    return D3DX11CreateShaderResourceViewFromMemory(device, buffer, size, load_info, pump, view, hresult);
+}
+
 HRESULT WINAPI D3DX11CreateShaderResourceViewFromMemory(ID3D11Device *device, const void *data,
         SIZE_T data_size, D3DX11_IMAGE_LOAD_INFO *load_info, ID3DX11ThreadPump *pump,
         ID3D11ShaderResourceView **view, HRESULT *hresult)
 {
-    FIXME("device %p, data %p, data_size %Iu, load_info %p, pump %p, view %p, hresult %p stub!\n",
+    HRESULT hr;
+
+    TRACE("device %p, data %p, data_size %Iu, load_info %p, pump %p, view %p, hresult %p.\n",
             device, data, data_size, load_info, pump, view, hresult);
 
-    return E_NOTIMPL;
+    if (!device)
+        return E_INVALIDARG;
+    if (!data)
+        return E_FAIL;
+
+    if (pump)
+        FIXME("The thread pump is not used.\n");
+
+    hr = create_shader_resource_view(device, data, data_size, load_info, view);
+    if (hresult)
+        *hresult = hr;
+    return hr;
 }
 
 HRESULT WINAPI D3DX11CreateTextureFromMemory(ID3D11Device *device, const void *data,

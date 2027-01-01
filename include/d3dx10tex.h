@@ -1,4 +1,6 @@
 /*
+ * Changed for Paneport on 2027-01-01: declares the functions that create shader resource views.
+ *
  * Copyright 2016 Alistair Leslie-Hughes
  *
  * This library is free software; you can redistribute it and/or
@@ -167,6 +169,26 @@ HRESULT WINAPI D3DX10CreateTextureFromResourceA(ID3D10Device *device, HMODULE mo
 HRESULT WINAPI D3DX10CreateTextureFromResourceW(ID3D10Device *device, HMODULE module, const WCHAR *resource,
         D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump, ID3D10Resource **texture, HRESULT *hresult);
 #define        D3DX10CreateTextureFromResource WINELIB_NAME_AW(D3DX10CreateTextureFromResource)
+
+HRESULT WINAPI D3DX10CreateShaderResourceViewFromFileA(ID3D10Device *device, const char *filename,
+        D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump,
+        ID3D10ShaderResourceView **view, HRESULT *hresult);
+HRESULT WINAPI D3DX10CreateShaderResourceViewFromFileW(ID3D10Device *device, const WCHAR *filename,
+        D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump,
+        ID3D10ShaderResourceView **view, HRESULT *hresult);
+#define        D3DX10CreateShaderResourceViewFromFile WINELIB_NAME_AW(D3DX10CreateShaderResourceViewFromFile)
+
+HRESULT WINAPI D3DX10CreateShaderResourceViewFromResourceA(ID3D10Device *device, HMODULE module,
+        const char *resource, D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump,
+        ID3D10ShaderResourceView **view, HRESULT *hresult);
+HRESULT WINAPI D3DX10CreateShaderResourceViewFromResourceW(ID3D10Device *device, HMODULE module,
+        const WCHAR *resource, D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump,
+        ID3D10ShaderResourceView **view, HRESULT *hresult);
+#define        D3DX10CreateShaderResourceViewFromResource WINELIB_NAME_AW(D3DX10CreateShaderResourceViewFromResource)
+
+HRESULT WINAPI D3DX10CreateShaderResourceViewFromMemory(ID3D10Device *device, const void *data,
+        SIZE_T data_size, D3DX10_IMAGE_LOAD_INFO *load_info, ID3DX10ThreadPump *pump,
+        ID3D10ShaderResourceView **view, HRESULT *hresult);
 
 HRESULT WINAPI D3DX10LoadTextureFromTexture(ID3D10Resource *src_texture, D3DX10_TEXTURE_LOAD_INFO *load_info,
         ID3D10Resource *dst_texture);
