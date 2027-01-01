@@ -1,4 +1,6 @@
 /*
+ * Changed for Paneport on 2027-01-01: declares the helpers for the sRGB formats of DXGI.
+ *
  * Copyright 2025 Connor McAdams for CodeWeavers
  *
  * This library is free software; you can redistribute it and/or
@@ -336,6 +338,9 @@ struct d3dx_image
     PALETTEENTRY *image_palette;
 
     enum d3dx_image_file_format image_file_format;
+
+    /* The format that a DX10 header names. The pixel format does not tell sRGB. */
+    uint32_t dxgi_format;
 };
 
 HRESULT d3dx_image_init(const void *src_data, uint32_t src_data_size, struct d3dx_image *image,
@@ -419,6 +424,7 @@ void format_to_d3dx_color(const struct pixel_format_desc *format, const BYTE *sr
 void format_from_d3dx_color(const struct pixel_format_desc *format, const struct d3dx_color *src, BYTE *dst);
 
 enum d3dx_pixel_format_id d3dx_pixel_format_id_from_dxgi_format(uint32_t format);
+BOOL d3dx_dxgi_format_is_srgb(uint32_t format);
 void d3dx_get_next_mip_level_size(struct volume *size);
 void d3dx_get_mip_level_size(struct volume *size, uint32_t level);
 uint32_t d3dx_get_max_mip_levels_for_size(uint32_t width, uint32_t height, uint32_t depth);
@@ -467,6 +473,9 @@ struct d3dx_subresource_data
 HRESULT d3dx_create_subresource_data_for_texture(uint32_t width, uint32_t height, uint32_t depth,
         uint32_t mip_levels, uint32_t layer_count, const struct pixel_format_desc *fmt_desc,
         struct d3dx_subresource_data **out_sub_rsrc_data);
+HRESULT d3dx_convert_subresource_data_srgb(struct d3dx_subresource_data **sub_rsrc_data,
+        const struct pixel_format_desc *src_desc, const struct pixel_format_desc *dst_desc, uint32_t width,
+        uint32_t height, uint32_t depth, uint32_t mip_levels, uint32_t layer_count, uint32_t srgb_flag);
 
 /*
  * File/resource loading helper functions.

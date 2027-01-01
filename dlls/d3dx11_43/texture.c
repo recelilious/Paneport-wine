@@ -1,5 +1,6 @@
 /*
- * Changed for Paneport on 2027-01-01: creates shader resource views from pictures.
+ * Changed for Paneport on 2027-01-01: creates shader resource views from pictures,
+ * and loads pictures from and into sRGB formats.
  *
  * Copyright 2016 Andrey Gusev
  *
@@ -277,6 +278,8 @@ static HRESULT d3dx11_image_info_from_d3dx_image(D3DX11_IMAGE_INFO *info, struct
     {
         case D3DX_IMAGE_FILE_FORMAT_DDS_DXT10:
             format = dxgi_format_from_d3dx_pixel_format_id(image->format);
+            if (d3dx_dxgi_format_is_srgb(image->dxgi_format))
+                format = image->dxgi_format;
             break;
 
         case D3DX_IMAGE_FILE_FORMAT_DDS:
@@ -375,8 +378,10 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX11_IMAGE_LOAD_INFO 
         D3D11_SUBRESOURCE_DATA **resource_data)
 {
     uint32_t loaded_mip_level_count, max_mip_level_count, loaded_layer_count;
-    const struct pixel_format_desc *fmt_desc, *src_desc;
+    const struct pixel_format_desc *fmt_desc, *src_desc, *level_desc;
     struct d3dx_subresource_data *sub_rsrcs = NULL;
+    uint32_t srgb_conversion = 0, srgb_flags = 0, srgb_average;
+    BOOL src_srgb, dst_srgb;
     D3DX11_IMAGE_INFO img_info;
     struct d3dx_image image;
     unsigned int i, j;
@@ -418,6 +423,12 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX11_IMAGE_LOAD_INFO 
         goto end;
     }
 
+    src_srgb = d3dx_dxgi_format_is_srgb(img_info.Format);
+    dst_srgb = d3dx_dxgi_format_is_srgb(load_info->Format);
+    /* A default filter has every bit set, and asks for none of these. */
+    if (load_info->Filter != D3DX11_DEFAULT)
+        srgb_flags = load_info->Filter & D3DX11_FILTER_SRGB;
+
     /* Potentially round up width/height to align with block size. */
     if (!load_info->Width || load_info->Width == D3DX11_FROM_FILE || load_info->Width == D3DX11_DEFAULT)
         load_info->Width = img_info.Width;
@@ -442,7 +453,7 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX11_IMAGE_LOAD_INFO 
 
     if ((load_info->Width != image.size.width) || (load_info->Height != image.size.height)
             || (load_info->Depth != image.size.depth) || (load_info->MipLevels != image.mip_levels)
-            || (fmt_desc->format != image.format))
+            || (fmt_desc->format != image.format) || (src_srgb != dst_srgb))
     {
         if (!load_info->Filter || load_info->Filter == D3DX11_DEFAULT)
             load_info->Filter = D3DX11_FILTER_LINEAR;
@@ -457,8 +468,34 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX11_IMAGE_LOAD_INFO 
         load_info->Filter = D3DX11_FILTER_NONE;
     }
 
+    /*
+     * A flag of the filter says the same as an sRGB format on its side. Native
+     * takes no notice of the flags when the texture is what GetImageInfo says
+     * of the file. It converts last: it makes the levels in the space of the
+     * file, and only the format of the file and the flags of the mip filter
+     * say how it averages.
+     */
+    if (load_info->Width != img_info.Width || load_info->Height != img_info.Height
+            || load_info->Depth != img_info.Depth || load_info->MipLevels != img_info.MipLevels
+            || load_info->Format != img_info.Format)
+    {
+        if (srgb_flags & D3DX11_FILTER_SRGB_IN)
+            src_srgb = TRUE;
+        if (srgb_flags & D3DX11_FILTER_SRGB_OUT)
+            dst_srgb = TRUE;
+    }
+    if (src_srgb != dst_srgb)
+        srgb_conversion = src_srgb ? D3DX11_FILTER_SRGB_IN : D3DX11_FILTER_SRGB_OUT;
+    srgb_average = d3dx_dxgi_format_is_srgb(img_info.Format) ? D3DX11_FILTER_SRGB : 0;
+    load_info->Filter = (load_info->Filter & ~D3DX11_FILTER_SRGB) | srgb_average;
+
+    /* Compressed levels cannot be converted in place. */
+    level_desc = fmt_desc;
+    if (srgb_conversion && is_compressed_format(fmt_desc))
+        level_desc = get_d3dx_pixel_format_info(D3DX_PIXEL_FORMAT_R8G8B8A8_UNORM);
+
     hr = d3dx_create_subresource_data_for_texture(load_info->Width, load_info->Height, load_info->Depth,
-            load_info->MipLevels, loaded_layer_count, fmt_desc, &sub_rsrcs);
+            load_info->MipLevels, loaded_layer_count, level_desc, &sub_rsrcs);
     if (FAILED(hr))
         goto end;
 
@@ -481,7 +518,7 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX11_IMAGE_LOAD_INFO 
             set_d3dx_pixels(&dst_pixels, sub_rsrc->data, sub_rsrc->row_pitch, sub_rsrc->slice_pitch, NULL, dst_size.width,
                     dst_size.height, dst_size.depth, &unaligned_rect);
 
-            hr = d3dx_load_pixels_from_pixels(&dst_pixels, fmt_desc, &src_pixels, src_desc, load_info->Filter, 0);
+            hr = d3dx_load_pixels_from_pixels(&dst_pixels, level_desc, &src_pixels, src_desc, load_info->Filter, 0);
             if (FAILED(hr))
                 goto end;
 
@@ -501,6 +538,7 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX11_IMAGE_LOAD_INFO 
             WARN("Invalid mip filter argument %#x.\n", load_info->MipFilter);
             goto end;
         }
+        load_info->MipFilter |= srgb_average;
 
         d3dx_get_mip_level_size(&base_level_size, base_level);
         for (i = 0; i < loaded_layer_count; ++i)
@@ -523,13 +561,22 @@ HRESULT load_texture_data(const void *data, SIZE_T size, D3DX11_IMAGE_LOAD_INFO 
                 set_d3dx_pixels(&src_pixels, src_data->data, src_data->row_pitch, src_data->slice_pitch, NULL,
                         src_size.width, src_size.height, src_size.depth, &src_unaligned_rect);
 
-                hr = d3dx_load_pixels_from_pixels(&dst_pixels, fmt_desc, &src_pixels, fmt_desc, load_info->MipFilter, 0);
+                hr = d3dx_load_pixels_from_pixels(&dst_pixels, level_desc, &src_pixels, level_desc,
+                        load_info->MipFilter, 0);
                 if (FAILED(hr))
                     goto end;
 
                 src_size = dst_size;
             }
         }
+    }
+
+    if (srgb_conversion)
+    {
+        hr = d3dx_convert_subresource_data_srgb(&sub_rsrcs, level_desc, fmt_desc, load_info->Width,
+                load_info->Height, load_info->Depth, load_info->MipLevels, loaded_layer_count, srgb_conversion);
+        if (FAILED(hr))
+            goto end;
     }
 
     *resource_data = (D3D11_SUBRESOURCE_DATA *)sub_rsrcs;

@@ -1,5 +1,6 @@
 /*
- * Changed for Paneport on 2027-01-01: averages texels for a linear, triangle and box filter.
+ * Changed for Paneport on 2027-01-01: averages texels for a linear, triangle and box filter,
+ * and knows the sRGB formats of DXGI.
  *
  * Copyright 2025 Connor McAdams for CodeWeavers
  *
@@ -416,8 +417,12 @@ enum d3dx_pixel_format_id d3dx_pixel_format_id_from_dxgi_format(uint32_t format)
 {
     switch (format)
     {
+        /* d3dx_dxgi_format_is_srgb() tells the sRGB formats from the others. */
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
         case DXGI_FORMAT_R8G8B8A8_UNORM:           return D3DX_PIXEL_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         case DXGI_FORMAT_B8G8R8A8_UNORM:           return D3DX_PIXEL_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
         case DXGI_FORMAT_B8G8R8X8_UNORM:           return D3DX_PIXEL_FORMAT_B8G8R8X8_UNORM;
         case DXGI_FORMAT_B5G6R5_UNORM:             return D3DX_PIXEL_FORMAT_B5G6R5_UNORM;
         case DXGI_FORMAT_B5G5R5A1_UNORM:           return D3DX_PIXEL_FORMAT_B5G5R5A1_UNORM;
@@ -439,8 +444,11 @@ enum d3dx_pixel_format_id d3dx_pixel_format_id_from_dxgi_format(uint32_t format)
         case DXGI_FORMAT_R32G32B32A32_FLOAT:       return D3DX_PIXEL_FORMAT_R32G32B32A32_FLOAT;
         case DXGI_FORMAT_G8R8_G8B8_UNORM:          return D3DX_PIXEL_FORMAT_G8R8_G8B8_UNORM;
         case DXGI_FORMAT_R8G8_B8G8_UNORM:          return D3DX_PIXEL_FORMAT_R8G8_B8G8_UNORM;
+        case DXGI_FORMAT_BC1_UNORM_SRGB:
         case DXGI_FORMAT_BC1_UNORM:                return D3DX_PIXEL_FORMAT_BC1_UNORM;
+        case DXGI_FORMAT_BC2_UNORM_SRGB:
         case DXGI_FORMAT_BC2_UNORM:                return D3DX_PIXEL_FORMAT_BC2_UNORM;
+        case DXGI_FORMAT_BC3_UNORM_SRGB:
         case DXGI_FORMAT_BC3_UNORM:                return D3DX_PIXEL_FORMAT_BC3_UNORM;
         case DXGI_FORMAT_BC4_UNORM:                return D3DX_PIXEL_FORMAT_BC4_UNORM;
         case DXGI_FORMAT_BC4_SNORM:                return D3DX_PIXEL_FORMAT_BC4_SNORM;
@@ -454,6 +462,23 @@ enum d3dx_pixel_format_id d3dx_pixel_format_id_from_dxgi_format(uint32_t format)
         default:
             FIXME("Unhandled DXGI format %#x.\n", format);
             return D3DX_PIXEL_FORMAT_COUNT;
+    }
+}
+
+BOOL d3dx_dxgi_format_is_srgb(uint32_t format)
+{
+    switch (format)
+    {
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_BC1_UNORM_SRGB:
+        case DXGI_FORMAT_BC2_UNORM_SRGB:
+        case DXGI_FORMAT_BC3_UNORM_SRGB:
+            return TRUE;
+
+        default:
+            return FALSE;
     }
 }
 
@@ -1202,6 +1227,7 @@ static HRESULT d3dx_initialize_image_from_dds(const void *src_data, uint32_t src
         }
 
         image->image_file_format = D3DX_IMAGE_FILE_FORMAT_DDS_DXT10;
+        image->dxgi_format = dxt10->dxgi_format;
         image->size.depth = (header->flags & DDS_DEPTH) ? max(header->depth, 1) : 1;
         image->layer_count = max(1, dxt10->array_size);
         image->resource_type = dxt10_resource_dimension_to_d3dx_resource_type(dxt10->resource_dimension);
@@ -2589,6 +2615,36 @@ static void convert_argb_pixel(const uint8_t *src_ptr, const struct pixel_format
     }
 }
 
+/*
+ * A table for a conversion from or to sRGB between formats with colors of 8
+ * bits, because three calls of powf() for each texel take seconds for the
+ * textures of a game. The conversion leaves alpha as it is.
+ */
+static BOOL init_srgb_table(const struct pixel_format_desc *src_format, const struct pixel_format_desc *dst_format,
+        uint32_t conv_flags, uint8_t table[256])
+{
+    static const uint8_t rgb_bits[] = { 8, 8, 8 };
+    unsigned int i;
+
+    if ((conv_flags != CONV_FLAG_SRGB_IN && conv_flags != CONV_FLAG_SRGB_OUT)
+            || !format_types_match(src_format, dst_format) || dst_format->bytes_per_pixel != 4
+            || memcmp(&src_format->bits[1], rgb_bits, sizeof(rgb_bits))
+            || memcmp(&dst_format->bits[1], rgb_bits, sizeof(rgb_bits)) || dst_format->rgb_type != CTYPE_UNORM)
+        return FALSE;
+
+    for (i = 0; i < 256; ++i)
+    {
+        struct vec4 color = { i / 255.0f };
+
+        if (conv_flags == CONV_FLAG_SRGB_IN)
+            linear_rgb_from_srgb(&color);
+        else
+            srgb_from_linear_rgb(&color);
+        table[i] = color.x * 255.0f + 0.5f;
+    }
+    return TRUE;
+}
+
 /************************************************************
  * convert_argb_pixels
  *
@@ -2605,6 +2661,8 @@ static void convert_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT src_sl
     const struct pixel_format_desc *ck_format = color_key ? get_d3dx_pixel_format_info(D3DX_PIXEL_FORMAT_B8G8R8A8_UNORM) : NULL;
     struct argb_conversion_info conv_info, ck_conv_info;
     UINT min_width, min_height, min_depth;
+    uint8_t srgb_table[256];
+    BOOL use_srgb_table;
     UINT x, y, z;
 
     TRACE("src %p, src_row_pitch %u, src_slice_pitch %u, src_size %p, src_format %p, dst %p, "
@@ -2621,6 +2679,10 @@ static void convert_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT src_sl
     if (color_key)
         init_argb_conversion_info(src_format, ck_format, &ck_conv_info);
 
+    use_srgb_table = !color_key && init_srgb_table(src_format, dst_format, conv_flags, srgb_table);
+    if (use_srgb_table)
+        conv_flags = 0;
+
     for (z = 0; z < min_depth; z++) {
         const BYTE *src_slice_ptr = src + z * src_slice_pitch;
         BYTE *dst_slice_ptr = dst + z * dst_slice_pitch;
@@ -2632,6 +2694,13 @@ static void convert_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT src_sl
             for (x = 0; x < min_width; x++) {
                 convert_argb_pixel(src_ptr, src_format, dst_ptr, dst_format, palette,
                         &conv_info, color_key, ck_format, &ck_conv_info, conv_flags);
+                /* The colors are in the first three bytes of each of these formats. */
+                if (use_srgb_table)
+                {
+                    dst_ptr[0] = srgb_table[dst_ptr[0]];
+                    dst_ptr[1] = srgb_table[dst_ptr[1]];
+                    dst_ptr[2] = srgb_table[dst_ptr[2]];
+                }
 
                 src_ptr += src_format->bytes_per_pixel;
                 dst_ptr += dst_format->bytes_per_pixel;
@@ -3526,6 +3595,63 @@ HRESULT d3dx_create_subresource_data_for_texture(uint32_t width, uint32_t height
 
 exit:
     free(sub_rsrc_data);
+    return hr;
+}
+
+/*
+ * Converts all levels of a texture from or to sRGB. srgb_flag is
+ * D3DX_FILTER_SRGB_IN or D3DX_FILTER_SRGB_OUT. In one format it converts in
+ * place, else it replaces the array of the caller.
+ */
+HRESULT d3dx_convert_subresource_data_srgb(struct d3dx_subresource_data **sub_rsrc_data,
+        const struct pixel_format_desc *src_desc, const struct pixel_format_desc *dst_desc, uint32_t width,
+        uint32_t height, uint32_t depth, uint32_t mip_levels, uint32_t layer_count, uint32_t srgb_flag)
+{
+    struct d3dx_subresource_data *src = *sub_rsrc_data, *dst = src;
+    unsigned int i, j;
+    HRESULT hr = S_OK;
+
+    if (src_desc != dst_desc)
+    {
+        hr = d3dx_create_subresource_data_for_texture(width, height, depth, mip_levels, layer_count, dst_desc, &dst);
+        if (FAILED(hr))
+            return hr;
+    }
+
+    for (i = 0; i < layer_count; ++i)
+    {
+        struct volume size = { width, height, depth };
+
+        for (j = 0; j < mip_levels; ++j)
+        {
+            const struct d3dx_subresource_data *src_level = &src[i * mip_levels + j];
+            const struct d3dx_subresource_data *dst_level = &dst[i * mip_levels + j];
+            const RECT rect = { 0, 0, size.width, size.height };
+            struct d3dx_pixels src_pixels, dst_pixels;
+
+            set_d3dx_pixels(&src_pixels, src_level->data, src_level->row_pitch, src_level->slice_pitch, NULL,
+                    size.width, size.height, size.depth, &rect);
+            set_d3dx_pixels(&dst_pixels, dst_level->data, dst_level->row_pitch, dst_level->slice_pitch, NULL,
+                    size.width, size.height, size.depth, &rect);
+            hr = d3dx_load_pixels_from_pixels(&dst_pixels, dst_desc, &src_pixels, src_desc,
+                    D3DX_FILTER_NONE | srgb_flag, 0);
+            if (FAILED(hr))
+                goto exit;
+
+            d3dx_get_next_mip_level_size(&size);
+        }
+    }
+
+    if (dst != src)
+    {
+        *sub_rsrc_data = dst;
+        dst = src;
+    }
+
+exit:
+    /* This frees the array that the caller does not get. */
+    if (dst != *sub_rsrc_data)
+        free(dst);
     return hr;
 }
 
