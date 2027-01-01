@@ -1,4 +1,6 @@
 /*
+ * Changed for Paneport on 2027-01-01: keeps a modifier out of reads as another type and stores.
+ *
  * Copyright 2023 Conor McCarthy for CodeWeavers
  * Copyright 2023-2024 Elizabeth Figura for CodeWeavers
  *
@@ -16809,6 +16811,14 @@ static enum vkd3d_result vsir_program_copy_propagation(struct vsir_program *prog
                 continue;
             mov_src = &mov->src[0];
             data_type = src->reg.data_type;
+
+            /* A modifier belongs to a type: a negated float is not the negated
+             * integer with the same bits. So the mov stays where its result is
+             * read as another type, and before a raw or structured store, which
+             * takes its operand for plain bits. */
+            if (mov_src->modifiers != VKD3DSPSM_NONE && (data_type != mov_src->reg.data_type
+                    || ins->opcode == VSIR_OP_STORE_RAW || ins->opcode == VSIR_OP_STORE_STRUCTURED))
+                continue;
 
             TRACE("Propagating write to sr%u into %s instruction.\n",
                     src->reg.idx[0].offset, vsir_opcode_get_name(ins->opcode, "<unknown>"));
