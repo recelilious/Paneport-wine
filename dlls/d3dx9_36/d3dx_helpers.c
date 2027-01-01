@@ -2710,16 +2710,22 @@ static void convert_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT src_sl
             for (x = 0; x < min_width; x++) {
                 convert_argb_pixel(src_ptr, src_format, dst_ptr, dst_format, palette,
                         &conv_info, color_key, ck_format, &ck_conv_info, conv_flags);
-                /* The colors are in the first three bytes of each of these formats. */
-                if (use_srgb_table)
-                {
-                    dst_ptr[0] = srgb_table[dst_ptr[0]];
-                    dst_ptr[1] = srgb_table[dst_ptr[1]];
-                    dst_ptr[2] = srgb_table[dst_ptr[2]];
-                }
 
                 src_ptr += src_format->bytes_per_pixel;
                 dst_ptr += dst_format->bytes_per_pixel;
+            }
+
+            /* The colors are in the first three bytes of each of these formats. */
+            if (use_srgb_table)
+            {
+                BYTE *color = dst_slice_ptr + y * dst_row_pitch;
+
+                for (x = 0; x < min_width; ++x, color += 4)
+                {
+                    color[0] = srgb_table[color[0]];
+                    color[1] = srgb_table[color[1]];
+                    color[2] = srgb_table[color[2]];
+                }
             }
 
             if (src_size->width < dst_size->width) /* black out remaining pixels */
@@ -2841,13 +2847,65 @@ static inline BOOL is_srgb_average(uint32_t filter_flags)
     return (filter_flags & D3DX_FILTER_SRGB) == D3DX_FILTER_SRGB;
 }
 
-static void linear_filter_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT src_slice_pitch,
+/* Whether red, green and blue, and alpha if there is any, have a byte each. */
+static BOOL is_byte_rgb_format(const struct pixel_format_desc *format)
+{
+    return format->rgb_type == CTYPE_UNORM && (format->bytes_per_pixel == 3 || format->bytes_per_pixel == 4)
+            && (!format->bits[0] || (format->bits[0] == 8 && format->a_type == CTYPE_UNORM))
+            && format->bits[1] == 8 && format->bits[2] == 8 && format->bits[3] == 8;
+}
+
+/*
+ * One row of a linear filter between formats with a byte for each channel. It
+ * gives the values of the general way in a small part of its time, which
+ * counts for the pictures of a loading screen.
+ */
+static void linear_filter_byte_row(const BYTE *src, UINT src_row_pitch, UINT src_slice_pitch,
+        const struct pixel_format_desc *src_format, BYTE *dst, uint32_t dst_width,
+        const struct pixel_format_desc *dst_format, const struct linear_axis *ax, const struct linear_axis *ay,
+        const struct linear_axis *az)
+{
+    const uint32_t first = src_format->bits[0] ? 0 : 1;
+    uint32_t x, i, j, k, c;
+
+    for (x = 0; x < dst_width; ++x, ++ax, dst += dst_format->bytes_per_pixel)
+    {
+        float sum[4] = { first ? 255.0f : 0.0f };
+
+        for (i = 0; i < az->count; ++i)
+        {
+            for (j = 0; j < ay->count; ++j)
+            {
+                const BYTE *row = src + az->idx[i] * src_slice_pitch + ay->idx[j] * src_row_pitch;
+
+                for (k = 0; k < ax->count; ++k)
+                {
+                    const BYTE *texel = row + ax->idx[k] * src_format->bytes_per_pixel;
+                    const float weight = az->weight[i] * ay->weight[j] * ax->weight[k];
+
+                    for (c = first; c < 4; ++c)
+                        sum[c] += texel[src_format->shift[c] / 8] * weight;
+                }
+            }
+        }
+
+        /* A fourth byte without a meaning is zero, as the general way leaves it. */
+        if (!dst_format->bits[0] && dst_format->bytes_per_pixel == 4)
+            dst[3] = 0;
+        for (c = dst_format->bits[0] ? 0 : 1; c < 4; ++c)
+            dst[dst_format->shift[c] / 8] = min(sum[c], 255.0f) + 0.5f;
+    }
+}
+
+static HRESULT linear_filter_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT src_slice_pitch,
         const struct volume *src_size, const struct pixel_format_desc *src_format, BYTE *dst, UINT dst_row_pitch,
         UINT dst_slice_pitch, const struct volume *dst_size, const struct pixel_format_desc *dst_format,
         const struct d3dx_color_key *color_key, const PALETTEENTRY *palette, uint32_t filter_flags, uint32_t conv_flags)
 {
     const BOOL srgb_average = is_srgb_average(filter_flags);
-    struct linear_axis ax, ay, az;
+    const BOOL bytes = !color_key && !conv_flags && !srgb_average && is_byte_rgb_format(src_format)
+            && is_byte_rgb_format(dst_format);
+    struct linear_axis *ax, ay, az;
     struct d3dx_color color, tmp;
     uint32_t x, y, z, i, j, k;
 
@@ -2855,6 +2913,12 @@ static void linear_filter_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT 
             "dst_row_pitch %u, dst_slice_pitch %u, dst_size %p, dst_format %p, color_key %s, palette %p.\n",
             src, src_row_pitch, src_slice_pitch, src_size, src_format, dst, dst_row_pitch, dst_slice_pitch, dst_size,
             dst_format, debug_d3dx_color_key(color_key), palette);
+
+    /* These are the same for every row. */
+    if (!(ax = malloc(dst_size->width * sizeof(*ax))))
+        return E_OUTOFMEMORY;
+    for (x = 0; x < dst_size->width; ++x)
+        get_linear_axis(x, src_size->width, dst_size->width, !!(filter_flags & D3DX_FILTER_MIRROR_U), &ax[x]);
 
     color.rgb_range = get_range_for_component_type(src_format->rgb_type);
     color.a_range = get_range_for_component_type(src_format->a_type);
@@ -2866,9 +2930,15 @@ static void linear_filter_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT 
             BYTE *dst_ptr = dst + z * dst_slice_pitch + y * dst_row_pitch;
 
             get_linear_axis(y, src_size->height, dst_size->height, !!(filter_flags & D3DX_FILTER_MIRROR_V), &ay);
+            if (bytes)
+            {
+                linear_filter_byte_row(src, src_row_pitch, src_slice_pitch, src_format, dst_ptr, dst_size->width,
+                        dst_format, ax, &ay, &az);
+                continue;
+            }
+
             for (x = 0; x < dst_size->width; ++x)
             {
-                get_linear_axis(x, src_size->width, dst_size->width, !!(filter_flags & D3DX_FILTER_MIRROR_U), &ax);
                 memset(&color.value, 0, sizeof(color.value));
                 for (i = 0; i < az.count; ++i)
                 {
@@ -2876,9 +2946,9 @@ static void linear_filter_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT 
                     {
                         const BYTE *row = src + az.idx[i] * src_slice_pitch + ay.idx[j] * src_row_pitch;
 
-                        for (k = 0; k < ax.count; ++k)
+                        for (k = 0; k < ax[x].count; ++k)
                         {
-                            linear_color_from_format(src_format, row + ax.idx[k] * src_format->bytes_per_pixel,
+                            linear_color_from_format(src_format, row + ax[x].idx[k] * src_format->bytes_per_pixel,
                                     palette, color_key, conv_flags, &tmp);
                             if (srgb_average)
                             {
@@ -2886,7 +2956,7 @@ static void linear_filter_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT 
                                 tmp.value.y *= tmp.value.y;
                                 tmp.value.z *= tmp.value.z;
                             }
-                            vec4_scale(&tmp.value, az.weight[i] * ay.weight[j] * ax.weight[k]);
+                            vec4_scale(&tmp.value, az.weight[i] * ay.weight[j] * ax[x].weight[k]);
                             vec4_add(&color.value, &tmp.value);
                         }
                     }
@@ -2903,13 +2973,20 @@ static void linear_filter_argb_pixels(const BYTE *src, UINT src_row_pitch, UINT 
             }
         }
     }
+
+    free(ax);
+    return S_OK;
 }
 
-/* Whether a picture of four channels of 8 bits gets half its size in each direction that it has. */
+/*
+ * Whether a picture of four bytes for each texel gets half its size in each
+ * direction that it has. The fourth byte may have no meaning.
+ */
 static BOOL is_rgba8_half(const struct pixel_format_desc *desc, const struct volume *src_size,
         const struct volume *dst_size)
 {
-    return (desc->format == D3DX_PIXEL_FORMAT_R8G8B8A8_UNORM || desc->format == D3DX_PIXEL_FORMAT_B8G8R8A8_UNORM)
+    return (desc->format == D3DX_PIXEL_FORMAT_R8G8B8A8_UNORM || desc->format == D3DX_PIXEL_FORMAT_B8G8R8A8_UNORM
+            || desc->format == D3DX_PIXEL_FORMAT_R8G8B8X8_UNORM || desc->format == D3DX_PIXEL_FORMAT_B8G8R8X8_UNORM)
             && (src_size->width == 2 * dst_size->width || (src_size->width == 1 && dst_size->width == 1))
             && (src_size->height == 2 * dst_size->height || (src_size->height == 1 && dst_size->height == 1))
             && src_size->depth == 1 && dst_size->depth == 1;
@@ -3547,7 +3624,7 @@ HRESULT d3dx_load_pixels_from_pixels(struct d3dx_pixels *dst_pixels,
         if ((filter_flags & 0xf) == D3DX_FILTER_TRIANGLE)
             FIXME("Using a linear filter for filter %#x.\n", filter_flags);
 
-        linear_filter_argb_pixels(src_pixels->data, src_pixels->row_pitch, src_pixels->slice_pitch, &src_size,
+        hr = linear_filter_argb_pixels(src_pixels->data, src_pixels->row_pitch, src_pixels->slice_pitch, &src_size,
                 src_desc, (BYTE *)dst_pixels->data, dst_pixels->row_pitch, dst_pixels->slice_pitch, &dst_size,
                 dst_desc, d3dx_ck, src_pixels->palette, filter_flags, conv_flags);
     }

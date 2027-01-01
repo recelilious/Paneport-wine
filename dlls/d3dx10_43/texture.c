@@ -1,6 +1,7 @@
 /*
  * Changed for Paneport on 2027-01-01: creates shader resource views from pictures,
- * and loads pictures from and into sRGB formats and more formats of DDS files.
+ * and loads pictures from and into sRGB formats and more formats of DDS files,
+ * and copies whole levels in D3DX10LoadTextureFromTexture().
  *
  * Copyright 2020 Ziqing Hui for CodeWeavers
  *
@@ -1145,6 +1146,7 @@ static HRESULT d3dx_texture_info_from_d3d10_resource(ID3D10Resource *rsrc, struc
     return S_OK;
 }
 
+/* The staging resource has all levels, so that each one is copied from and to one of its own size. */
 static HRESULT d3d10_staging_resource_from_d3dx_texture_info(ID3D10Device *device, struct d3dx_texture_info *info,
         BOOL is_dst, ID3D10Resource **rsrc)
 {
@@ -1155,8 +1157,8 @@ static HRESULT d3d10_staging_resource_from_d3dx_texture_info(ID3D10Device *devic
     {
         case D3DX_RESOURCE_TYPE_TEXTURE_2D:
         {
-            D3D10_TEXTURE2D_DESC desc = { info->size.width, info->size.height, 1, 1, 0, { 1, 0 }, D3D10_USAGE_STAGING,
-                                          0, cpu_flags };
+            D3D10_TEXTURE2D_DESC desc = { info->size.width, info->size.height, info->levels, 1, 0, { 1, 0 },
+                                          D3D10_USAGE_STAGING, 0, cpu_flags };
 
             desc.Format = dxgi_format_from_d3dx_pixel_format_id(info->fmt->format);
             return ID3D10Device_CreateTexture2D(device, &desc, NULL, (ID3D10Texture2D **)rsrc);
@@ -1164,7 +1166,7 @@ static HRESULT d3d10_staging_resource_from_d3dx_texture_info(ID3D10Device *devic
 
         case D3DX_RESOURCE_TYPE_TEXTURE_3D:
         {
-            D3D10_TEXTURE3D_DESC desc = { info->size.width, info->size.height, info->size.depth, 1, 0,
+            D3D10_TEXTURE3D_DESC desc = { info->size.width, info->size.height, info->size.depth, info->levels, 0,
                                           D3D10_USAGE_STAGING, 0, cpu_flags };
 
             desc.Format = dxgi_format_from_d3dx_pixel_format_id(info->fmt->format);
@@ -1177,7 +1179,7 @@ static HRESULT d3d10_staging_resource_from_d3dx_texture_info(ID3D10Device *devic
 }
 
 static HRESULT d3dx_subresource_data_from_d3d10_staging_resource_map(ID3D10Resource *rsrc,
-        enum d3dx_resource_type rtype, BOOL is_dst, struct d3dx_subresource_data *out_data)
+        enum d3dx_resource_type rtype, uint32_t level, BOOL is_dst, struct d3dx_subresource_data *out_data)
 {
     const D3D10_MAP map_type = is_dst ? D3D10_MAP_READ_WRITE : D3D10_MAP_READ;
     HRESULT hr;
@@ -1190,7 +1192,7 @@ static HRESULT d3dx_subresource_data_from_d3d10_staging_resource_map(ID3D10Resou
             ID3D10Texture2D *tex = (ID3D10Texture2D *)rsrc;
             D3D10_MAPPED_TEXTURE2D map;
 
-            hr = ID3D10Texture2D_Map(tex, 0, map_type, 0, &map);
+            hr = ID3D10Texture2D_Map(tex, level, map_type, 0, &map);
             if (SUCCEEDED(hr))
             {
                 out_data->data = map.pData;
@@ -1204,7 +1206,7 @@ static HRESULT d3dx_subresource_data_from_d3d10_staging_resource_map(ID3D10Resou
             ID3D10Texture3D *tex = (ID3D10Texture3D *)rsrc;
             D3D10_MAPPED_TEXTURE3D map;
 
-            hr = ID3D10Texture3D_Map(tex, 0, map_type, 0, &map);
+            hr = ID3D10Texture3D_Map(tex, level, map_type, 0, &map);
             if (SUCCEEDED(hr))
             {
                 out_data->data = map.pData;
@@ -1222,16 +1224,16 @@ static HRESULT d3dx_subresource_data_from_d3d10_staging_resource_map(ID3D10Resou
     return hr;
 }
 
-static void d3d10_staging_resource_unmap(ID3D10Resource *rsrc, enum d3dx_resource_type rtype)
+static void d3d10_staging_resource_unmap(ID3D10Resource *rsrc, enum d3dx_resource_type rtype, uint32_t level)
 {
     switch (rtype)
     {
         case D3DX_RESOURCE_TYPE_TEXTURE_2D:
-            ID3D10Texture2D_Unmap((ID3D10Texture2D *)rsrc, 0);
+            ID3D10Texture2D_Unmap((ID3D10Texture2D *)rsrc, level);
             break;
 
         case D3DX_RESOURCE_TYPE_TEXTURE_3D:
-            ID3D10Texture3D_Unmap((ID3D10Texture3D *)rsrc, 0);
+            ID3D10Texture3D_Unmap((ID3D10Texture3D *)rsrc, level);
             break;
 
         default:
@@ -1276,22 +1278,24 @@ static HRESULT d3d10_load_texture_from_texture(struct d3dx_texture_info *src_inf
         unsigned int dst_sub_rsrc_idx = (dst_first_layer + i) * dst_info->levels + dst_first_level;
         D3D10_BOX src_level_box = *src_box;
         D3D10_BOX dst_level_box = *dst_box;
-        D3D10_BOX copy_box;
 
         for (j = 0; j < level_load_count; ++j)
         {
             struct d3dx_subresource_data src_sub_rsrc, dst_sub_rsrc;
+            const uint32_t src_level = src_first_level + j, dst_level = dst_first_level + j;
             struct d3dx_pixels src_pixels, dst_pixels;
 
-            ID3D10Device_CopySubresourceRegion(device, src_staging, 0, 0, 0, 0, src_rsrc, src_sub_rsrc_idx + j, NULL);
-            hr = d3dx_subresource_data_from_d3d10_staging_resource_map(src_staging, src_info->resource_type, FALSE,
-                    &src_sub_rsrc);
+            ID3D10Device_CopySubresourceRegion(device, src_staging, src_level, 0, 0, 0, src_rsrc,
+                    src_sub_rsrc_idx + j, NULL);
+            hr = d3dx_subresource_data_from_d3d10_staging_resource_map(src_staging, src_info->resource_type, src_level,
+                    FALSE, &src_sub_rsrc);
             if (FAILED(hr))
                 goto exit;
 
-            ID3D10Device_CopySubresourceRegion(device, dst_staging, 0, 0, 0, 0, dst_rsrc, dst_sub_rsrc_idx + j, NULL);
-            hr = d3dx_subresource_data_from_d3d10_staging_resource_map(dst_staging, dst_info->resource_type, TRUE,
-                    &dst_sub_rsrc);
+            ID3D10Device_CopySubresourceRegion(device, dst_staging, dst_level, 0, 0, 0, dst_rsrc,
+                    dst_sub_rsrc_idx + j, NULL);
+            hr = d3dx_subresource_data_from_d3d10_staging_resource_map(dst_staging, dst_info->resource_type, dst_level,
+                    TRUE, &dst_sub_rsrc);
             if (FAILED(hr))
                 goto exit;
 
@@ -1304,19 +1308,18 @@ static HRESULT d3d10_load_texture_from_texture(struct d3dx_texture_info *src_inf
                     dst_level_box.bottom, dst_level_box.front, dst_level_box.back, &dst_pixels);
 
             hr = d3dx_load_pixels_from_pixels(&dst_pixels, dst_info->fmt, &src_pixels, src_info->fmt, filter, 0);
-            d3d10_staging_resource_unmap(src_staging, src_info->resource_type);
-            d3d10_staging_resource_unmap(dst_staging, dst_info->resource_type);
+            d3d10_staging_resource_unmap(src_staging, src_info->resource_type, src_level);
+            d3d10_staging_resource_unmap(dst_staging, dst_info->resource_type, dst_level);
             if (FAILED(hr))
                 goto exit;
 
             /*
-             * A level of a block compressed texture that is smaller than a block is copied as one
-             * whole block. A box that ends inside a block is not copied at all.
+             * The whole level goes back, and what is outside of the box is as it was. A box would
+             * have to take whole blocks, which the smallest levels of a compressed texture do not
+             * have.
              */
-            copy_box = dst_level_box;
-            copy_box.right = (copy_box.right + dst_info->fmt->block_width - 1) & ~(dst_info->fmt->block_width - 1);
-            copy_box.bottom = (copy_box.bottom + dst_info->fmt->block_height - 1) & ~(dst_info->fmt->block_height - 1);
-            ID3D10Device_CopySubresourceRegion(device, dst_rsrc, dst_sub_rsrc_idx + j, 0, 0, 0, dst_staging, 0, &copy_box);
+            ID3D10Device_CopySubresourceRegion(device, dst_rsrc, dst_sub_rsrc_idx + j, 0, 0, 0, dst_staging,
+                    dst_level, NULL);
             d3d10_box_get_next_level(&src_level_box);
             d3d10_box_get_next_level(&dst_level_box);
         }

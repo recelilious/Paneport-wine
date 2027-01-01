@@ -273,6 +273,10 @@ static HRESULT WINAPI thread_pump_AddWorkItem(ID3DX11ThreadPump *iface, ID3DX11D
 
     TRACE("iface %p, loader %p, processor %p, result %p, object %p.\n", iface, loader, processor, result, object);
 
+    /* Native leaves no old pointer behind when the work fails. */
+    if (object)
+        *object = NULL;
+
     if (SUCCEEDED(hr = ID3DX11DataLoader_Load(loader))
             && SUCCEEDED(hr = ID3DX11DataLoader_Decompress(loader, &data, &size))
             && SUCCEEDED(hr = ID3DX11DataProcessor_Process(processor, data, size)))
@@ -430,7 +434,8 @@ HRESULT WINAPI D3DX11CompileFromFileA(const char *filename, const D3D10_SHADER_M
             debugstr_a(filename), defines, include, debugstr_a(entry_point), debugstr_a(target),
             sflags, eflags, pump, shader, error_messages, hresult);
 
-    MultiByteToWideChar(CP_ACP, 0, filename, -1, filename_w, ARRAY_SIZE(filename_w));
+    if (!filename || !MultiByteToWideChar(CP_ACP, 0, filename, -1, filename_w, ARRAY_SIZE(filename_w)))
+        return E_FAIL;
 
     return D3DX11CompileFromFileW(filename_w, defines, include, entry_point, target,
             sflags, eflags, pump, shader, error_messages, hresult);
