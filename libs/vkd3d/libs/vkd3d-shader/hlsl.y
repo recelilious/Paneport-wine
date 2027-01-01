@@ -1,6 +1,8 @@
 /*
  * HLSL parser
  *
+ * Changed for Paneport on 2027-01-01: takes the common type before it negates in a subtraction.
+ *
  * Copyright 2008 Stefan Dösinger
  * Copyright 2012 Matteo Bruni for CodeWeavers
  * Copyright 2019-2020 Zebediah Figura for CodeWeavers
@@ -1764,6 +1766,27 @@ static struct hlsl_ir_node *add_binary_arithmetic_expr(struct hlsl_ctx *ctx, str
     return add_expr(ctx, block, op, args, common_type, loc);
 }
 
+/* Negates the right side of a subtraction, which add_binary_arithmetic_expr()
+ * then adds to the left side. The negation needs the base type of the
+ * subtraction: -2 as a uint is 4294967294, which a float does not turn back
+ * into -2, and a bool cannot be negated at all. The shape stays as it is. */
+static struct hlsl_ir_node *add_negated_operand(struct hlsl_ctx *ctx, struct hlsl_block *block,
+        const struct hlsl_ir_node *lhs, struct hlsl_ir_node *rhs, const struct vkd3d_shader_location *loc)
+{
+    const struct hlsl_type *lhs_type = lhs->data_type, *rhs_type = rhs->data_type;
+    enum hlsl_base_type base;
+
+    /* Other types are refused when the two sides are added. */
+    if (hlsl_is_numeric_type(lhs_type) && hlsl_is_numeric_type(rhs_type))
+    {
+        base = expr_common_base_type(lhs_type->e.numeric.type, rhs_type->e.numeric.type);
+        if (base != rhs_type->e.numeric.type)
+            rhs = add_cast(ctx, block, rhs, hlsl_change_base_type(ctx, rhs_type, base), loc);
+    }
+
+    return add_unary_arithmetic_expr(ctx, block, HLSL_OP1_NEG, rhs, loc);
+}
+
 static struct hlsl_ir_node *add_binary_bitwise_expr(struct hlsl_ctx *ctx, struct hlsl_block *block,
         enum hlsl_ir_expr_op op, struct hlsl_ir_node *arg1, struct hlsl_ir_node *arg2,
         const struct vkd3d_shader_location *loc)
@@ -2157,7 +2180,7 @@ static bool add_assignment(struct hlsl_ctx *ctx, struct hlsl_block *block, struc
 
     if (assign_op == ASSIGN_OP_SUB)
     {
-        if (!(rhs = add_unary_arithmetic_expr(ctx, block, HLSL_OP1_NEG, rhs, &rhs->loc)))
+        if (!(rhs = add_negated_operand(ctx, block, lhs, rhs, &rhs->loc)))
             return false;
         assign_op = ASSIGN_OP_ADD;
     }
@@ -9852,7 +9875,7 @@ add_expr:
         {
             struct hlsl_ir_node *neg;
 
-            if (!(neg = add_unary_arithmetic_expr(ctx, $3, HLSL_OP1_NEG, node_from_block($3), &@2)))
+            if (!(neg = add_negated_operand(ctx, $3, node_from_block($1), node_from_block($3), &@2)))
                 YYABORT;
             $$ = add_binary_expr_merge(ctx, $1, $3, HLSL_OP2_ADD, &@2);
         }
