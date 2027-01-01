@@ -16814,10 +16814,11 @@ static enum vkd3d_result vsir_program_copy_propagation(struct vsir_program *prog
 
             /* A modifier belongs to a type: a negated float is not the negated
              * integer with the same bits. So the mov stays where its result is
-             * read as another type, and before a raw or structured store, which
-             * takes its operand for plain bits. */
+             * read as another type, and before a store into a UAV, which takes its
+             * operand for plain bits. */
             if (mov_src->modifiers != VKD3DSPSM_NONE && (data_type != mov_src->reg.data_type
-                    || ins->opcode == VSIR_OP_STORE_RAW || ins->opcode == VSIR_OP_STORE_STRUCTURED))
+                    || ins->opcode == VSIR_OP_STORE_RAW || ins->opcode == VSIR_OP_STORE_STRUCTURED
+                    || ins->opcode == VSIR_OP_STORE_UAV_TYPED))
                 continue;
 
             TRACE("Propagating write to sr%u into %s instruction.\n",
