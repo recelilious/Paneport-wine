@@ -1,4 +1,7 @@
 /*
+ * Changed for Paneport on 2027-01-02: finds the includes of a file whose path has slashes, and includes
+ * whose own path is whole or starts at the current directory.
+ *
  * Copyright 2009 Matteo Bruni
  * Copyright 2010 Matteo Bruni for CodeWeavers
  * Copyright 2016,2018 Józef Kucia for CodeWeavers
@@ -80,13 +83,20 @@ static HRESULT WINAPI d3dcompiler_include_from_file_open(ID3DInclude *iface, D3D
 {
     struct d3dcompiler_include_from_file *include = impl_from_ID3DInclude(iface);
     char *fullpath, *buffer = NULL, current_dir[MAX_PATH + 1];
-    const char *initial_dir;
+    const char *initial_dir, *p;
     SIZE_T size;
     HANDLE file;
     ULONG read;
     DWORD len;
 
-    if ((initial_dir = strrchr(include->initial_filename, '\\')))
+    initial_dir = NULL;
+    for (p = include->initial_filename; *p; ++p)
+    {
+        if (*p == '\\' || *p == '/')
+            initial_dir = p;
+    }
+
+    if (initial_dir)
     {
         len = initial_dir - include->initial_filename + 1;
         initial_dir = include->initial_filename;
@@ -108,9 +118,11 @@ static HRESULT WINAPI d3dcompiler_include_from_file_open(ID3DInclude *iface, D3D
 
     file = CreateFileA(fullpath, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
     if (file == INVALID_HANDLE_VALUE)
+        file = CreateFileA(filename, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
+    if (file == INVALID_HANDLE_VALUE)
         goto error;
 
-    TRACE("Include file found at %s.\n", debugstr_a(fullpath));
+    TRACE("Include file %s found from %s.\n", debugstr_a(filename), debugstr_a(fullpath));
 
     size = GetFileSize(file, NULL);
     if (size == INVALID_FILE_SIZE)

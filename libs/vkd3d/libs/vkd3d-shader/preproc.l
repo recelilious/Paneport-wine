@@ -1,4 +1,6 @@
 /*
+ * Changed for Paneport on 2027-01-02: the source ends at its first zero byte.
+ *
  * HLSL preprocessor
  *
  * Copyright 2020 Zebediah Figura for CodeWeavers
@@ -826,7 +828,9 @@ bool preproc_push_include(struct preproc_ctx *ctx, char *filename, const struct 
     memset(file, 0, sizeof(*file));
     file->code = *code;
     file->filename = filename;
-    file->buffer.lexer_buffer = yy_scan_bytes(code->code, code->size, ctx->scanner);
+    /* Programs count the closing zero of their source, and a directive in
+     * the last line would end in it instead of a newline. */
+    file->buffer.lexer_buffer = yy_scan_bytes(code->code, strnlen(code->code, code->size), ctx->scanner);
     file->buffer.location.source_name = file->filename;
     file->buffer.location.line = 1;
     file->buffer.location.column = 1;

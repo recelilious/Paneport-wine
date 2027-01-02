@@ -1,4 +1,6 @@
 /*
+ * Changed for Paneport on 2027-01-02: a full batch is not followed by an empty one.
+ *
  * Copyright 2021 Nikolay Sivov for CodeWeavers
  *
  * This library is free software; you can redistribute it and/or
@@ -220,7 +222,8 @@ static void d3dx10_sprite_draw(struct d3dx10_sprite *sprite, D3DX10_SPRITE *spri
     for (i = 0; i < count / sprite->batch_size; ++i)
         sprites = d3dx10_sprite_draw_batch(sprite, sprites, sprite->batch_size, stride);
 
-    d3dx10_sprite_draw_batch(sprite, sprites, count % sprite->batch_size, stride);
+    if (count % sprite->batch_size)
+        d3dx10_sprite_draw_batch(sprite, sprites, count % sprite->batch_size, stride);
 }
 
 static void d3dx10_sprite_flush(struct d3dx10_sprite *sprite)
